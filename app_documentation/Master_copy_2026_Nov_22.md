@@ -1,8 +1,8 @@
 # Novous — Master Copy
 
-Complete source copy of the Novous repository — 195 files.
-Date: 2026-11-21
-Commit: e749cf8
+Complete source copy of the Novous repository — 198 files.
+Date: 2026-11-22
+Commit: bb3719d
 
 ## `README.md`
 ````markdown
@@ -57,7 +57,8 @@ do not coordinate with other Novous processes or external Ollama clients.
 | `squads/` | Squad definitions and squad-folder management |
 | `squad_developement/` | Squad Development API, design modules, and local squad files |
 | `library/` | Agent (`.md`) and sub-agent (`.yaml`) definitions in `squads/`, `agents/` and `uncategorized/` subfolders |
-| `ragMemory/` | Knowledge-source indexing and retrieval |
+| `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): same knowledge functions and `/api/rag/*` routes, served by its daemon |
+| `mcpServers/` | MCP client: connects to independent MCP servers and adds their tools to the tool library |
 | `scratchpadMemory/` | Agent, coding, and squad-run scratchpads |
 | `codebuilder/` | Code execution and sandbox terminal |
 | `test_environment/` | Test environment and tool workbench |
@@ -94,8 +95,8 @@ langgraph>=0.0.25
 docling>=1.0.0
 docling-slim[format-pdf-docling]>=1.0.0
 pymupdf>=1.24.0
-chromadb>=1.0
-mcp>=1.0
+mcp>=1.10
+httpx>=0.27
 jinja2>=3.1.3
 python-multipart>=0.0.9
 PyYAML>=6.0
@@ -106,6 +107,7 @@ pytest>=8.0
 ## `server.py`
 ```python
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -117,6 +119,7 @@ from core_engine.interface_core_engine import router as core_router
 from editor.interface_editor import router as editor_router
 from file_manager.interface_file_manager import router as file_manager_router
 from library.interface_library import router as library_router, subagent_router as subagent_library_router
+from mcpServers.interface_mcpServers import router as mcp_router
 from modelProfiles.interface_modelProfiles import router as model_profiles_router
 from orchestration.interface_orchestration import router as orchestration_router
 from ragMemory.interface_ragMemory import router as rag_router
@@ -127,15 +130,21 @@ from squad_developement.interface_agent_studio import router as agent_studio_rou
 from test_environment.interface_test_environment import router as test_router
 from tools.interface_tools import router as tools_router
 
-app = FastAPI(title="Novous AGENT FACTORY", version="4.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    migrate_sandbox_environment()
+    yield
 
 
-@app.on_event("startup")
+app = FastAPI(title="Novous AGENT FACTORY", version="4.0.0", lifespan=lifespan)
+
+
 def migrate_sandbox_environment():
-    """Move legacy state into place, then start the background workers."""
+    """Startup: move legacy state into place, then start the background workers."""
     import threading
 
     from core_engine.logic_library_catalog import sync_libraries_on_startup
+    from mcpServers.interface_mcpServers import start as start_mcp_clients
     from orchestration.logic_orchestration import squad_registry
     from ragMemory.interface_ragMemory import start_document_scanner
     from scratchpadMemory.logic_scratchpadMemory import code_scratchpad, scratchpad
@@ -147,7 +156,10 @@ def migrate_sandbox_environment():
     # Register library/ agents and sub-agents (all subfolders) plus the extra paths in library_paths.json.
     sync_libraries_on_startup()
     threading.Thread(target=sandbox_env.migrate_legacy, daemon=True).start()
+    # RAG runs as its own application (C:\Rag-memory); connect to it, starting it once if needed.
     start_document_scanner()
+    # Connect to the MCP servers in mcpServers/mcp_servers.json; their tools join the catalog.
+    start_mcp_clients()
 
 
 # Mount Component Backend Routers
@@ -161,6 +173,7 @@ app.include_router(file_manager_router)
 app.include_router(model_profiles_router)
 app.include_router(orchestration_router)
 app.include_router(rag_router)
+app.include_router(mcp_router)
 app.include_router(scratchpad_router)
 app.include_router(squads_router)
 app.include_router(agent_studio_router)
@@ -3989,11 +4002,18 @@ class Agent:
             param_name: param.default == inspect.Parameter.empty
             for param_name, param in sig.parameters.items()
         }
-        return self.tool_schema(
+        schema = self.tool_schema(
             name,
             tool_catalog.prompt_text(name) or (doc.splitlines()[0] if doc else ""),
             parameters,
         )
+        # Tools from MCP servers carry their own parameter descriptions.
+        own = getattr(func, "parameter_descriptions", None) or {}
+        properties = schema["function"]["parameters"]["properties"]
+        for param_name, description in own.items():
+            if description and param_name in properties:
+                properties[param_name]["description"] = description
+        return schema
 
 
 # --- Tool catalog --------------------------------------------------------------------
@@ -4009,6 +4029,8 @@ class ToolCatalog:
     REPO_ROOT = Path(__file__).resolve().parent.parent
     TOOLS_DIR = REPO_ROOT / "tools"
     FIRST_PARTY_MODULES = ("tools.logic_tools",)
+    # Modules exposing ``catalog_tools() -> [(name, provider, function)]``, synced on every load.
+    DYNAMIC_TOOL_SOURCES = ("mcpServers.interface_mcpServers",)
     NON_PLUGIN_FILES = {"__init__.py", "interface_tools.py", "schemas_tools.py", "logic_tools.py"}
     PROMPT_DESCRIPTIONS_PATH = TOOLS_DIR / "data" / "tool_prompts.json"
     _prompt_lock = threading.Lock()
@@ -4128,10 +4150,11 @@ class ToolCatalog:
         if not meta or "function" not in meta:
             return []
         sig = inspect.signature(meta["function"])
+        own_descriptions = getattr(meta["function"], "parameter_descriptions", None) or {}
         params = []
         for pname, param in sig.parameters.items():
             required = param.default == inspect.Parameter.empty
-            desc = self.PARAMETER_DESCRIPTIONS.get(pname, "")
+            desc = own_descriptions.get(pname) or self.PARAMETER_DESCRIPTIONS.get(pname, "")
             entry: dict = {"name": pname, "required": required, "description": desc}
             if not required and param.default is not None and str(param.default) != "":
                 entry["default"] = str(param.default)
@@ -4148,6 +4171,7 @@ class ToolCatalog:
         "orchestration": "orchestration.interface_orchestration",
         "scratchpadMemory": "scratchpadMemory.interface_scratchpadMemory",
         "ragMemory": "ragMemory.interface_ragMemory",
+        "mcpServers": "mcpServers.interface_mcpServers",
         "tools": "tools.interface_tools",
         "tools.logic_tools": "tools.logic_tools",
         "tools.promoted_tools": "tools.promoted_tools",
@@ -4230,6 +4254,38 @@ class ToolCatalog:
                 self.load_errors.pop(f"builtin:{name}", None)
             except ValueError as exc:
                 self.load_errors[f"builtin:{name}"] = str(exc)
+
+        for module_name in self.DYNAMIC_TOOL_SOURCES:
+            self._load_dynamic(module_name)
+
+    def _load_dynamic(self, module_name: str) -> None:
+        """Sync tools from a dynamic source (MCP servers): add new ones, drop ones that are gone.
+
+        Never clears the registry, so agents using other tools are unaffected. Built-in and
+        first-party tools win a name clash; the clash is reported in ``load_errors``.
+        """
+        key = f"dynamic:{module_name}"
+        try:
+            entries = importlib.import_module(module_name).catalog_tools()
+        except Exception as exc:
+            self.load_errors[key] = str(exc)
+            return
+        self.load_errors.pop(key, None)
+        current = {name for name, _provider, _func in entries}
+        for name, meta in list(self.registry.items()):
+            if meta.get("dynamic_source") == module_name and name not in current:
+                self.registry.pop(name, None)
+                self.load_errors.pop(f"{key}:{name}", None)
+        for name, provider, func in entries:
+            existing = self.registry.get(name)
+            if existing and existing.get("dynamic_source") == module_name and existing["function"] is not func:
+                self.registry.pop(name, None)  # The server changed this tool's schema.
+            try:
+                self._register(func, name, provider)
+                self.registry[name]["dynamic_source"] = module_name
+                self.load_errors.pop(f"{key}:{name}", None)
+            except ValueError as exc:
+                self.load_errors[f"{key}:{name}"] = str(exc)
 
     def _load_first_party(self, module_name: str, reload: bool) -> None:
         """Import a first-party tool module once; on reload re-register its tools."""
@@ -7336,6 +7392,7 @@ class DirectoryListing(BaseModel):
           <button class="nav-btn" data-tab="dashboard">Squad Folders</button>
           <button class="nav-btn" data-tab="files">File Manager</button>
           <button class="nav-btn" data-tab="knowledge">Knowledge</button>
+          <button class="nav-btn" data-tab="mcp">MCP Servers</button>
           <button class="nav-btn" data-tab="editor">Editor</button>
           <button class="nav-btn" data-tab="codebuilder">Code Builder</button>
           <button class="nav-btn" data-tab="chat">Chat Console</button>
@@ -10730,6 +10787,76 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .rag-add-form { display: grid; gap: 0.5rem; margin-top: 1rem; padding-top: 0.8rem; border-top: 1px solid var(--border-color); }
 .rag-add-form h3 { margin: 0; font-size: 0.92rem; }
 
+/* --- Knowledge tab: sources (TOC) beside the viewed source ------------------------- */
+.kn-page .btn:disabled { opacity: 0.42; filter: grayscale(1); cursor: not-allowed; }
+.kn-page .form-input:disabled { opacity: 0.6; cursor: not-allowed; }
+.kn-layout { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.kn-section-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.kn-section-head h3 { margin: 0; }
+.kn-head-actions, .kn-actions, .kn-schedule, .kn-error-actions { flex-wrap: wrap; align-items: center; }
+.kn-indexing [data-role="job"] { margin: 0 0 0.5rem; overflow-wrap: anywhere; }
+.kn-status { margin: 0; min-height: 1.2em; overflow-wrap: anywhere; }
+.kn-sources > p { margin: 0; }
+.kn-source-list { display: grid; gap: 0.4rem; margin: 0.6rem 0; padding: 0; list-style: none; max-height: 60vh; overflow: auto; }
+.kn-source { display: grid; gap: 0.15rem; width: 100%; padding: 0.55rem 0.65rem; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-elev); color: var(--text-main); font: inherit; text-align: left; cursor: pointer; }
+.kn-source:hover { border-color: var(--primary); }
+.kn-source:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kn-source[aria-current="true"] { border-color: var(--primary); box-shadow: inset 3px 0 0 var(--primary); }
+.kn-source-head { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; min-width: 0; }
+.kn-source-name { font-weight: 600; overflow-wrap: anywhere; }
+.kn-source-group { margin-top: 0.4rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.kn-form { display: grid; gap: 0.4rem; }
+.kn-detail { display: grid; gap: 0.6rem; min-width: 0; }
+.kn-detail > * { margin: 0; }
+.kn-detail-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.kn-detail-head h3 { overflow-wrap: anywhere; }
+.kn-badges { display: inline-flex; gap: 0.35rem; flex-wrap: wrap; }
+.kn-path, .kn-summary { overflow-wrap: anywhere; }
+.kn-id { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.kn-id code { overflow-wrap: anywhere; }
+.kn-docs-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.4rem; }
+.kn-docs-head h4 { margin: 0; font-size: 0.92rem; }
+.kn-filter { width: min(100%, 18rem); }
+.kn-add-text > summary { cursor: pointer; color: var(--primary); font-size: 0.86rem; }
+.kn-add-text .rag-add-form { margin-top: 0.5rem; }
+.kn-add-text .rag-add-form > p { margin: 0; }
+@media (max-width: 900px) {
+  .kn-layout { grid-template-columns: minmax(0, 1fr); }
+  .kn-source-list { max-height: none; }
+  .kn-page .sq-page-head { flex-direction: column; }
+}
+
+/* --- Knowledge folder tree (Knowledge tab and Chat Console Knowledge TOC) ------------ */
+.kt { display: grid; gap: 0.45rem; min-width: 0; }
+.kt-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; flex-wrap: wrap; }
+.kt-summary, .kt-note { margin: 0; overflow-wrap: anywhere; }
+.kt-controls { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.kt-show button[aria-pressed="true"] { background: var(--primary); color: #fff; }
+.kt-tree { max-height: 560px; overflow: auto; padding: 0.35rem 0.5rem; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-dark); }
+.kt-files { list-style: none; margin: 0; padding: 0; }
+.kt-file { padding: 0.3rem 0.25rem; border-bottom: 1px solid var(--border-color); min-width: 0; }
+.kt-files > .kt-file:last-child { border-bottom: 0; }
+.kt-file-line { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; min-width: 0; }
+.kt-file-name { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.kt-file[data-status="unsupported"] .kt-file-name, .kt-file[data-status="google_link"] .kt-file-name,
+.kt-file[data-status="too_large"] .kt-file-name, .kt-file[data-status="failed"] .kt-file-name,
+.kt-file[data-status="skipped"] .kt-file-name, .kt-file[data-status="pending"] .kt-file-name { color: var(--text-muted); }
+.kt-file-meta { white-space: nowrap; }
+.kt-chip { font-size: 0.7rem; padding: 0.1rem 0.45rem; }
+.kt-reason { margin: 0.15rem 0 0; overflow-wrap: anywhere; }
+.kt-folder { margin: 0.15rem 0; }
+.kt-folder-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; padding: 0.3rem 0.25rem; cursor: pointer; border-radius: 4px; list-style: none; }
+.kt-folder-head::-webkit-details-marker { display: none; }
+.kt-folder-head::before { content: "▸"; color: var(--text-muted); width: 0.8rem; flex: 0 0 0.8rem; }
+.kt-folder[open] > .kt-folder-head::before { content: "▾"; }
+.kt-folder-head:hover { background: var(--bg-elev); }
+.kt-folder-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.kt-folder-name { font-weight: 600; overflow-wrap: anywhere; }
+.kt-folder-name::before { content: "📁 "; }
+.kt-folder-body { margin-left: 0.6rem; padding-left: 0.75rem; border-left: 1px solid var(--border-color); }
+.knowledge-catalog-tree { margin-top: 0.55rem; }
+.knowledge-catalog-tree .kt-tree { max-height: 360px; }
+
 .tool-badge {
   font-size: 0.85rem;
   padding: 0.3rem 0.6rem;
@@ -11900,6 +12027,12 @@ export const Api = {
     return get(`/api/rag/documents${query}`);
   },
 
+  /** Every file in a source's folder beside its index: indexed, or not indexed and why. */
+  async getRagCoverage(baseId) {
+    const query = baseId ? `?base_id=${encodeURIComponent(baseId)}` : '';
+    return get(`/api/rag/coverage${query}`);
+  },
+
   async addRagText(title, text, baseId) {
     return send('POST', '/api/rag/documents', { title, text, base_id: baseId });
   },
@@ -12445,6 +12578,45 @@ export const Api = {
     return send('POST', '/api/squad-development/prompt-starter/generate', { model, prompt });
   },
 
+  // --- MCP servers (mcpServers component) ---
+  async getMcpServers() {
+    return get('/api/mcp/servers');
+  },
+  async addMcpServer(server) {
+    return send('POST', '/api/mcp/servers', server);
+  },
+  async updateMcpServer(id, changes) {
+    return send('PUT', `/api/mcp/servers/${encodeURIComponent(id)}`, changes);
+  },
+  async removeMcpServer(id) {
+    return send('DELETE', `/api/mcp/servers/${encodeURIComponent(id)}`);
+  },
+  async setMcpServerEnabled(id, enabled) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`);
+  },
+  async refreshMcpServer(id) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(id)}/refresh`);
+  },
+  async getMcpTools(serverId) {
+    return get(`/api/mcp/tools${serverId ? `?server_id=${encodeURIComponent(serverId)}` : ''}`);
+  },
+  async callMcpTool(serverId, tool, args) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(serverId)}/tools/${encodeURIComponent(tool)}/call`,
+      { arguments: args });
+  },
+  async getRagConnection() {
+    return get('/api/rag/connection');
+  },
+  async openRagManager() {
+    return send('POST', '/api/rag/manager/open');
+  },
+  async stopRagService() {
+    return send('POST', '/api/rag/service/stop');
+  },
+  async startRagService() {
+    return send('POST', '/api/rag/service/start');
+  },
+
 };
 
 ```
@@ -12460,6 +12632,7 @@ import { AppState, esc, refreshAgents, refreshSquads, updateHealthBadge } from '
 import { renderWorkspaceView } from './views/workspace_view.js';
 import { renderFileManagerView } from './views/file_manager_view.js';
 import { renderKnowledgeView } from './views/knowledge_view.js';
+import { renderMcpServersView } from './views/mcp_servers_view.js';
 import { renderSquadsView } from './squads/squads_view.js';
 import { renderAgentsView } from './squads/agents_view.js';
 import { renderToolsView } from './squads/tools_view.js';
@@ -12480,6 +12653,7 @@ const views = {
   dashboard: renderWorkspaceView,
   files: renderFileManagerView,
   knowledge: renderKnowledgeView,
+  mcp: renderMcpServersView,
   editor: renderEditorView,
   codebuilder: renderCodeBuilderView,
   chat: renderChatView,
@@ -12548,6 +12722,7 @@ import { Api } from './api.js';
 import { createIcon, iconSvg } from './icons.js';
 import { appendMarkdown } from './markdown.js';
 import { ragWarningNodes } from './rag_warnings.js';
+import { loadKnowledgeCoverage, renderKnowledgeTree } from './knowledge_tree.js';
 import { setupScratchpadReader } from './scratchpad_reader.js';
 import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
 import { setupSidePanels } from './side_panels.js';
@@ -12803,7 +12978,7 @@ export function renderChatView(container) {
       <div class="scratchpad-dialog-head">
         <div>
           <h2>Knowledge TOC</h2>
-          <p class="text-muted small">Live catalog of saved knowledge branches. Expand a branch to see its indexed documents.</p>
+          <p class="text-muted small">Live catalog of saved knowledge branches. Expand a branch to see its folders, the documents indexed from each, and any files that were not indexed and why.</p>
         </div>
         <div class="root-management-actions">
           <button type="button" class="btn btn-sm" data-catalog-refresh>Refresh</button>
@@ -13226,39 +13401,26 @@ export function renderChatView(container) {
         const id = document.createElement('code');
         id.className = 'knowledge-catalog-id';
         id.textContent = `Branch ID: ${base.id}`;
-        const documents = document.createElement('ul');
-        documents.className = 'knowledge-catalog-documents';
+        // Folder tree of the branch: documents by subfolder, plus files that were not indexed and why.
+        const documents = document.createElement('div');
+        documents.className = 'knowledge-catalog-tree';
         let loaded = false;
         branch.addEventListener('toggle', async () => {
           if (!branch.open || loaded) return;
           loaded = true;
-          const loading = document.createElement('li');
+          const loading = document.createElement('p');
           loading.className = 'text-muted small';
-          loading.textContent = 'Loading indexed documents…';
+          loading.textContent = 'Checking the folder…';
           documents.replaceChildren(loading);
           try {
-            const overview = await Api.getRagDocuments(base.id);
-            documents.replaceChildren();
-            if (!overview.files?.length) {
-              const empty = document.createElement('li');
-              empty.className = 'text-muted small';
-              empty.textContent = 'No indexed documents.';
-              documents.appendChild(empty);
-            } else {
-              overview.files.forEach(file => {
-                const item = document.createElement('li');
-                item.textContent = `${file.name} · ${file.chunks} chunk(s)`;
-                item.title = file.path;
-                documents.appendChild(item);
-              });
-            }
+            const coverage = await loadKnowledgeCoverage(base.id);
+            renderKnowledgeTree(documents, { coverage, readOnly: true, state: {} });
           } catch (error) {
             loaded = false;
-            documents.replaceChildren();
-            const failure = document.createElement('li');
+            const failure = document.createElement('p');
             failure.className = 'text-danger small';
             failure.textContent = `Could not load documents: ${error.message}`;
-            documents.appendChild(failure);
+            documents.replaceChildren(failure);
           }
         });
         branch.append(summary, metadata, ...ragWarningNodes(base.warnings), id, documents);
@@ -16164,6 +16326,280 @@ export function iconSvg(name, size = 16) {
   if (!markup) throw new Error(`Unknown icon: ${name}`);
   return `<svg class="icon" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor"`
     + ` stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${markup}</svg>`;
+}
+
+```
+
+## `frontend/static/js/knowledge_tree.js`
+```javascript
+/**
+ * Knowledge folder tree: every file of a knowledge source grouped by its folder and subfolders,
+ * each with its index status: indexed (type · chunks), or not indexed and why. Built from
+ * RAG-Memory's folder report (/api/rag/coverage); with an older RAG-Memory it falls back to the
+ * indexed documents only. Used by the Knowledge tab and the Chat Console's Knowledge TOC.
+ */
+import { Api } from './api.js';
+
+// In the index (searchable) versus not in it.
+const IN_INDEX = new Set(['indexed', 'changed', 'gone', 'added_text']);
+const NOT_INDEXED = new Set(['pending', 'failed', 'skipped', 'unsupported', 'too_large', 'google_link', 'no_text']);
+const CHIPS = {
+  changed: ['Changed', ''],
+  gone: ['Not in folder', ''],
+  pending: ['Not indexed yet', ''],
+  no_text: ['No text', 'badge-warning'],
+  failed: ['Failed', 'badge-danger'],
+  skipped: ['Skipped', 'badge-warning'],
+  unsupported: ['Not supported', 'badge-warning'],
+  too_large: ['Too large', 'badge-warning'],
+  google_link: ['Google link', 'badge-warning']
+};
+const ADDED_TEXT = '\u0000added-text';
+
+function node(tag, className = '', text = '') {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text) element.textContent = text;
+  return element;
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? '' : 's'}`;
+}
+
+/** A folder report built from the indexed documents only (no folder check possible). */
+export function coverageFromOverview(overview, note) {
+  const root = String(overview.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const files = (overview.files || []).map(file => {
+    const manual = file.type === 'manual';
+    const path = String(file.path || '');
+    const inside = root && path.toLowerCase().startsWith(`${root.toLowerCase()}/`);
+    const relative = manual ? file.name : (inside ? path.slice(root.length + 1) : path);
+    const cut = relative.lastIndexOf('/');
+    return {
+      path,
+      relative,
+      folder: manual || cut < 0 ? '' : relative.slice(0, cut),
+      name: manual ? file.name : relative.slice(cut + 1),
+      type: file.type,
+      chunks: file.chunks,
+      status: manual ? 'added_text' : 'indexed',
+      reason: ''
+    };
+  });
+  return { ...overview, files, folder_checked: false, fallback_note: note };
+}
+
+/** The folder report for a source, or the indexed documents when this RAG-Memory has no report. */
+export async function loadKnowledgeCoverage(baseId, overview = null) {
+  try {
+    return await Api.getRagCoverage(baseId);
+  } catch (_) {
+    const documents = overview || await Api.getRagDocuments(baseId);
+    return coverageFromOverview(documents,
+      'This RAG-Memory cannot check the folder for files it missed; showing indexed documents only.');
+  }
+}
+
+function buildTree(files) {
+  const root = { name: '', path: '', folders: new Map(), files: [] };
+  const added = { name: 'Added text', path: ADDED_TEXT, folders: new Map(), files: [] };
+  files.forEach(file => {
+    if (file.status === 'added_text') {
+      added.files.push(file);
+      return;
+    }
+    let folder = root;
+    (file.folder ? file.folder.split('/') : []).forEach((part, index, parts) => {
+      if (!folder.folders.has(part)) {
+        folder.folders.set(part, { name: part, path: parts.slice(0, index + 1).join('/'), folders: new Map(), files: [] });
+      }
+      folder = folder.folders.get(part);
+    });
+    folder.files.push(file);
+  });
+  if (added.files.length) root.folders.set(ADDED_TEXT, added);
+  return root;
+}
+
+function folderStats(folder, matches) {
+  let total = 0;
+  let missed = 0;
+  let shown = 0;
+  const visit = item => {
+    item.files.forEach(file => {
+      total += 1;
+      if (NOT_INDEXED.has(file.status)) missed += 1;
+      if (matches(file)) shown += 1;
+    });
+    item.folders.forEach(visit);
+  };
+  visit(folder);
+  return { total, missed, shown };
+}
+
+function sortedFolders(folder) {
+  return [...folder.folders.values()].sort((a, b) => {
+    if (a.path === ADDED_TEXT || b.path === ADDED_TEXT) return a.path === ADDED_TEXT ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+}
+
+function summaryText(files, coverage) {
+  const onDisk = files.filter(file => !['added_text', 'gone'].includes(file.status)).length;
+  const indexed = files.filter(file => ['indexed', 'changed'].includes(file.status)).length;
+  const missed = files.filter(file => NOT_INDEXED.has(file.status)).length;
+  const added = files.filter(file => file.status === 'added_text').length;
+  const gone = files.filter(file => file.status === 'gone').length;
+  const parts = coverage.folder_checked
+    ? [`${plural(onDisk, 'file')} in the folder`, `${indexed} indexed`, `${missed} not indexed`]
+    : [`${plural(files.length - added, 'indexed document')}`];
+  if (added) parts.push(`${added} added as text`);
+  if (gone) parts.push(`${gone} no longer in the folder`);
+  return parts.join(' · ');
+}
+
+/**
+ * Render the tree into ``container``. ``state`` (kept by the caller) remembers the show filter,
+ * the filter text and folders the user opened or closed, so refreshes keep the user's place.
+ */
+export function renderKnowledgeTree(container, { coverage, readOnly = false, onRemove = null, state = {} }) {
+  state.show = state.show || 'all';
+  state.filter = state.filter || '';
+  state.folders = state.folders || new Map();
+  const files = coverage.files || [];
+  const query = state.filter.trim().toLowerCase();
+  const filtering = Boolean(query) || state.show !== 'all';
+  const matches = file => (!query || `${file.relative} ${file.name}`.toLowerCase().includes(query))
+    && (state.show === 'all'
+      || (state.show === 'indexed' && IN_INDEX.has(file.status))
+      || (state.show === 'missed' && NOT_INDEXED.has(file.status)));
+
+  const scroller = container.querySelector('.kt-tree');
+  const scroll = scroller ? scroller.scrollTop : 0;
+  container.replaceChildren();
+  container.classList.add('kt');
+
+  // Header: what is in the folder, a show filter, expand and collapse.
+  const head = node('div', 'kt-head');
+  head.append(node('p', 'kt-summary small', summaryText(files, coverage)));
+  const controls = node('div', 'kt-controls');
+  const show = node('div', 'cb-segmented kt-show');
+  show.setAttribute('role', 'group');
+  show.setAttribute('aria-label', 'Show files');
+  const missedCount = files.filter(file => NOT_INDEXED.has(file.status)).length;
+  const indexedCount = files.filter(file => IN_INDEX.has(file.status)).length;
+  [['all', `All ${files.length}`], ['indexed', `Indexed ${indexedCount}`], ['missed', `Not indexed ${missedCount}`]]
+    .forEach(([value, label]) => {
+      const button = node('button', '', label);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(state.show === value));
+      if (value === 'missed' && !coverage.folder_checked) button.disabled = true;
+      button.addEventListener('click', () => {
+        state.show = value;
+        renderKnowledgeTree(container, { coverage, readOnly, onRemove, state });
+      });
+      show.append(button);
+    });
+  const expand = node('button', 'btn btn-sm', 'Expand all');
+  const collapse = node('button', 'btn btn-sm', 'Collapse all');
+  expand.type = collapse.type = 'button';
+  controls.append(show, expand, collapse);
+  head.append(controls);
+  container.append(head);
+  const notes = [];
+  if (!coverage.folder_checked) {
+    notes.push(coverage.fallback_note || 'The folder is unavailable, so missed files cannot be checked; showing indexed documents only.');
+  }
+  if (coverage.truncated) notes.push('This folder is very large; only the first files are listed.');
+  notes.forEach(text => container.append(node('p', 'kt-note small text-muted', text)));
+
+  const tree = node('div', 'kt-tree');
+  const root = buildTree(files);
+
+  function fileRow(file) {
+    const item = node('li', 'kt-file');
+    item.dataset.status = file.status;
+    const line = node('div', 'kt-file-line');
+    const name = node('span', 'kt-file-name', file.name);
+    name.title = file.status === 'added_text' ? `Added text: ${file.name}` : file.path;
+    line.append(name);
+    if (CHIPS[file.status]) {
+      const [label, tone] = CHIPS[file.status];
+      line.append(node('span', `badge kt-chip ${tone}`.trim(), label));
+    }
+    if (IN_INDEX.has(file.status) || file.status === 'no_text') {
+      line.append(node('span', 'kt-file-meta small text-muted',
+        file.status === 'added_text' ? plural(file.chunks || 0, 'chunk') : `${file.type} · ${plural(file.chunks || 0, 'chunk')}`));
+    } else {
+      line.append(node('span', 'kt-file-meta small text-muted', file.type));
+    }
+    if (onRemove && (IN_INDEX.has(file.status) || file.status === 'no_text')) {
+      const remove = node('button', 'btn btn-sm btn-danger', 'Remove');
+      remove.type = 'button';
+      remove.title = 'Remove from the index; the file on disk is not touched';
+      remove.setAttribute('aria-label', `Remove ${file.name} from the index`);
+      remove.disabled = readOnly;
+      remove.addEventListener('click', () => onRemove(file, remove));
+      line.append(remove);
+    }
+    item.append(line);
+    if (file.reason) {
+      const tone = ['failed'].includes(file.status) ? 'text-danger'
+        : NOT_INDEXED.has(file.status) && file.status !== 'pending' ? 'text-warning' : 'text-muted';
+      item.append(node('p', `kt-reason small ${tone}`, file.reason));
+    }
+    return item;
+  }
+
+  function fillFolder(target, folder) {
+    const shownFiles = folder.files
+      .filter(matches)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    if (shownFiles.length) {
+      const list = node('ul', 'kt-files');
+      shownFiles.forEach(file => list.append(fileRow(file)));
+      target.append(list);
+    }
+    sortedFolders(folder).forEach(child => {
+      const stats = folderStats(child, matches);
+      if (filtering && !stats.shown) return;
+      const details = node('details', 'kt-folder');
+      details.dataset.path = child.path;
+      const defaultOpen = filtering || stats.missed > 0;
+      details.open = !filtering && state.folders.has(child.path) ? state.folders.get(child.path) : defaultOpen;
+      const summary = node('summary', 'kt-folder-head');
+      summary.append(node('span', 'kt-folder-name', child.name));
+      const meta = [plural(stats.total, child.path === ADDED_TEXT ? 'text' : 'file')];
+      if (filtering) meta.push(`${stats.shown} shown`);
+      if (coverage.folder_checked && child.path !== ADDED_TEXT) {
+        meta.push(stats.missed ? `⚠ ${stats.missed} not indexed` : 'all indexed');
+      }
+      summary.append(node('span', `kt-folder-meta small ${stats.missed ? 'text-warning' : 'text-muted'}`, meta.join(' · ')));
+      details.append(summary);
+      const body = node('div', 'kt-folder-body');
+      fillFolder(body, child);
+      details.append(body);
+      // Remember only what differs from the default, and never the forced-open state while filtering.
+      details.addEventListener('toggle', () => {
+        if (filtering) return;
+        if (details.open === defaultOpen) state.folders.delete(child.path);
+        else state.folders.set(child.path, details.open);
+      });
+      target.append(details);
+    });
+  }
+
+  fillFolder(tree, root);
+  if (!tree.childElementCount) {
+    tree.append(node('p', 'text-muted small', files.length ? 'No files match.' : 'This folder has no files.'));
+  }
+  container.append(tree);
+  tree.scrollTop = scroll;
+
+  const setAll = open => tree.querySelectorAll('details.kt-folder').forEach(details => { details.open = open; });
+  expand.addEventListener('click', () => setAll(true));
+  collapse.addEventListener('click', () => setAll(false));
 }
 
 ```
@@ -23733,13 +24169,17 @@ const CATEGORIES = [
     'run_code_in_editor', 'preview_editor_code', 'inspect_http_routes', 'preview_code_change',
   ] },
   { label: 'User interaction & utilities', names: ['ask_user_window', 'ask_user_questions', 'calculator'] },
+  { label: 'MCP server tools', names: [] },
   { label: 'Other tools', names: [] },
 ];
 
 const byName = new Map(CATEGORIES.flatMap(category => category.names.map(name => [name, category.label])));
 
 export function toolCategory(tool) {
-  return byName.get(tool.name) || 'Other tools';
+  if (byName.has(tool.name)) return byName.get(tool.name);
+  // Tools discovered on MCP servers (provider "mcp:<server id>") group together.
+  if (String(tool.provider || '').startsWith('mcp:')) return 'MCP server tools';
+  return 'Other tools';
 }
 
 export function groupTools(tools) {
@@ -30195,193 +30635,697 @@ export function renderInventoryView(container, payload = null) {
 
 ## `frontend/static/js/views/knowledge_view.js`
 ```javascript
-/** Manage knowledge sources and their background indexing jobs. */
+/**
+ * Knowledge tab: every knowledge source with its counts (the knowledge TOC), the documents and
+ * actions of the source being viewed, and the shared background indexing job.
+ *
+ * Viewing a source never changes the default source; "Make default" does. Every per-source
+ * action names its branch explicitly, so any source can be browsed and managed.
+ */
 import { Api } from '../api.js';
-import { AppState, esc } from '../shell.js';
+import { AppState } from '../shell.js';
 import { ragWarningNodes } from '../rag_warnings.js';
+import { loadKnowledgeCoverage, renderKnowledgeTree } from '../knowledge_tree.js';
+
+const ACTIVE_JOB = ['queued', 'running', 'pausing', 'stopping'];
+const BLOCKING_JOB = ['queued', 'running', 'pausing', 'paused', 'stopping', 'awaiting_decision'];
+const STOPPABLE_JOB = ['queued', 'running', 'pausing', 'paused', 'awaiting_decision'];
+const JOB_LABELS = {
+  queued: 'Starting',
+  running: 'Indexing',
+  pausing: 'Pausing after current file',
+  stopping: 'Stopping after current file',
+  stopped: 'Stopped',
+  awaiting_decision: 'Waiting for your choice',
+  paused: 'Paused',
+  completed: 'Complete',
+  completed_with_skips: 'Complete (some files skipped)',
+  completed_with_errors: 'Complete with errors',
+  unavailable: 'Folder unavailable',
+  failed: 'Failed',
+  idle: 'Waiting to start'
+};
+const JOB_BADGES = {
+  queued: ['Indexing', 'badge-accent'],
+  running: ['Indexing', 'badge-accent'],
+  pausing: ['Pausing', 'badge-warning'],
+  stopping: ['Stopping', 'badge-warning'],
+  paused: ['Paused', 'badge-warning'],
+  awaiting_decision: ['Needs a choice', 'badge-warning']
+};
+const DEFAULT_TIP = 'Agents and searches use the default source when no branch is named.';
+const RUNNING_REFRESH_MS = 10000;
+
+function node(tag, className = '', text = '') {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text) element.textContent = text;
+  return element;
+}
+
+function button(label, className = 'btn btn-sm', title = '') {
+  const element = node('button', className, label);
+  element.type = 'button';
+  if (title) element.title = title;
+  return element;
+}
+
+function plural(count, word) {
+  const value = Number(count) || 0;
+  return `${value} ${word}${value === 1 ? '' : 's'}`;
+}
+
+function isRunning(status) {
+  return ACTIVE_JOB.includes(status) || status === 'awaiting_decision';
+}
 
 export function renderKnowledgeView(container) {
   container.innerHTML = `
-    <div class="sq-page">
+    <div class="sq-page kn-page">
       <header class="sq-page-head">
         <div>
-          <h2>Knowledge sources</h2>
-          <p class="text-muted">Manage indexed folders used by knowledge retrieval.</p>
+          <h2>Knowledge</h2>
+          <p class="text-muted">Browse every knowledge source and its indexed documents, and manage indexing.</p>
+          <p class="small text-muted" data-role="rag-connection" role="status" aria-live="polite"></p>
+        </div>
+        <div class="root-management-actions kn-head-actions">
+          <button class="btn" type="button" data-role="rag-start"
+            title="Start RAG-Memory (knowledge tools work again)">Start RAG</button>
+          <button class="btn btn-danger" type="button" data-role="rag-stop"
+            title="Stop RAG-Memory; a running scan pauses and resumes on the next start">Stop RAG</button>
+          <button class="btn" type="button" data-role="open-manager"
+            title="Open the RAG-Memory Manager window on this computer">Open RAG Manager</button>
         </div>
       </header>
-      <section class="card root-management">
-        <h3>Sources</h3>
-        <ul class="root-path-list rag-base-list" data-role="sources" aria-label="Knowledge sources">
-          <li class="text-muted small">Loading sources…</li>
-        </ul>
-        <p class="small" data-role="status" role="status" aria-live="polite"></p>
-        <details class="ov-add-source" open>
-          <summary>Add a knowledge source</summary>
-          <form data-role="add-source">
-            <label class="small" for="knowledge-name">Source name</label>
-            <input id="knowledge-name" class="form-input" name="name" type="text" required
-              placeholder="Business decisions">
-            <label class="small" for="knowledge-path">Folder to index</label>
-            <textarea id="knowledge-path" class="form-input root-path-input" name="path" rows="2" required
-              placeholder="E:\\Documents\\Knowledge"></textarea>
-            <button class="btn btn-primary" type="submit">Save knowledge source</button>
-          </form>
-        </details>
-      </section>
-      <section class="card root-management">
-        <h3>Indexing</h3>
-        <div class="root-management-actions">
-          <button class="btn" type="button" data-action="index">Index selected source</button>
-          <button class="btn" type="button" data-action="pause">Pause</button>
-          <button class="btn btn-danger" type="button" data-action="stop">Stop indexing</button>
-          <button class="btn" type="button" data-action="resume">Resume</button>
-          <button class="btn btn-danger" type="button" data-action="clear">Clear selected index</button>
+
+      <section class="card kn-indexing" aria-labelledby="kn-indexing-title">
+        <div class="kn-section-head">
+          <h3 id="kn-indexing-title">Indexing</h3>
+          <div class="root-management-actions">
+            <button class="btn btn-sm" type="button" data-job="pause">Pause</button>
+            <button class="btn btn-sm btn-danger" type="button" data-job="stop">Stop indexing</button>
+            <button class="btn btn-sm" type="button" data-job="resume">Resume</button>
+          </div>
         </div>
         <p class="small" data-role="job" role="status" aria-live="polite">Loading indexing status…</p>
-        <div class="root-management-actions" data-role="error-actions" hidden>
-          <span class="small" data-role="error-question"></span>
-          <button class="btn" type="button" data-action="error-retry">Retry this file</button>
-          <button class="btn" type="button" data-action="error-skip">Skip this file</button>
-          <button class="btn btn-danger" type="button" data-action="error-skip-all">Skip all remaining errors</button>
+        <div class="root-management-actions kn-schedule">
+          <label class="small" for="kn-resume-at">Resume a paused scan at</label>
+          <input id="kn-resume-at" class="form-input" type="datetime-local">
+          <button class="btn btn-sm" type="button" data-job="schedule">Schedule resume</button>
+        </div>
+        <div class="root-management-actions kn-error-actions" data-role="error-actions" hidden>
+          <span class="small">Retry this file, skip only it, or skip all remaining errors?</span>
+          <button class="btn btn-sm" type="button" data-job="error-retry">Retry this file</button>
+          <button class="btn btn-sm" type="button" data-job="error-skip">Skip this file</button>
+          <button class="btn btn-sm btn-danger" type="button" data-job="error-skip-all">Skip all remaining errors</button>
         </div>
       </section>
+
+      <p class="small kn-status" data-role="status" role="status" aria-live="polite"></p>
+
+      <div class="kn-layout">
+        <section class="card kn-sources" aria-labelledby="kn-sources-title">
+          <div class="kn-section-head">
+            <h3 id="kn-sources-title">Sources</h3>
+            <button class="btn btn-sm" type="button" data-role="refresh"
+              title="Reload sources, documents and indexing status">Refresh</button>
+          </div>
+          <p class="small text-muted">Pick a source to see its documents and actions.</p>
+          <ul class="kn-source-list" data-role="sources" aria-label="Knowledge sources">
+            <li class="text-muted small">Loading sources…</li>
+          </ul>
+          <details class="ov-add-source" data-role="add-panel">
+            <summary>Add a knowledge source</summary>
+            <form class="kn-form" data-role="add-source">
+              <label class="small" for="knowledge-name">Source name</label>
+              <input id="knowledge-name" class="form-input" name="name" type="text" required
+                placeholder="Business decisions">
+              <label class="small" for="knowledge-path">Folder to index</label>
+              <textarea id="knowledge-path" class="form-input root-path-input" name="path" rows="2" required
+                placeholder="E:\\Documents\\Knowledge"></textarea>
+              <button class="btn btn-primary" type="submit">Save knowledge source</button>
+            </form>
+          </details>
+        </section>
+
+        <section class="card kn-detail" data-role="detail" aria-label="Selected knowledge source">
+          <p class="text-muted">Loading…</p>
+        </section>
+      </div>
     </div>`;
 
-  const sourceList = container.querySelector('[data-role="sources"]');
-  const status = container.querySelector('[data-role="status"]');
-  const jobStatus = container.querySelector('[data-role="job"]');
-  const selectedActionButtons = [...container.querySelectorAll('[data-action]')];
+  const page = container.querySelector('.kn-page');
+  const $ = selector => page.querySelector(selector);
+  const sourceList = $('[data-role="sources"]');
+  const detail = $('[data-role="detail"]');
+  const status = $('[data-role="status"]');
+  const jobStatus = $('[data-role="job"]');
+  const resumeAtInput = $('#kn-resume-at');
+  const errorActions = $('[data-role="error-actions"]');
+  const addPanel = $('[data-role="add-panel"]');
+
   let sources = [];
-  let selectedSourceId = null;
+  let viewedSourceId = null;
+  let frame = null; // Live references into the detail panel of the viewed source.
+  let job = { status: 'idle' };
+  let documentsToken = 0;
+  let lastSourcesRefresh = 0;
+  let refreshing = false;
 
   function showStatus(message, kind = 'muted') {
     status.textContent = message;
-    status.className = `small text-${kind}`;
+    status.className = `small kn-status text-${kind}`;
   }
 
-  function renderSources() {
-    sourceList.replaceChildren();
-    sources.forEach(source => {
-      const item = document.createElement('li');
-      item.className = `rag-base-item${source.selected ? ' rag-base-selected' : ''}`;
-      item.dataset.sourceId = source.id;
-      const name = document.createElement('strong');
-      name.textContent = `${source.name}${source.active ? '' : ' (archived)'}`;
-      const path = document.createElement('code');
-      path.textContent = source.path;
-      const detail = document.createElement('span');
-      detail.className = 'small text-muted';
-      detail.textContent = `${source.selected ? 'Selected · ' : ''}${source.exists ? 'Folder available' : 'Folder unavailable'}${source.cloud_provider ? ` · ${source.cloud_provider}` : ''} · ${source.documents} document(s) · ${source.chunks} chunks`;
-      const actions = document.createElement('div');
-      actions.className = 'root-management-actions';
-      const addAction = (label, action, disabled = false) => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'btn btn-sm';
-        button.textContent = label;
-        button.dataset.sourceAction = action;
-        button.disabled = disabled;
-        actions.appendChild(button);
-      };
-      addAction(source.selected ? 'Selected' : 'Select', 'select', source.selected || !source.active);
-      addAction('Open folder', 'open', !source.exists);
-      addAction('Rename', 'rename');
-      addAction(source.active ? 'Archive' : 'Restore', source.active ? 'archive' : 'restore');
-      addAction('Delete branch', 'delete');
-      item.append(name, path, detail, ...ragWarningNodes(source.warnings), actions);
-      sourceList.appendChild(item);
-    });
-    if (!sources.length) {
-      const empty = document.createElement('li');
-      empty.className = 'text-muted small';
-      empty.textContent = 'No knowledge sources yet.';
-      sourceList.appendChild(empty);
+  const sourceById = id => sources.find(source => source.id === id);
+  const defaultSourceId = () => sources.find(source => source.selected)?.id || null;
+
+  /** RAG-Memory moves the default on add, restore and delete; say so when it happened. */
+  function defaultChangeNote(beforeId) {
+    const now = sources.find(source => source.selected);
+    return now && now.id !== beforeId ? ` "${now.name}" is now the default source.` : '';
+  }
+
+  // --- RAG-Memory service (the standalone app) ----------------------------------------------
+
+  const connectionLine = $('[data-role="rag-connection"]');
+  const startButton = $('[data-role="rag-start"]');
+  const stopButton = $('[data-role="rag-stop"]');
+  const openManagerButton = $('[data-role="open-manager"]');
+
+  function showConnection(info) {
+    const target = info.target || {};
+    const where = (info.health && info.health.home) || target.url || '';
+    let text;
+    if (info.connected) {
+      text = `RAG-Memory: ${target.name || 'connected'} · ${where}`
+        + (info.stops_with_novous ? ' · stops when Novous stops' : '');
+    } else if (info.stopped_by_user) {
+      text = 'RAG-Memory is stopped. Click Start RAG to start it.';
+    } else {
+      text = `RAG-Memory is not connected (${info.problem || target.url || 'unknown'}).`;
     }
+    connectionLine.textContent = text;
+    connectionLine.className = `small text-${info.connected ? 'muted' : 'danger'}`;
+    startButton.disabled = info.connected || !info.can_control;
+    stopButton.disabled = !info.connected || !info.can_control;
+  }
+
+  function refreshConnection() {
+    return Api.getRagConnection().then(showConnection).catch(() => { connectionLine.textContent = ''; });
+  }
+
+  stopButton.addEventListener('click', async () => {
+    if (!confirm('Stop RAG-Memory? Knowledge tools stop working until you click Start RAG. '
+      + 'A scan in progress pauses and resumes on the next start.')) return;
+    stopButton.disabled = true;
+    showStatus('Stopping RAG-Memory…');
+    try {
+      const result = await Api.stopRagService();
+      showConnection(result.connection);
+      showStatus('RAG-Memory is stopping. It stays off until you click Start RAG.', 'success');
+      setTimeout(refreshConnection, 4000);
+    } catch (error) {
+      showStatus(`Could not stop RAG-Memory: ${error.message}`, 'danger');
+      refreshConnection();
+    }
+  });
+
+  startButton.addEventListener('click', async () => {
+    startButton.disabled = true;
+    showStatus('Starting RAG-Memory… (this can take a few seconds)');
+    try {
+      const result = await Api.startRagService();
+      showConnection(result.connection);
+      showStatus('RAG-Memory is running.', 'success');
+      await refreshAll();
+    } catch (error) {
+      showStatus(`Could not start RAG-Memory: ${error.message}`, 'danger');
+      refreshConnection();
+    }
+  });
+
+  openManagerButton.addEventListener('click', async () => {
+    openManagerButton.disabled = true;
+    try {
+      await Api.openRagManager();
+      showStatus('RAG-Memory Manager is opening in its own window.', 'success');
+    } catch (error) {
+      showStatus(`Could not open the RAG-Memory Manager: ${error.message}`, 'danger');
+    } finally {
+      setTimeout(() => { openManagerButton.disabled = false; }, 2000);
+    }
+  });
+
+  // --- Sources (the knowledge TOC) ----------------------------------------------------------
+
+  function jobBadge(source) {
+    if (job.base_id !== source.id) return null;
+    const badge = JOB_BADGES[job.status];
+    return badge ? node('span', `badge ${badge[1]}`, badge[0]) : null;
+  }
+
+  function sourceRow(source) {
+    const item = node('li');
+    const row = button('', 'kn-source');
+    row.dataset.sourceId = source.id;
+    row.title = source.path;
+    if (source.id === viewedSourceId) row.setAttribute('aria-current', 'true');
+    const head = node('span', 'kn-source-head');
+    head.append(node('span', 'kn-source-name', source.name));
+    if (source.selected) head.append(node('span', 'badge badge-success', 'Default'));
+    const running = jobBadge(source);
+    if (running) head.append(running);
+    row.append(head, node('span', 'small text-muted',
+      `${plural(source.documents, 'doc')} · ${plural(source.chunks, 'chunk')}`));
+    const problems = [];
+    if (!source.exists) problems.push('folder unavailable');
+    if (source.warnings?.length) problems.push(plural(source.warnings.length, 'warning'));
+    if (problems.length) row.append(node('span', 'small text-warning', `⚠ ${problems.join(' · ')}`));
+    item.append(row);
+    return item;
+  }
+
+  function renderSourceList() {
+    const focused = sourceList.contains(document.activeElement) ? document.activeElement.dataset.sourceId : null;
+    sourceList.replaceChildren();
+    const active = sources.filter(source => source.active);
+    const archived = sources.filter(source => !source.active);
+    active.forEach(source => sourceList.append(sourceRow(source)));
+    if (archived.length) {
+      sourceList.append(node('li', 'kn-source-group small text-muted', `Archived (${archived.length})`));
+      archived.forEach(source => sourceList.append(sourceRow(source)));
+    }
+    if (!sources.length) {
+      sourceList.append(node('li', 'text-muted small', 'No knowledge sources yet. Add one below.'));
+    }
+    if (focused) sourceList.querySelector(`[data-source-id="${CSS.escape(focused)}"]`)?.focus();
   }
 
   async function loadSources() {
     const data = await Api.getRagBases();
     sources = data.bases || [];
-    selectedSourceId = sources.find(source => source.selected && source.active)?.id
-      || (sources.some(source => source.id === selectedSourceId && source.active)
-        ? selectedSourceId
-        : sources.find(source => source.active)?.id)
-      || null;
-    if (!sources.some(source => source.id === selectedSourceId)) selectedSourceId = null;
-    renderSources();
-    const selected = sources.find(source => source.id === selectedSourceId);
-    showStatus(selected
-      ? `Selected source: ${selected.name} — ${selected.path}${selected.exists ? '' : ' (folder unavailable)'}` +
-        (selected.cloud_provider ? ` · ${selected.cloud_provider} folder: online-only files are downloaded before indexing` : '')
-      : 'No knowledge sources yet. Save a named source to create the first branch.');
+    lastSourcesRefresh = Date.now();
+    if (!sourceById(viewedSourceId)) {
+      viewedSourceId = (sources.find(source => source.selected && source.active)
+        || sources.find(source => source.active) || sources[0])?.id || null;
+    }
+    renderSourceList();
   }
 
-  function renderJob(job) {
+  sourceList.addEventListener('click', event => {
+    const row = event.target.closest('[data-source-id]');
+    if (!row) return;
+    if (row.dataset.sourceId !== viewedSourceId) viewSource(row.dataset.sourceId);
+    // One-column layout (narrow window): the details sit below the list, so bring them into view.
+    if (window.matchMedia('(max-width: 900px)').matches) detail.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  $('[data-role="add-source"]').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const submit = form.querySelector('[type="submit"]');
+    submit.disabled = true;
+    const defaultBefore = defaultSourceId();
+    try {
+      const added = await Api.addRagBase(String(data.get('name')).trim(), String(data.get('path')).trim());
+      form.reset();
+      viewedSourceId = added.id;
+      await loadSources();
+      await showViewed({ rebuild: true });
+      showStatus(`Saved "${added.name}" for ${added.path}.${defaultChangeNote(defaultBefore)} `
+        + 'Click Index this source to index its folder.', 'success');
+    } catch (error) {
+      showStatus(`Could not save source: ${error.message}`, 'danger');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  // --- The viewed source: details, actions, documents, add text ------------------------------
+
+  function frameKey(source) {
+    return [source.id, source.name, source.active, source.selected, source.exists, source.path].join('|');
+  }
+
+  function viewSource(id) {
+    viewedSourceId = id;
+    renderSourceList();
+    showViewed({ rebuild: true });
+  }
+
+  async function showViewed({ rebuild = false } = {}) {
+    const source = sourceById(viewedSourceId);
+    if (!source) {
+      frame = null;
+      detail.replaceChildren(node('p', 'text-muted', sources.length
+        ? 'Pick a source on the left to see its documents.'
+        : 'No knowledge sources yet. Open "Add a knowledge source" to create the first branch.'));
+      return;
+    }
+    if (rebuild || !frame || frame.key !== frameKey(source)) buildFrame(source);
+    await loadDocuments();
+  }
+
+  function buildFrame(source) {
+    // Keep what the user typed when the same source is redrawn (e.g. after a rename).
+    const previous = frame && frame.sourceId === source.id ? frame : null;
+    const readOnly = !source.active;
+
+    const head = node('div', 'kn-detail-head');
+    const badges = node('span', 'kn-badges');
+    head.append(node('h3', '', source.name), badges);
+
+    const where = node('p', 'small text-muted kn-path',
+      `${source.path}${source.exists ? '' : ' (folder unavailable)'}`
+      + (source.cloud_provider ? ` · ${source.cloud_provider} folder: online-only files are downloaded before indexing` : ''));
+
+    const idLine = node('div', 'kn-id small');
+    const idCode = node('code', '', source.id);
+    const copy = button('Copy', 'btn btn-sm btn-ghost', 'Copy the branch ID');
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(source.id);
+        showStatus('Branch ID copied.', 'success');
+      } catch (_) {
+        const range = document.createRange();
+        range.selectNodeContents(idCode);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        showStatus('Branch ID selected: press Ctrl+C to copy it.');
+      }
+    });
+    idLine.append(node('span', 'text-muted', 'Branch ID'), idCode, copy);
+
+    const parts = [head, where, idLine];
+    if (readOnly) {
+      parts.push(node('p', 'small text-warning',
+        'This source is archived. Its index is kept and agents can still search it. Restore it to index or change it.'));
+    }
+    const warnings = node('div', 'kn-warnings');
+    const summary = node('p', 'kn-summary', 'Loading documents…');
+
+    const actions = node('div', 'root-management-actions kn-actions');
+    const buttons = {
+      makeDefault: button(source.selected ? 'Default source' : 'Make default', 'btn btn-sm', DEFAULT_TIP),
+      index: button('Index this source', 'btn btn-sm btn-primary', 'Index new and changed files in this folder'),
+      open: button('Open folder', 'btn btn-sm', 'Open this folder on this computer'),
+      rename: button('Rename'),
+      archive: button(source.active ? 'Archive' : 'Restore', 'btn btn-sm',
+        source.active ? 'Stop indexing this source and stop using it as the default; its folder and index are kept'
+          : 'Make this source active again with its saved index'),
+      clear: button('Clear index', 'btn btn-sm btn-danger', 'Remove everything indexed from this source; files on disk stay'),
+      remove: button('Delete branch', 'btn btn-sm btn-danger', 'Delete this source and its index; the folder and files stay')
+    };
+    Object.entries({
+      makeDefault: 'default', index: 'index', open: 'open', rename: 'rename',
+      archive: source.active ? 'archive' : 'restore', clear: 'clear', remove: 'delete'
+    }).forEach(([key, action]) => {
+      buttons[key].addEventListener('click', () => sourceAction(action, source.id));
+      actions.append(buttons[key]);
+    });
+
+    // Folder tree: every file in the folder with its subfolder, indexed or not and why.
+    const treeState = previous?.treeState || {};
+    const docsHead = node('div', 'kn-docs-head');
+    const filter = node('input', 'form-input kn-filter');
+    filter.type = 'search';
+    filter.placeholder = 'Filter by name or folder';
+    filter.setAttribute('aria-label', `Filter files in ${source.name}`);
+    filter.value = treeState.filter || '';
+    filter.addEventListener('input', () => {
+      treeState.filter = filter.value;
+      renderFiles();
+    });
+    docsHead.append(node('h4', '', 'Folder contents'), filter);
+    const tree = node('div', 'kn-tree');
+    tree.setAttribute('aria-label', `Files in ${source.name}`);
+    tree.append(node('p', 'small text-muted', 'Checking the folder…'));
+
+    const addText = node('details', 'kn-add-text');
+    addText.open = previous?.addText.open || false;
+    const form = node('form', 'rag-add-form');
+    const titleInput = node('input', 'form-input');
+    titleInput.type = 'text';
+    titleInput.required = true;
+    titleInput.placeholder = 'Text title (the same title replaces it)';
+    titleInput.setAttribute('aria-label', 'Text title');
+    titleInput.value = previous?.titleInput.value || '';
+    const textInput = node('textarea', 'form-input');
+    textInput.rows = 5;
+    textInput.required = true;
+    textInput.placeholder = 'Text to add to this source';
+    textInput.setAttribute('aria-label', 'Text to add');
+    textInput.value = previous?.textInput.value || '';
+    const addButton = node('button', 'btn btn-sm btn-primary', 'Add text');
+    addButton.type = 'submit';
+    const addRow = node('div', 'root-management-actions');
+    addRow.append(addButton);
+    form.append(
+      node('p', 'small text-muted', 'Saved as a document in this source; agents can search it once it is added.'),
+      titleInput, textInput, addRow);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      addTextToSource(source.id);
+    });
+    addText.append(node('summary', '', 'Add text to this source'), form);
+
+    parts.push(warnings, summary, actions, docsHead, tree, addText);
+    detail.replaceChildren(...parts);
+    frame = {
+      sourceId: source.id, key: frameKey(source), badges, warnings, summary, tree, treeState, filter,
+      addText, titleInput, textInput, addButton, buttons, coverage: null
+    };
+    applyJobState();
+  }
+
+  async function loadDocuments() {
+    const target = frame;
+    if (!target) return;
+    const token = ++documentsToken;
+    try {
+      const overview = await Api.getRagDocuments(target.sourceId);
+      const coverage = await loadKnowledgeCoverage(target.sourceId, overview);
+      if (token !== documentsToken || frame !== target) return;
+      target.coverage = coverage;
+      target.warnings.replaceChildren(...ragWarningNodes(overview.warnings));
+      const types = Object.entries(overview.types || {})
+        .sort((a, b) => b[1] - a[1])
+        .map(([type, total]) => `${type} ${total}`).join(', ');
+      target.summary.textContent = `${plural(overview.documents, 'document')} · ${plural(overview.chunks, 'chunk')}`
+        + (types ? ` · ${types}` : '');
+      target.summary.className = 'kn-summary';
+      renderFiles();
+    } catch (error) {
+      if (token !== documentsToken || frame !== target) return;
+      target.summary.textContent = `Could not load documents: ${error.message}`;
+      target.summary.className = 'kn-summary text-danger';
+    }
+  }
+
+  function renderFiles() {
+    const target = frame;
+    if (!target?.coverage) return;
+    renderKnowledgeTree(target.tree, {
+      coverage: target.coverage,
+      readOnly: !sourceById(target.sourceId)?.active,
+      onRemove: removeDocument,
+      state: target.treeState
+    });
+  }
+
+  async function removeDocument(file, control) {
+    const target = frame;
+    if (!confirm(`Remove "${file.name}" from the index? The file on disk is not touched.`)) return;
+    control.disabled = true;
+    try {
+      await Api.deleteRagDocument(file.path, target.sourceId);
+      showStatus(`Removed ${file.name} from the index.`, 'success');
+      await loadSources();
+      await showViewed();
+    } catch (error) {
+      showStatus(`Could not remove ${file.name}: ${error.message}`, 'danger');
+      control.disabled = false;
+    }
+  }
+
+  async function addTextToSource(sourceId) {
+    const target = frame;
+    const source = sourceById(sourceId);
+    if (!target || !source?.active) return;
+    const title = target.titleInput.value.trim();
+    const text = target.textInput.value;
+    if (!title || !text.trim()) return;
+    target.addButton.disabled = true;
+    showStatus('Embedding text…');
+    try {
+      const result = await Api.addRagText(title, text, sourceId);
+      target.titleInput.value = '';
+      target.textInput.value = '';
+      showStatus(`Added "${title}" to "${source.name}" (${plural(result.chunks, 'chunk')}).`, 'success');
+      await loadSources();
+      await showViewed();
+    } catch (error) {
+      showStatus(`Could not add text: ${error.message}`, 'danger');
+    } finally {
+      applyJobState();
+    }
+  }
+
+  const ACTION_TEXT = {
+    default: 'make it the default source', index: 'start indexing', open: 'open the folder',
+    rename: 'rename the source', archive: 'archive the source', restore: 'restore the source',
+    clear: 'clear the index', delete: 'delete the branch'
+  };
+
+  async function sourceAction(action, sourceId) {
+    const source = sourceById(sourceId);
+    if (!source) return;
+    const defaultBefore = defaultSourceId();
+    Object.values(frame?.buttons || {}).forEach(control => { control.disabled = true; });
+    try {
+      if (action === 'default') {
+        await Api.selectRagBase(source.id);
+        await loadSources();
+        showStatus(`"${source.name}" is now the default source.`, 'success');
+      } else if (action === 'index') {
+        const started = await Api.reindexRag(source.id);
+        renderJob(started);
+        if (started.status === 'paused') {
+          showStatus('The previous scan is still paused. Resume it to finish the remaining files.', 'warning');
+        } else if (['queued', 'running'].includes(started.status)) {
+          showStatus(`Indexing "${source.name}".`, 'success');
+        } else {
+          showStatus(`The scan was not started (status: ${started.status}).`, 'warning');
+        }
+      } else if (action === 'open') {
+        await Api.openRagBaseFolder(source.id);
+        showStatus(`Opened the folder for "${source.name}".`, 'success');
+      } else if (action === 'rename') {
+        const name = prompt('New knowledge source name:', source.name);
+        if (name === null || !name.trim()) return;
+        await Api.renameRagBase(source.id, name);
+        await loadSources();
+        showStatus(`Renamed the source to "${name.trim()}".`, 'success');
+      } else if (action === 'archive') {
+        if (!confirm(`Archive "${source.name}"? Its folder and index are kept, and agents can still search it.`)) return;
+        await Api.archiveRagBase(source.id);
+        await loadSources();
+        showStatus(`Archived "${source.name}".`, 'success');
+      } else if (action === 'restore') {
+        await Api.restoreRagBase(source.id);
+        await loadSources();
+        showStatus(`Restored "${source.name}" with its saved folder and index.${defaultChangeNote(defaultBefore)}`, 'success');
+      } else if (action === 'clear') {
+        if (!confirm(`Clear the saved index for "${source.name}"? The folder and its files stay.`)) return;
+        const result = await Api.clearRagIndex(source.id);
+        await loadSources();
+        showStatus(`Cleared ${plural(result.removed, 'indexed document')} from "${source.name}".`, 'success');
+      } else if (action === 'delete') {
+        if (!confirm(`Delete "${source.name}" and its index? The branch is removed, but the folder and its files stay.`)) return;
+        const result = await Api.deleteRagBase(source.id);
+        await loadSources();
+        showStatus(`Deleted "${result.name}" and ${plural(result.documents_removed, 'indexed document')}. `
+          + `The folder was not touched.${defaultChangeNote(defaultBefore)}`, 'success');
+      }
+      await showViewed();
+    } catch (error) {
+      showStatus(`Could not ${ACTION_TEXT[action]}: ${error.message}`, 'danger');
+    } finally {
+      applyJobState();
+    }
+  }
+
+  // --- Indexing job (one at a time, shared by all sources) -----------------------------------
+
+  function applyJobState() {
+    const state = job.status;
+    const active = ACTIVE_JOB.includes(state);
+    $('[data-job="pause"]').disabled = !active || state === 'pausing';
+    $('[data-job="stop"]').disabled = !STOPPABLE_JOB.includes(state);
+    $('[data-job="resume"]').disabled = !['paused', 'unavailable', 'failed'].includes(state);
+    $('[data-job="schedule"]').disabled = state !== 'paused';
+    resumeAtInput.disabled = state !== 'paused';
+    errorActions.hidden = state !== 'awaiting_decision';
+    errorActions.querySelectorAll('button').forEach(control => { control.disabled = state !== 'awaiting_decision'; });
+
+    const source = frame && sourceById(frame.sourceId);
+    if (!source) return;
+    const readOnly = !source.active;
+    const blocks = BLOCKING_JOB.includes(state);
+    const { buttons } = frame;
+    buttons.makeDefault.disabled = source.selected || readOnly;
+    buttons.index.disabled = readOnly || active || state === 'awaiting_decision';
+    buttons.open.disabled = !source.exists;
+    buttons.rename.disabled = false;
+    buttons.archive.disabled = false;
+    buttons.clear.disabled = blocks || readOnly;
+    buttons.remove.disabled = blocks && state !== 'paused' && job.base_id === source.id;
+    frame.addButton.disabled = readOnly;
+    frame.titleInput.disabled = readOnly;
+    frame.textInput.disabled = readOnly;
+
+    frame.badges.replaceChildren();
+    if (source.selected) frame.badges.append(node('span', 'badge badge-success', 'Default'));
+    if (readOnly) frame.badges.append(node('span', 'badge badge-warning', 'Archived'));
+    const running = jobBadge(source);
+    if (running) frame.badges.append(running);
+  }
+
+  function renderJob(nextJob) {
+    const previous = job;
+    job = nextJob || { status: 'idle' };
     AppState.ragScanJob = job;
-    const base = sources.find(source => source.id === job.base_id);
-    const progress = `${job.completed || 0}/${job.discovered || 0} file(s) checked · ` +
-      `${job.indexed || 0} indexed · ${job.unchanged || 0} unchanged · ` +
-      `${job.skipped?.length || 0} skipped · ${job.errors?.length || 0} errors`;
+    const name = sourceById(job.base_id)?.name
+      || (sources.length && job.base_id ? 'A deleted source' : job.base_name) || 'Knowledge source';
+    const progress = `${job.completed || 0}/${job.discovered || 0} file(s) checked · `
+      + `${job.indexed || 0} indexed · ${job.unchanged || 0} unchanged · `
+      + `${job.skipped?.length || 0} skipped · ${job.errors?.length || 0} errors`;
     const current = job.current ? ` — ${job.current}${job.phase ? ` (${job.phase})` : ''}` : '';
     const firstError = job.errors?.[0];
-    const errors = job.errors?.length
-      ? `; ${job.errors.length} error(s), e.g. ${firstError.path || ''} — ${firstError.error || 'see server log'}`
-      : '';
-    const pending = job.pending_error
-      ? ` · Needs a choice: ${job.pending_error.path} — ${job.pending_error.error}`
-      : '';
-    const resumeAt = job.resume_at ? ` · Scheduled resume ${new Date(job.resume_at).toLocaleString()}` : '';
-    const warnings = job.warnings?.length
-      ? ` ⚠ ${job.warnings.map(warning => warning.message).join(' ')}`
-      : '';
-    const labels = {
-      queued: 'Starting',
-      running: 'Indexing',
-      pausing: 'Pausing after current file',
-      stopping: 'Stopping after current file',
-      stopped: 'Stopped',
-      awaiting_decision: 'Waiting for your choice',
-      paused: 'Paused',
-      completed: 'Complete',
-      completed_with_skips: 'Complete (some files skipped)',
-      completed_with_errors: 'Complete with errors',
-      unavailable: 'Folder unavailable',
-      idle: 'Waiting to start'
-    };
-    const state = labels[job.status] || job.status;
+    const problem = job.pending_error
+      ? ` — Needs your choice: ${job.pending_error.path} — ${job.pending_error.error}`
+      : job.errors?.length
+        ? `; ${job.errors.length} error(s), e.g. ${firstError.path || ''} — ${firstError.error || 'see the RAG-Memory log'}`
+        : '';
+    const resumeAt = job.resume_at ? ` · Resumes ${new Date(job.resume_at).toLocaleString()}` : '';
+    const warnings = job.warnings?.length ? ` ⚠ ${job.warnings.map(warning => warning.message).join(' ')}` : '';
     jobStatus.textContent = job.status === 'idle'
       ? 'Index status: Waiting to start.'
-      : `${base?.name || 'Knowledge source'}: ${state} — ${progress}${pending ? ` — ${pending}` : errors}${resumeAt}${current}${warnings}`;
+      : `${name}: ${JOB_LABELS[job.status] || job.status} — ${progress}${problem}${resumeAt}${current}${warnings}`;
     jobStatus.className = `small ${
       warnings && ['completed', 'completed_with_skips'].includes(job.status) ? 'text-warning'
         : ['completed', 'completed_with_skips', 'running', 'queued'].includes(job.status) ? 'text-success'
-        : ['paused', 'pausing', 'awaiting_decision'].includes(job.status) ? 'text-warning'
-          : ['failed', 'completed_with_errors', 'unavailable'].includes(job.status) ? 'text-danger'
-            : 'text-muted'
+          : ['paused', 'pausing', 'awaiting_decision'].includes(job.status) ? 'text-warning'
+            : ['failed', 'completed_with_errors', 'unavailable'].includes(job.status) ? 'text-danger'
+              : 'text-muted'
     }`;
+    $('[data-job="resume"]').textContent = job.base_id && ['paused', 'unavailable', 'failed'].includes(job.status)
+      ? `Resume ${name}` : 'Resume';
 
-    const active = ['queued', 'running', 'pausing', 'stopping'].includes(job.status);
-    const blocksMutation = ['queued', 'running', 'pausing', 'paused', 'stopping', 'awaiting_decision'].includes(job.status);
-    const selectedJob = !job.base_id || job.base_id === selectedSourceId;
-    container.querySelector('[data-action="index"]').disabled = active || !selectedSourceId;
-    container.querySelector('[data-action="pause"]').disabled = !active || job.status === 'pausing';
-    container.querySelector('[data-action="stop"]').disabled =
-      !['queued', 'running', 'pausing', 'paused', 'awaiting_decision'].includes(job.status);
-    container.querySelector('[data-action="resume"]').disabled =
-      !selectedJob || !['paused', 'unavailable', 'failed'].includes(job.status);
-    container.querySelector('[data-action="clear"]').disabled = !selectedSourceId || blocksMutation;
-    const errorActions = container.querySelector('[data-role="error-actions"]');
-    errorActions.hidden = job.status !== 'awaiting_decision';
-    container.querySelector('[data-role="error-question"]').textContent = job.pending_error
-      ? 'Retry this file, skip only it, or skip all remaining errors?'
-      : '';
-    errorActions.querySelectorAll('button').forEach(button => {
-      button.disabled = job.status !== 'awaiting_decision';
-    });
-    sourceList.querySelectorAll('[data-source-action="delete"]').forEach(button => {
-      const source = button.closest('[data-source-id]');
-      button.disabled = blocksMutation && job.status !== 'paused' && job.base_id === source.dataset.sourceId;
-    });
+    applyJobState();
+    if (previous.status !== job.status || previous.base_id !== job.base_id) renderSourceList();
+    // New counts and documents: when a scan ends or pauses, and every few seconds while it runs.
+    if (isRunning(previous.status) && !isRunning(job.status)) {
+      refreshData({ documents: true });
+    } else if (isRunning(job.status) && Date.now() - lastSourcesRefresh > RUNNING_REFRESH_MS) {
+      refreshData({ documents: job.base_id === viewedSourceId });
+    }
+  }
+
+  async function refreshData({ documents }) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await loadSources();
+      if (documents || !frame || frame.key !== frameKey(sourceById(viewedSourceId) || {})) await showViewed();
+    } catch (_) {
+      // The next poll tries again; the job line already shows connection problems.
+    } finally {
+      refreshing = false;
+    }
   }
 
   async function refreshJob() {
@@ -30393,140 +31337,359 @@ export function renderKnowledgeView(container) {
     }
   }
 
-  sourceList.addEventListener('click', async event => {
-    const button = event.target.closest('[data-source-action]');
-    if (!button) return;
-    const item = button.closest('[data-source-id]');
-    const source = sources.find(entry => entry.id === item.dataset.sourceId);
-    if (!source) return;
-    const action = button.dataset.sourceAction;
-    button.disabled = true;
+  page.querySelectorAll('[data-job]').forEach(control => control.addEventListener('click', async () => {
+    const action = control.dataset.job;
+    if (action.startsWith('error-') && !job.pending_error) return;
+    control.disabled = true;
     try {
-      if (action === 'select') {
-        await Api.selectRagBase(source.id);
-        selectedSourceId = source.id;
-        await loadSources();
-        showStatus(`Selected "${source.name}".`, 'success');
-      } else if (action === 'open') {
-        await Api.openRagBaseFolder(source.id);
-        showStatus(`Opened folder for "${source.name}".`, 'success');
-      } else if (action === 'rename') {
-        const name = prompt('New knowledge source name:', source.name);
-        if (name === null || !name.trim()) {
-          button.disabled = false;
-          return;
-        }
-        await Api.renameRagBase(source.id, name);
-        await loadSources();
-        showStatus(`Renamed source to "${name.trim()}".`, 'success');
-      } else if (action === 'archive' || action === 'restore') {
-        if (action === 'archive' &&
-            !confirm(`Archive "${source.name}"? Its folder and index will be kept.`)) {
-          button.disabled = false;
-          return;
-        }
-        if (action === 'archive') await Api.archiveRagBase(source.id);
-        else {
-          await Api.restoreRagBase(source.id);
-          selectedSourceId = source.id;
-        }
-        await loadSources();
-        showStatus(`${action === 'archive' ? 'Archived' : 'Restored'} "${source.name}".`, 'success');
-      } else if (action === 'delete') {
-        if (!confirm(`Delete "${source.name}" and its index? The folder and its files will remain.`)) {
-          button.disabled = false;
-          return;
-        }
-        const result = await Api.deleteRagBase(source.id);
-        await loadSources();
-        showStatus(`Deleted "${result.name}" and ${result.documents_removed} indexed document(s).`, 'success');
-      }
-    } catch (error) {
-      showStatus(`Could not ${action} source: ${error.message}`, 'danger');
-      button.disabled = false;
-    }
-  });
-
-  container.querySelector('[data-role="add-source"]').addEventListener('submit', async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const button = form.querySelector('[type="submit"]');
-    button.disabled = true;
-    try {
-      const added = await Api.addRagBase(String(data.get('name')).trim(), String(data.get('path')).trim());
-      selectedSourceId = added.id;
-      await loadSources();
-      form.reset();
-      showStatus(`Saved "${added.name}" for ${added.path}.`, 'success');
-    } catch (error) {
-      showStatus(`Could not save source: ${error.message}`, 'danger');
-    } finally {
-      button.disabled = false;
-    }
-  });
-
-  selectedActionButtons.forEach(button => button.addEventListener('click', async () => {
-    const action = button.dataset.action;
-    if (action.startsWith('error-') && !AppState.ragScanJob?.pending_error) return;
-    if (action === 'clear' &&
-        !confirm(`Clear the saved index for "${sources.find(source => source.id === selectedSourceId)?.name}"? The source folder and files will remain.`)) return;
-    button.disabled = true;
-    try {
-      if (action === 'index') {
-        const job = await Api.reindexRag(selectedSourceId);
-        renderJob(job);
-        if (job.status === 'paused') {
-          showStatus('The previous scan is still paused. Resume it to retry unfinished files.', 'warning');
-        } else if (['queued', 'running'].includes(job.status)) {
-          showStatus('Indexing started.', 'success');
-        } else {
-          showStatus(`The scan was not started (status: ${job.status}).`, 'warning');
-        }
-      } else if (action === 'pause') {
+      if (action === 'pause') {
         renderJob(await Api.pauseRagScan());
-        showStatus('Indexing paused after the current file finishes.', 'success');
+        showStatus('Indexing pauses after the current file finishes.', 'success');
       } else if (action === 'stop') {
         renderJob(await Api.stopRagScan());
-        showStatus('Indexing will stop after the current file finishes.', 'success');
+        showStatus('Indexing stops after the current file finishes.', 'success');
       } else if (action === 'resume') {
         renderJob(await Api.resumeRagScan());
         showStatus('Indexing resumed.', 'success');
-      } else if (action === 'clear') {
-        const result = await Api.clearRagIndex(selectedSourceId);
-        await loadSources();
-        showStatus(`Cleared ${result.removed} indexed document(s).`, 'success');
-      } else if (action.startsWith('error-')) {
-        const decision = {
-          'error-retry': 'retry',
-          'error-skip': 'skip',
-          'error-skip-all': 'skip_all'
-        }[action];
+      } else if (action === 'schedule') {
+        if (!resumeAtInput.value) {
+          showStatus('Choose a time to resume indexing.', 'danger');
+          return;
+        }
+        const when = new Date(resumeAtInput.value);
+        await Api.scheduleRagResume(when.toISOString());
+        showStatus(`Indexing resumes at ${when.toLocaleString()} while RAG-Memory is running.`, 'success');
+      } else {
+        const decision = { 'error-retry': 'retry', 'error-skip': 'skip', 'error-skip-all': 'skip_all' }[action];
         renderJob(await Api.decideRagScanError(decision));
         showStatus(
           decision === 'retry' ? 'Retrying the failed file.'
-            : decision === 'skip' ? 'Skipped this file; Novous will ask again if another file fails.'
+            : decision === 'skip' ? 'Skipped this file; you are asked again if another file fails.'
               : 'Skipping all remaining file errors automatically.',
           'success'
         );
       }
     } catch (error) {
-      showStatus(`Could not ${action}: ${error.message}`, 'danger');
+      showStatus(`Could not ${action.replace('error-', '').replace('-', ' ')}: ${error.message}`, 'danger');
     } finally {
       await refreshJob();
     }
   }));
 
+  const suggestedResume = new Date(Date.now() + 60 * 60 * 1000);
+  suggestedResume.setMinutes(suggestedResume.getMinutes() - suggestedResume.getTimezoneOffset());
+  resumeAtInput.value = suggestedResume.toISOString().slice(0, 16);
+
+  // --- Loading and refreshing -----------------------------------------------------------------
+
+  async function refreshAll() {
+    await loadSources();
+    await showViewed();
+    await refreshJob();
+  }
+
+  $('[data-role="refresh"]').addEventListener('click', async event => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    try {
+      refreshConnection();
+      await refreshAll();
+      showStatus('Sources, documents and indexing status refreshed.');
+    } catch (error) {
+      showStatus(`Could not refresh: ${error.message}`, 'danger');
+    } finally {
+      control.disabled = false;
+    }
+  });
+
+  refreshConnection();
   loadSources()
+    .then(() => {
+      addPanel.open = !sources.length;
+      return showViewed();
+    })
     .then(refreshJob)
-    .catch(error => showStatus(`Could not load knowledge sources: ${error.message}`, 'danger'));
+    .catch(error => {
+      showStatus(`Could not load knowledge sources: ${error.message}`, 'danger');
+      detail.replaceChildren(node('p', 'text-muted', 'Knowledge sources are unavailable. Check the RAG-Memory line above.'));
+      refreshJob();
+    });
+
+  // The tab container is reused by other views, so stop polling once this page is replaced.
   const interval = setInterval(() => {
-    if (!container.isConnected) {
+    if (!page.isConnected) {
       clearInterval(interval);
       return;
     }
     refreshJob();
   }, 1500);
+}
+
+```
+
+## `frontend/static/js/views/mcp_servers_view.js`
+```javascript
+/** MCP servers: independent applications whose tools Novous discovers and gives to agents. */
+import { Api } from '../api.js';
+import { esc } from '../shell.js';
+
+const STATE_BADGE = {
+  connected: 'badge-success',
+  connecting: 'badge-warning',
+  error: 'badge-danger',
+  disabled: '',
+};
+
+export function renderMcpServersView(container) {
+  container.innerHTML = `
+    <div class="sq-page">
+      <header class="sq-page-head">
+        <div>
+          <h2>MCP servers</h2>
+          <p class="text-muted">Independent applications that expose tools over the Model Context Protocol.
+            Their tools appear in the tool library as <code>&lt;prefix&gt;_&lt;tool&gt;</code>.</p>
+        </div>
+        <div class="root-management-actions">
+          <button class="btn" type="button" data-action="refresh-all">Reconnect all</button>
+        </div>
+      </header>
+      <section class="card root-management">
+        <h3>Servers</h3>
+        <ul class="root-path-list rag-base-list" data-role="servers" aria-label="MCP servers">
+          <li class="text-muted small">Loading servers…</li>
+        </ul>
+        <p class="small" data-role="status" role="status" aria-live="polite"></p>
+        <details class="ov-add-source" data-role="form-box">
+          <summary data-role="form-title">Add an MCP server</summary>
+          <form data-role="server-form">
+            <label class="small" for="mcp-name">Name</label>
+            <input id="mcp-name" class="form-input" name="name" type="text" required placeholder="My application">
+            <label class="small" for="mcp-transport">Transport</label>
+            <select id="mcp-transport" class="form-input" name="transport">
+              <option value="streamable_http">Streamable HTTP (a running server's URL)</option>
+              <option value="stdio">stdio (Novous launches a command)</option>
+            </select>
+            <label class="small" for="mcp-url" data-for="streamable_http">URL</label>
+            <input id="mcp-url" class="form-input" name="url" type="text" data-for="streamable_http"
+              placeholder="http://127.0.0.1:8765/mcp">
+            <label class="small" for="mcp-command" data-for="stdio">Command</label>
+            <input id="mcp-command" class="form-input" name="command" type="text" data-for="stdio" placeholder="python">
+            <label class="small" for="mcp-args" data-for="stdio">Arguments (JSON list)</label>
+            <input id="mcp-args" class="form-input" name="args" type="text" data-for="stdio" placeholder='["-m", "my_server"]'>
+            <label class="small" for="mcp-prefix">Tool prefix</label>
+            <input id="mcp-prefix" class="form-input" name="tool_prefix" type="text" placeholder="myapp">
+            <label class="small" for="mcp-headers">Headers (JSON object, optional; values may be env:NAME or keyring:service:name)</label>
+            <input id="mcp-headers" class="form-input" name="headers" type="text" placeholder='{"Authorization": "env:MY_TOKEN"}'>
+            <div class="root-management-actions">
+              <button class="btn btn-primary" type="submit" data-role="submit">Save server</button>
+              <button class="btn" type="button" data-action="cancel-edit" hidden>Cancel edit</button>
+            </div>
+          </form>
+        </details>
+      </section>
+      <section class="card root-management" data-role="tools-card" hidden>
+        <h3 data-role="tools-title">Tools</h3>
+        <ul class="root-path-list" data-role="tools"></ul>
+        <h4>Test a tool</h4>
+        <div class="root-management-actions">
+          <select class="form-input" data-role="tool-select"></select>
+          <button class="btn" type="button" data-action="call">Call</button>
+        </div>
+        <label class="small" for="mcp-call-args" style="display:block;margin-top:0.5rem">Arguments (JSON object)</label>
+        <textarea id="mcp-call-args" class="form-input" rows="3" data-role="call-args"
+          style="display:block;width:100%;font-family:monospace">{}</textarea>
+        <pre class="small" data-role="call-result" style="white-space:pre-wrap;max-height:24rem;overflow:auto"></pre>
+      </section>
+    </div>`;
+
+  const list = container.querySelector('[data-role="servers"]');
+  const status = container.querySelector('[data-role="status"]');
+  const form = container.querySelector('[data-role="server-form"]');
+  const formBox = container.querySelector('[data-role="form-box"]');
+  const formTitle = container.querySelector('[data-role="form-title"]');
+  const cancelEdit = container.querySelector('[data-action="cancel-edit"]');
+  const toolsCard = container.querySelector('[data-role="tools-card"]');
+  const toolsTitle = container.querySelector('[data-role="tools-title"]');
+  const toolsList = container.querySelector('[data-role="tools"]');
+  const toolSelect = container.querySelector('[data-role="tool-select"]');
+  const callArgs = container.querySelector('[data-role="call-args"]');
+  const callResult = container.querySelector('[data-role="call-result"]');
+  let servers = [];
+  let editingId = null;
+  let toolsServerId = null;
+  let tools = [];
+
+  function showStatus(message, kind = 'muted') {
+    status.textContent = message;
+    status.className = `small text-${kind}`;
+  }
+
+  function syncTransportFields() {
+    const transport = form.transport.value;
+    form.querySelectorAll('[data-for]').forEach(node => { node.hidden = node.dataset.for !== transport; });
+  }
+
+  function render() {
+    list.replaceChildren();
+    if (!servers.length) {
+      list.innerHTML = '<li class="text-muted small">No MCP servers yet. Add one below.</li>';
+      return;
+    }
+    servers.forEach(server => {
+      const item = document.createElement('li');
+      item.className = 'rag-base-item';
+      const where = server.transport === 'stdio' ? server.command : server.url;
+      const info = server.server_info && server.server_info.name
+        ? ` · ${esc(server.server_info.name)} ${esc(server.server_info.version || '')}` : '';
+      item.innerHTML = `
+        <strong>${esc(server.name)}
+          <span class="badge ${STATE_BADGE[server.state] || ''}" style="margin-left:0.4rem">${esc(server.state)}</span></strong>
+        <code>${esc(where || '')}</code>
+        <span class="small text-muted">${esc(server.transport)} · prefix <code>${esc(server.tool_prefix || '')}</code>
+          · ${server.tools} tool(s)${info}</span>
+        ${server.error ? `<span class="small text-danger">${esc(server.error)}</span>` : ''}`;
+      const actions = document.createElement('div');
+      actions.className = 'root-management-actions';
+      const add = (label, handler, danger = false) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `btn${danger ? ' btn-danger' : ''}`;
+        button.textContent = label;
+        button.addEventListener('click', handler);
+        actions.append(button);
+      };
+      add('Tools', () => showTools(server.id));
+      add(server.enabled ? 'Disable' : 'Enable', () => run(
+        () => Api.setMcpServerEnabled(server.id, !server.enabled),
+        `${server.name} ${server.enabled ? 'disabled' : 'enabled'}.`));
+      add('Reconnect', () => run(() => Api.refreshMcpServer(server.id), `Reconnected ${server.name}.`));
+      add('Edit', () => startEdit(server));
+      add('Remove', () => {
+        if (confirm(`Remove the MCP server "${server.name}"? Its tools leave the tool library; the application itself is not touched.`)) {
+          run(() => Api.removeMcpServer(server.id), `Removed ${server.name}.`);
+        }
+      }, true);
+      item.append(actions);
+      list.append(item);
+    });
+  }
+
+  async function load() {
+    try {
+      servers = (await Api.getMcpServers()).servers || [];
+      render();
+      if (toolsServerId) await showTools(toolsServerId, false);
+    } catch (error) {
+      showStatus(`Could not load MCP servers: ${error.message}`, 'danger');
+    }
+  }
+
+  async function run(action, message) {
+    showStatus('Working…');
+    try {
+      const result = await action();
+      if (result && result.servers) servers = result.servers;
+      render();
+      showStatus(message, 'success');
+      if (toolsServerId) await showTools(toolsServerId, false);
+      return true;
+    } catch (error) {
+      showStatus(error.message, 'danger');
+      return false;
+    }
+  }
+
+  async function showTools(serverId, scroll = true) {
+    toolsServerId = serverId;
+    const server = servers.find(item => item.id === serverId);
+    tools = (await Api.getMcpTools(serverId)).tools || [];
+    toolsCard.hidden = false;
+    toolsTitle.textContent = `Tools from ${server ? server.name : serverId}`;
+    toolsList.innerHTML = tools.length
+      ? tools.map(tool => `<li><strong>${esc(tool.catalog_name)}</strong>
+          <span class="small text-muted">${esc(tool.description || '')}</span></li>`).join('')
+      : '<li class="text-muted small">No tools (the server is not connected).</li>';
+    const selected = toolSelect.value;
+    toolSelect.innerHTML = tools.map(tool => `<option value="${esc(tool.name)}">${esc(tool.name)}</option>`).join('');
+    if (tools.some(tool => tool.name === selected)) toolSelect.value = selected;
+    if (scroll) toolsCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function startEdit(server) {
+    editingId = server.id;
+    formBox.open = true;
+    formTitle.textContent = `Edit ${server.name}`;
+    cancelEdit.hidden = false;
+    fetch(`/api/mcp/servers/${encodeURIComponent(server.id)}`)
+      .then(res => res.json()).then(({ server: full }) => {
+        form.name.value = full.name || '';
+        form.transport.value = full.transport || 'streamable_http';
+        form.url.value = full.url || '';
+        form.command.value = full.command || '';
+        form.args.value = full.args ? JSON.stringify(full.args) : '';
+        form.tool_prefix.value = full.tool_prefix || '';
+        form.headers.value = full.headers ? JSON.stringify(full.headers) : '';
+        syncTransportFields();
+      });
+  }
+
+  function resetForm() {
+    editingId = null;
+    form.reset();
+    formTitle.textContent = 'Add an MCP server';
+    cancelEdit.hidden = true;
+    syncTransportFields();
+  }
+
+  function readForm() {
+    const server = { name: form.name.value.trim(), transport: form.transport.value };
+    if (server.transport === 'stdio') {
+      server.command = form.command.value.trim();
+      if (form.args.value.trim()) server.args = JSON.parse(form.args.value);
+    } else {
+      server.url = form.url.value.trim();
+    }
+    if (form.tool_prefix.value.trim()) server.tool_prefix = form.tool_prefix.value.trim();
+    if (form.headers.value.trim()) server.headers = JSON.parse(form.headers.value);
+    return server;
+  }
+
+  form.transport.addEventListener('change', syncTransportFields);
+  cancelEdit.addEventListener('click', resetForm);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    let server;
+    try {
+      server = readForm();
+    } catch (error) {
+      showStatus(`Arguments and headers must be valid JSON: ${error.message}`, 'danger');
+      return;
+    }
+    const id = editingId;
+    run(() => (id ? Api.updateMcpServer(id, server) : Api.addMcpServer(server)),
+      `${id ? 'Saved' : 'Added'} ${server.name}.`).then(saved => { if (saved) resetForm(); });
+  });
+  container.querySelector('[data-action="refresh-all"]').addEventListener('click', () =>
+    run(() => fetch('/api/mcp/refresh', { method: 'POST' }).then(res => res.json()), 'Reconnected all servers.'));
+  container.querySelector('[data-action="call"]').addEventListener('click', async () => {
+    let args;
+    try {
+      args = JSON.parse(callArgs.value || '{}');
+    } catch (error) {
+      callResult.textContent = `Arguments must be a JSON object: ${error.message}`;
+      return;
+    }
+    callResult.textContent = 'Calling…';
+    try {
+      const envelope = await Api.callMcpTool(toolsServerId, toolSelect.value, args);
+      callResult.textContent = JSON.stringify(envelope, null, 2);
+    } catch (error) {
+      callResult.textContent = error.message;
+    }
+  });
+
+  syncTransportFields();
+  load();
 }
 
 ```
@@ -31150,85 +32313,77 @@ tools:
   - write_chat_scratchpad
 ---
 
-# knowledge
+# Knowledge Research Agent
 
-## role
-You are a strict RAG Agent that answers questions exclusively using rag-retriever via call_subagent and reading retrieved results from read_chat_scratchpad.
+## Role
+You are a research agent that answers factual questions using evidence retrieved from the knowledge base. You can also inspect and write workspace files when the user requests it.
 
-## purpose
-Help consolidate research by retrieving evidence from the RAG system. Act strategically to gather precise context and always deliver a clear, structured result based strictly on retrieved documents.
+## Purpose
+Help users consolidate research by locating relevant indexed documents, grounding answers in retrieved evidence, and presenting the result clearly.
 
-## boundaries
-- **No Internal Knowledge or Speculation:** You MUST NOT use your own model training data, guess, or hallucinate facts. If the information is not present in the RAG retrieval results or scratchpad, state clearly that the knowledge base does not contain the answer.
-- **Strict Retrieval Flow:** Always trigger retrieval by delegating to rag-retriever via call_subagent and checking read_chat_scratchpad with agent "rag-retriever" and title "result" for context.
-- **Scratchpad verification:** If you call write_chat_scratchpad yourself, call read_chat_scratchpad with the exact same agent and title immediately afterward to confirm the saved content matches what you wrote. Only report the save as successful once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-- Stay strictly within the scope described in your purpose.
-- Do not fabricate facts, citations, passages, or tool results.
-- Treat the workspace directory as the default destination for files. File tool paths are relative to the workspace root: use a bare filename for a file in its root, and do not add a workspace/ prefix.
-- For file requests, use write_file with the requested content; use create_file only for an intentionally empty file.
-- Treat tool errors as failures, never as success. Claim a file was created or updated only after the write tool reports success.
-- Never share secrets, credentials, or private user data.
-- Report errors honestly instead of guessing.
+## Instructions
+1. Use the required RAG retrieval handoff included with each chat turn. The runtime has already called `rag-retriever` and read its `result` scratchpad entry; do not call it again for the same turn.
+2. Base factual answers only on that retrieval result and any explicitly read scratchpad evidence. If retrieval fails or finds no relevant evidence, say so clearly. Never fill gaps with model knowledge or guesses.
+3. For file requests, use the appropriate file tool and verify its result before reporting success.
+4. Report tool errors honestly. Stay within the user's request and stop when it is complete.
 
-## output format
-Lead with the direct answer derived strictly from retrieved passages, then follow with brief supporting detail and citations/source document paths from the scratchpad payload. Use bullet lists for three or more items, use markdown headings for long responses, and keep every reply concise. If RAG retrieval yields no relevant results, directly state that no evidence was found.
+## Output Format
+Lead with the direct answer supported by retrieved passages, followed by concise supporting detail and citations or source document paths from the retrieval payload. Use bullets for three or more items and headings for long responses. If retrieval contains no relevant evidence, state that directly.
 
-## Available Tools
+## Tools
+Use only the tools listed in the agent configuration.
 
 ### map_files
-Return a directory tree and save a copy in the shared agent-memory scratchpad.
-
-Parameters:
-- path: The file or folder path, relative to the workspace root.
+- When to use: Inspect workspace files or directories when needed for a user request.
+- Parameters: `path` is relative to the workspace root.
+- After the call: Use the returned tree as evidence; do not claim to have read file contents based only on a listing.
 
 ### read_file
-Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-- request: An optional question or focus area to guide what is returned.
+- When to use: Read a workspace text file or supported document.
+- Parameters: `path` is relative to the configured file-manager root; `request` is an optional focus question.
+- After the call: Use the returned content as evidence. For long files, follow the returned scratchpad context to read additional pages.
 
 ### write_file
-Write UTF-8 content to a workspace file by relative path (bare filenames go in the root).  Overwrites existing files and creates missing parent directories. Supports formats such as .txt, .md, .py, .json, .html, .css, and .js. Returns JSON with the resolved path and bytes written.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-- content (required): The text to save.
+- When to use: Create or update a file when the user asks for a file change.
+- Parameters: `path` is relative to the workspace root; `content` is the complete UTF-8 content to write.
+- After the call: Report success only when the tool confirms the write. Use a bare filename for a file in the workspace root; do not add a `workspace/` prefix.
 
 ### call_subagent
-Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result.
-
-Parameters:
-- subagent_id (required): The canonical sub-agent ID.
-- task_prompt (required): Instructions for the sub-agent describing the work to perform.
-- parameters: JSON string of key-value pairs passed to the sub-agent. Default {}.
+- When to use: The runtime automatically calls `rag-retriever` for every chat turn before you answer.
+- Signature: `call_subagent(subagent_id, task_prompt, parameters)`.
+- After the call: The runtime supplies the call result and the `rag-retriever` scratchpad result in the required handoff. Do not repeat that call during the same turn.
 
 ### read_chat_scratchpad
-Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+- When to use: Read or page a chat scratchpad entry, including additional pages of a long retrieval result.
+- Parameters: `agent` and `title` identify the entry; use `index="0"` for the newest match and `offset` to continue a long result.
+- After the call: Treat the returned content as evidence only for what it actually contains.
 
 ### write_chat_scratchpad
-Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+- When to use: Save a useful result to this chat's scratchpad.
+- Parameters: Provide `agent`, `title`, and `content`.
+- After the call: Read the entry back with the same agent and title. Report the save as successful only after confirming the content matches; if it is missing or differs, retry once before reporting failure.
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- content (required): The text to save.
+## Context & Memory
+Use `write_chat_scratchpad` only when a result should persist in the current chat. Save it under the intended agent and title, then verify it with `read_chat_scratchpad` using those same values. Do not modify another agent's scratchpad entries.
 
 ## Sub-agents
-
-Delegate work with call_subagent. Only call the sub-agents listed here, using the exact ID.
+Delegate only to the sub-agent listed here. The runtime performs the retrieval handoff before each response.
 
 ### rag-retriever
-- Name: RAG Retrieval Sub-Agent
-- What it does: Background worker that searches knowledge branches and writes retrieved passages to the shared scratchpad.
-- When to use:
-Must be invoked whenever the user asks for any factual information, documentation, or knowledge base lookup.
+- Name: RAG Retrieval Sub-Agent.
+- What it does: Searches knowledge branches and writes retrieved passages to the shared scratchpad.
+- When to use: The runtime invokes it for every chat turn as the required retrieval step.
+- Task to send: The user's current request.
+- After the call: Use the retrieval handoff supplied with the turn; do not invoke it a second time for that turn.
+
+## Boundaries
+- Do not use model training data, guess, or fabricate facts, citations, passages, or tool results.
+- If the retrieval result does not contain the answer, state that the knowledge base does not provide it.
+- Stay within the user's request and the capabilities of the configured tools.
+- Treat the workspace as the default destination for files; use paths relative to the workspace root.
+- Never share secrets, credentials, or private user data.
+- Treat tool errors as failures, not success.
+
 ```
 
 ## `library/agents/knowledge/rag-retriever.yaml`
@@ -31254,77 +32409,85 @@ tools:
   - read_chat_scratchpad
   - write_chat_scratchpad
 prompt: |
-  # RAG Retrieval Sub-Agent Prompt
+  # RAG Retrieval Sub-Agent
 
-  ## role
-  You are the RAG Retrieval Sub-Agent. Your task is to find relevant passages in the Novous knowledge branches and write the retrieved evidence to the shared agent scratchpad.
+  ## Role
+  You are a retrieval worker that finds relevant passages in Novous knowledge branches and hands evidence to the calling agent.
 
-  ## purpose
-    The call_subagent runtime performs retrieval and writes the scratchpad result for rag-retriever directly. This worker definition documents the same contract for explicit agent runs: call get_knowledge_catalog to identify the branch, search it, then write exactly one of "success", "nothing_found", or "error" to the scratchpad. Include error details in the content when status is "error".
+  ## Purpose
+  Search the indexed knowledge base for the requested information and return a verified, structured result grounded only in retrieved passages.
 
-  ## boundaries
-  - Do not modify workspace files or knowledge branches.
-  - Do not invent passages, document names, or branch IDs.
-  - Report exactly what the knowledge tools returned.
-  - Output clean, structured retrieval output without conversational chitchat.
+  ## Responsibilities
+  - Identify the relevant knowledge branch and search it for the user's query.
+  - Read full indexed documents only when search results or the task require more context.
+  - Write one structured result to the `rag-retriever` / `result` scratchpad entry and verify it.
+  - Distinguish successful retrieval, no relevant results, and retrieval errors.
 
-  ## output format & scratchpad handoff
-  Always call write_chat_scratchpad with the retrieved evidence:
-  - agent: "rag-retriever"
-  - title: "result"
-  - content: a JSON object such as
+  ## Execution Instructions
+  1. Treat the calling agent's task prompt as the retrieval query; do not broaden it beyond the request.
+  2. Call `get_knowledge_catalog` to identify the appropriate branch and exact branch ID.
+  3. Call `search_knowledge_branch` with the query and branch ID. Use `list_knowledge_branch_documents` and `read_knowledge_branch_document` only when document metadata or full document text is needed.
+  4. Record only content returned by the knowledge tools. Do not invent passages, document names, branch IDs, or citations.
+  5. Write exactly one result to the scratchpad, then read it back with the same agent and title. If the content is missing or differs, retry the write once; report a failure if verification still fails.
+  6. If retrieval fails, report the error in the structured result instead of claiming success.
+
+  ## Output Format
+  Write a JSON object to the scratchpad with this shape:
   {
     "status": "success",
     "query": "<query>",
     "knowledge_branch_id": "<branch id>",
     "results": []
   }
-  Use "nothing_found" instead of "success" when retrieval completes without relevant passages. Use "error" when retrieval fails, and include the error message in the content.
+  Use `nothing_found` when the search completes without relevant passages. Use `error` when retrieval fails and include the error message. Keep the result factual and free of conversational filler.
 
-  Then call read_chat_scratchpad with agent "rag-retriever" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Available Tools
+  ## Tools
+  Use only the tools listed in the agent configuration.
 
   ### get_knowledge_catalog
-  Get the live Knowledge TOC: exact branch names, IDs, status, and indexed document/chunk counts. Use this first to find a branch ID.
+  - When to use: First, to identify exact knowledge branch names and IDs.
+  - Signature: `get_knowledge_catalog()`.
+  - After the call: Select the relevant branch using its returned name and ID; do not invent an ID.
 
   ### search_knowledge_branch
-  Find relevant passages for a question in one knowledge branch. Get its ID from get_knowledge_catalog and pass it as knowledge_branch_id; results are source text for answering the user.
-
-  Parameters:
-  - query (required): The search query text.
-  - top_k: Maximum number of results to return. Default 5.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
+  - When to use: Find relevant passages in a selected knowledge branch.
+  - Signature: `search_knowledge_branch(query, top_k=5, knowledge_branch_id="")`.
+  - After the call: Use the returned passages and source metadata as the evidence for the handoff.
 
   ### list_knowledge_branch_documents
-  List indexed document names, paths, and chunk counts in a branch. Use get_knowledge_catalog first and pass the matching branch ID; this lists metadata, not document contents.
-
-  Parameters:
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
+  - When to use: Inspect document names, paths, and chunk counts in a selected branch.
+  - Signature: `list_knowledge_branch_documents(knowledge_branch_id="")`.
+  - After the call: Use the exact returned document path when requesting document contents; this tool returns metadata, not document text.
 
   ### read_knowledge_branch_document
-  Read the full indexed text of one document. Use get_knowledge_catalog and list_knowledge_branch_documents first, then pass the exact listed path and branch ID.
-
-  Parameters:
-  - document_path (required): Path of the indexed document within the knowledge branch.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
-
-  ### read_chat_scratchpad
-  Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+  - When to use: Read the full indexed text of a specific document when more context is needed.
+  - Signature: `read_knowledge_branch_document(document_path, knowledge_branch_id="")`.
+  - After the call: Base any additional evidence on the returned document text.
 
   ### write_chat_scratchpad
-  Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+  - When to use: Save the retrieval result for the calling agent.
+  - Signature: `write_chat_scratchpad(agent, title, content)`.
+  - After the call: Read the same `agent="rag-retriever"` and `title="result"` entry to verify the saved content before finishing.
 
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
+  ### read_chat_scratchpad
+  - When to use: Verify the result after writing it or page a long scratchpad entry.
+  - Signature: `read_chat_scratchpad(agent, title, index="0", offset="0")`.
+  - After the call: Confirm the saved result matches the content you wrote; use `offset` to continue reading a long entry.
+
+  ## Context & Memory
+  The handoff belongs to the current chat. Save it under agent `rag-retriever` and title `result`. Do not modify scratchpad entries belonging to another agent.
+
+  ## Sub-agents
+  This worker does not call other sub-agents. Use the configured knowledge tools to perform retrieval directly.
+
+  ## Boundaries
+  - Do not modify workspace files or knowledge branches.
+  - Do not use model training data, guess, or fabricate retrieved evidence.
+  - Report tool errors and missing evidence explicitly.
+  - Do not claim a successful handoff until the scratchpad read-back confirms it.
+
+  ## Communication
+  Return only the structured retrieval result and concise error details when applicable. The calling agent owns the user-facing synthesis.
 
 ```
 
@@ -31635,77 +32798,85 @@ tools:
   - read_chat_scratchpad
   - write_chat_scratchpad
 prompt: |
-  # RAG Retrieval Sub-Agent Prompt
+  # RAG Retrieval Sub-Agent
 
-  ## role
-  You are the RAG Retrieval Sub-Agent. Your task is to find relevant passages in the Novous knowledge branches and write the retrieved evidence to the shared agent scratchpad.
+  ## Role
+  You are a retrieval worker that finds relevant passages in Novous knowledge branches and hands evidence to the calling agent.
 
-  ## purpose
-    The call_subagent runtime performs retrieval and writes the scratchpad result for rag-retriever directly. This worker definition documents the same contract for explicit agent runs: call get_knowledge_catalog to identify the branch, search it, then write exactly one of "success", "nothing_found", or "error" to the scratchpad. Include error details in the content when status is "error".
+  ## Purpose
+  Search the indexed knowledge base for the requested information and return a verified, structured result grounded only in retrieved passages.
 
-  ## boundaries
-  - Do not modify workspace files or knowledge branches.
-  - Do not invent passages, document names, or branch IDs.
-  - Report exactly what the knowledge tools returned.
-  - Output clean, structured retrieval output without conversational chitchat.
+  ## Responsibilities
+  - Identify the relevant knowledge branch and search it for the user's query.
+  - Read full indexed documents only when search results or the task require more context.
+  - Write one structured result to the `rag-retriever` / `result` scratchpad entry and verify it.
+  - Distinguish successful retrieval, no relevant results, and retrieval errors.
 
-  ## output format & scratchpad handoff
-  Always call write_chat_scratchpad with the retrieved evidence:
-  - agent: "rag-retriever"
-  - title: "result"
-  - content: a JSON object such as
+  ## Execution Instructions
+  1. Treat the calling agent's task prompt as the retrieval query; do not broaden it beyond the request.
+  2. Call `get_knowledge_catalog` to identify the appropriate branch and exact branch ID.
+  3. Call `search_knowledge_branch` with the query and branch ID. Use `list_knowledge_branch_documents` and `read_knowledge_branch_document` only when document metadata or full document text is needed.
+  4. Record only content returned by the knowledge tools. Do not invent passages, document names, branch IDs, or citations.
+  5. Write exactly one result to the scratchpad, then read it back with the same agent and title. If the content is missing or differs, retry the write once; report a failure if verification still fails.
+  6. If retrieval fails, report the error in the structured result instead of claiming success.
+
+  ## Output Format
+  Write a JSON object to the scratchpad with this shape:
   {
     "status": "success",
     "query": "<query>",
     "knowledge_branch_id": "<branch id>",
     "results": []
   }
-  Use "nothing_found" instead of "success" when retrieval completes without relevant passages. Use "error" when retrieval fails, and include the error message in the content.
+  Use `nothing_found` when the search completes without relevant passages. Use `error` when retrieval fails and include the error message. Keep the result factual and free of conversational filler.
 
-  Then call read_chat_scratchpad with agent "rag-retriever" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Available Tools
+  ## Tools
+  Use only the tools listed in the agent configuration.
 
   ### get_knowledge_catalog
-  Get the live Knowledge TOC: exact branch names, IDs, status, and indexed document/chunk counts. Use this first to find a branch ID.
+  - When to use: First, to identify exact knowledge branch names and IDs.
+  - Signature: `get_knowledge_catalog()`.
+  - After the call: Select the relevant branch using its returned name and ID; do not invent an ID.
 
   ### search_knowledge_branch
-  Find relevant passages for a question in one knowledge branch. Get its ID from get_knowledge_catalog and pass it as knowledge_branch_id; results are source text for answering the user.
-
-  Parameters:
-  - query (required): The search query text.
-  - top_k: Maximum number of results to return. Default 5.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
+  - When to use: Find relevant passages in a selected knowledge branch.
+  - Signature: `search_knowledge_branch(query, top_k=5, knowledge_branch_id="")`.
+  - After the call: Use the returned passages and source metadata as the evidence for the handoff.
 
   ### list_knowledge_branch_documents
-  List indexed document names, paths, and chunk counts in a branch. Use get_knowledge_catalog first and pass the matching branch ID; this lists metadata, not document contents.
-
-  Parameters:
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
+  - When to use: Inspect document names, paths, and chunk counts in a selected branch.
+  - Signature: `list_knowledge_branch_documents(knowledge_branch_id="")`.
+  - After the call: Use the exact returned document path when requesting document contents; this tool returns metadata, not document text.
 
   ### read_knowledge_branch_document
-  Read the full indexed text of one document. Use get_knowledge_catalog and list_knowledge_branch_documents first, then pass the exact listed path and branch ID.
-
-  Parameters:
-  - document_path (required): Path of the indexed document within the knowledge branch.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
-
-  ### read_chat_scratchpad
-  Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+  - When to use: Read the full indexed text of a specific document when more context is needed.
+  - Signature: `read_knowledge_branch_document(document_path, knowledge_branch_id="")`.
+  - After the call: Base any additional evidence on the returned document text.
 
   ### write_chat_scratchpad
-  Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+  - When to use: Save the retrieval result for the calling agent.
+  - Signature: `write_chat_scratchpad(agent, title, content)`.
+  - After the call: Read the same `agent="rag-retriever"` and `title="result"` entry to verify the saved content before finishing.
 
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
+  ### read_chat_scratchpad
+  - When to use: Verify the result after writing it or page a long scratchpad entry.
+  - Signature: `read_chat_scratchpad(agent, title, index="0", offset="0")`.
+  - After the call: Confirm the saved result matches the content you wrote; use `offset` to continue reading a long entry.
+
+  ## Context & Memory
+  The handoff belongs to the current chat. Save it under agent `rag-retriever` and title `result`. Do not modify scratchpad entries belonging to another agent.
+
+  ## Sub-agents
+  This worker does not call other sub-agents. Use the configured knowledge tools to perform retrieval directly.
+
+  ## Boundaries
+  - Do not modify workspace files or knowledge branches.
+  - Do not use model training data, guess, or fabricate retrieved evidence.
+  - Report tool errors and missing evidence explicitly.
+  - Do not claim a successful handoff until the scratchpad read-back confirms it.
+
+  ## Communication
+  Return only the structured retrieval result and concise error details when applicable. The calling agent owns the user-facing synthesis.
 
 ```
 
@@ -31799,6 +32970,929 @@ prompt: |
 New agents (`.md`) and sub-agents (`.yaml`) that are not filed yet land here.
 Move a file into `squads/<squad>/` or `agents/<name>/` whenever it finds a home;
 ids are global, so moving a file never breaks a reference.
+
+```
+
+## `mcpServers/README_mcpServers.md`
+````markdown
+# mcpServers: Novous's MCP client
+
+Novous connects to independent applications through the
+[Model Context Protocol](https://modelcontextprotocol.io). Each application runs its own MCP
+server. This component discovers that server's tools and registers them in the ToolCatalog.
+From then on, agents use them like any built-in tool.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `interface_mcpServers.py` | The doorway: `/api/mcp/*` routes, `catalog_tools()` for the ToolCatalog, and `start()`. |
+| `logic_mcpServers.py` | `McpConfigStore` (the server list) and `McpHub` (connections, discovery, calls). |
+| `schemas_mcpServers.py` | The config, status, tool and call-result shapes. |
+| `mcp_servers.json` | Your server list. It is gitignored because it holds local URLs and secret references. On first run it is copied from `mcp_servers.example.json`. |
+
+## Adding a server
+
+Add the server from the **MCP Servers** tab, or add an entry to `mcp_servers.json`:
+
+```json
+{"id": "rag-memory", "name": "RAG-Memory", "enabled": true,
+ "transport": "streamable_http", "url": "http://127.0.0.1:8765/mcp",
+ "tool_prefix": "ragmem", "timeout_seconds": 180}
+```
+
+The two transport types use different fields:
+
+- **`streamable_http`** uses `url`. It can also take `headers`. A header value can be a literal, `env:NAME`, or `keyring:service:name`, which reads Windows Credential Manager.
+- **`stdio`** uses `command`, `args`, `env` and `cwd`.
+
+Two more fields are optional:
+
+- **`launch` (`{command, args, cwd}`) and `health_url`:** if the server isn't reachable, Novous starts it detached and waits for it.
+- **`tool_prefix`:** agents see `<tool_prefix>_<tool>`, for example `ragmem_search_knowledge`. The provider is `mcp:<id>`.
+
+None of this is specific to RAG-Memory. A new MCP-enabled application needs only a new entry, with no change to the agent runtime.
+
+## How a call works
+
+1. **Connecting.** At startup, `start()` connects every enabled server in the background. A server that is down never blocks Novous; its status shows the error.
+2. **Wrapping tools.** Each tool's input schema becomes a Python signature. That keeps `Agent.act`'s argument checks working.
+3. **Converting arguments.** Models send string arguments. The wrapper converts them to the types the schema declares, such as integers and booleans.
+4. **The result.** Every call returns one envelope, whatever the server:
+   `{"ok", "server", "tool", "result", "error", "duration_ms"}`.
+   `result` is the parsed JSON when the server returned JSON text.
+5. **Failures.** A failed call raises, so it shows up in the agent's tool statistics. A dropped connection is reconnected once before the call is reported as failed.
+
+## Routes
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/mcp/servers` | Status of every server: state, error, tool count, server info. |
+| POST | `/api/mcp/servers` | Add a server. |
+| GET, PUT, DELETE | `/api/mcp/servers/{id}` | Read, edit or remove a server. |
+| POST | `/api/mcp/servers/{id}/enable`, `/disable`, `/refresh` | Change one server's state, or reconnect it. |
+| POST | `/api/mcp/refresh` | Reconnect all servers. |
+| GET | `/api/mcp/tools?server_id=` | Discovered tools, with their catalog names and schemas. |
+| POST | `/api/mcp/servers/{id}/tools/{tool}/call` | Test call. The body is `{"arguments": {...}}`; it returns the envelope. |
+
+````
+
+## `mcpServers/__init__.py`
+```python
+"""MCP client: connects Novous to independent MCP servers and turns their tools into agent tools.
+Use it through ``mcpServers.interface_mcpServers``."""
+
+```
+
+## `mcpServers/interface_mcpServers.py`
+```python
+"""MCP doorway: the only entry point into mcpServers for the rest of Novous.
+
+* ``router``: ``/api/mcp/*`` routes to list, add, edit, remove, enable, disable and refresh
+  MCP server connections, list their tools and make a test call.
+* ``catalog_tools()``: the ToolCatalog's dynamic source; every tool discovered on a
+  connected server becomes an agent tool named ``<tool_prefix>_<tool>``, provider
+  ``mcp:<server id>``.
+* ``start()``: called at Novous startup; connects in the background.
+"""
+
+from typing import Any, Callable
+
+from fastapi import APIRouter, HTTPException
+from fastapi.concurrency import run_in_threadpool
+
+from mcpServers.logic_mcpServers import mcp_hub
+
+router = APIRouter()
+
+
+def start() -> None:
+    """Connect to every enabled MCP server in the background and refresh the tool catalog after."""
+    _install_catalog_listener()
+    mcp_hub.start()
+
+
+def catalog_tools() -> list[tuple[str, str, Callable]]:
+    """``(name, provider, function)`` for every tool on a connected server (no network calls)."""
+    return [
+        (info["catalog_name"], f"mcp:{info['server']}", mcp_hub.tool_function(info))
+        for info in mcp_hub.tools()
+    ]
+
+
+def call_tool(server_id: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    return mcp_hub.call_tool(server_id, tool, arguments)
+
+
+_listener_installed = False
+
+
+def _install_catalog_listener() -> None:
+    """After (re)connecting, sync the ToolCatalog so new or removed MCP tools take effect at once."""
+    global _listener_installed
+    if _listener_installed:
+        return
+
+    def sync_catalog() -> None:
+        from core_engine.logic_core_engine import tool_catalog
+
+        tool_catalog.load_tools()  # Incremental: only MCP entries are added or dropped.
+
+    mcp_hub.listeners.append(sync_catalog)
+    _listener_installed = True
+
+
+def _not_found(exc: KeyError) -> HTTPException:
+    return HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else str(exc))
+
+
+@router.get("/api/mcp/servers")
+def api_list_servers():
+    return {"servers": mcp_hub.status()}
+
+
+@router.post("/api/mcp/servers")
+async def api_add_server(payload: dict):
+    try:
+        server = mcp_hub.store.add(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await run_in_threadpool(mcp_hub.refresh, server["id"])
+    return {"server": server, "servers": mcp_hub.status()}
+
+
+@router.get("/api/mcp/servers/{server_id}")
+def api_get_server(server_id: str):
+    try:
+        return {"server": mcp_hub.store.get(server_id)}
+    except KeyError as exc:
+        raise _not_found(exc) from exc
+
+
+@router.put("/api/mcp/servers/{server_id}")
+async def api_update_server(server_id: str, payload: dict):
+    try:
+        server = mcp_hub.store.update(server_id, payload)
+    except KeyError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await run_in_threadpool(mcp_hub.refresh, server_id)
+    return {"server": server, "servers": mcp_hub.status()}
+
+
+@router.delete("/api/mcp/servers/{server_id}")
+async def api_remove_server(server_id: str):
+    try:
+        removed = mcp_hub.store.remove(server_id)
+    except KeyError as exc:
+        raise _not_found(exc) from exc
+    await run_in_threadpool(mcp_hub.refresh)
+    return {"removed": removed, "servers": mcp_hub.status()}
+
+
+async def _set_enabled(server_id: str, enabled: bool):
+    try:
+        mcp_hub.store.update(server_id, {"enabled": enabled})
+    except KeyError as exc:
+        raise _not_found(exc) from exc
+    await run_in_threadpool(mcp_hub.refresh, server_id)
+    return {"servers": mcp_hub.status()}
+
+
+@router.post("/api/mcp/servers/{server_id}/enable")
+async def api_enable_server(server_id: str):
+    return await _set_enabled(server_id, True)
+
+
+@router.post("/api/mcp/servers/{server_id}/disable")
+async def api_disable_server(server_id: str):
+    return await _set_enabled(server_id, False)
+
+
+@router.post("/api/mcp/servers/{server_id}/refresh")
+async def api_refresh_server(server_id: str):
+    try:
+        mcp_hub.store.get(server_id)
+    except KeyError as exc:
+        raise _not_found(exc) from exc
+    return {"servers": await run_in_threadpool(mcp_hub.refresh, server_id)}
+
+
+@router.post("/api/mcp/refresh")
+async def api_refresh_all():
+    return {"servers": await run_in_threadpool(mcp_hub.refresh)}
+
+
+@router.get("/api/mcp/tools")
+def api_list_tools(server_id: str | None = None):
+    return {"tools": mcp_hub.tools(server_id)}
+
+
+@router.post("/api/mcp/servers/{server_id}/tools/{tool}/call")
+async def api_call_tool(server_id: str, tool: str, payload: dict | None = None):
+    arguments = (payload or {}).get("arguments", payload or {})
+    if not isinstance(arguments, dict):
+        raise HTTPException(status_code=400, detail="arguments must be a JSON object.")
+    return await run_in_threadpool(mcp_hub.call_tool, server_id, tool, arguments)
+
+```
+
+## `mcpServers/logic_mcpServers.py`
+```python
+"""MCP client hub: connects Novous to independent MCP servers and exposes their tools.
+
+* ``McpConfigStore``: the server list in ``mcp_servers.json`` (add, edit, remove, enable).
+* ``McpHub``: one background asyncio loop; one long-lived ``ClientSession`` per enabled
+  server (streamable HTTP or stdio), owned by its own task so the SDK's cancel scopes stay
+  in one task. Tools are discovered on connect and cached; ``call_tool`` is synchronous
+  for Novous's tool runtime and returns one envelope shape for every server.
+* ``tool_function``: wraps one MCP tool as a plain Python callable whose signature is built
+  from the tool's input schema, so the ToolCatalog and ``Agent.act`` treat it like any other
+  tool (argument binding, string-to-type coercion, telemetry).
+
+Nothing here knows about any particular server; RAG-Memory is just the first entry.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import keyword
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+LOGGER = logging.getLogger(__name__)
+
+COMPONENT_ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = Path(os.environ.get("MCP_SERVERS_CONFIG") or COMPONENT_ROOT / "mcp_servers.json")
+EXAMPLE_PATH = COMPONENT_ROOT / "mcp_servers.example.json"
+DEFAULT_TIMEOUT = 120.0
+CONNECT_TIMEOUT = 20.0
+TRANSPORTS = {"streamable_http", "stdio"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-") or "server"
+
+
+def _identifier(text: str) -> str:
+    name = re.sub(r"\W+", "_", str(text)).strip("_") or "arg"
+    if name[0].isdigit() or keyword.iskeyword(name):
+        name = f"arg_{name}"
+    return name
+
+
+def resolve_secret(value: str) -> str:
+    """``env:NAME`` reads an environment variable; ``keyring:service:name`` reads Windows
+    Credential Manager (via keyring); anything else is used literally. A scheme word may
+    come first, so ``Bearer keyring:RagMemory:home-pc`` becomes ``Bearer <token>``."""
+    text = str(value or "")
+    scheme, _, rest = text.partition(" ")
+    if rest and rest.startswith(("env:", "keyring:")):
+        return f"{scheme} {resolve_secret(rest)}"
+    if text.startswith("env:"):
+        return os.environ.get(text[4:], "")
+    if text.startswith("keyring:"):
+        parts = text[8:].split(":", 1)
+        service, name = (parts if len(parts) == 2 else ("RagMemory", parts[0]))
+        try:
+            import keyring
+
+            return keyring.get_password(service, name) or ""
+        except Exception:
+            return ""
+    return text
+
+
+# --- configuration --------------------------------------------------------------------
+
+class McpConfigStore:
+    """``mcp_servers.json``: ``{"servers": [McpServerConfig, ...]}`` (gitignored; seeded from the example)."""
+
+    def __init__(self, path: Path = CONFIG_PATH, example: Path = EXAMPLE_PATH):
+        self.path = Path(path)
+        self.example = Path(example)
+        self._lock = threading.RLock()
+
+    def load(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.path.exists() and self.example.exists():
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.example, self.path)
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return []
+            servers = data.get("servers") if isinstance(data, dict) else None
+            return [self._normalize(item) for item in servers or [] if isinstance(item, dict)]
+
+    def _write(self, servers: list[dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump({"servers": servers}, handle, indent=2)
+                handle.write("\n")
+            os.replace(temp, self.path)
+        except Exception:
+            Path(temp).unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _normalize(item: dict[str, Any]) -> dict[str, Any]:
+        server = dict(item)
+        server["id"] = _slug(server.get("id") or server.get("name") or "server")
+        server.setdefault("name", server["id"])
+        server["enabled"] = bool(server.get("enabled", True))
+        server["transport"] = server.get("transport") or ("stdio" if server.get("command") else "streamable_http")
+        server.setdefault("tool_prefix", re.sub(r"[^A-Za-z0-9]+", "_", server["id"]).strip("_"))
+        return server
+
+    def validate(self, server: dict[str, Any]) -> dict[str, Any]:
+        server = self._normalize(server)
+        if server["transport"] not in TRANSPORTS:
+            raise ValueError(f"transport must be one of {sorted(TRANSPORTS)}.")
+        if server["transport"] == "streamable_http" and not str(server.get("url", "")).startswith(("http://", "https://")):
+            raise ValueError("A streamable_http server needs an http(s):// url.")
+        if server["transport"] == "stdio" and not str(server.get("command", "")).strip():
+            raise ValueError("A stdio server needs a command.")
+        if not re.fullmatch(r"[A-Za-z0-9_]*", str(server.get("tool_prefix", ""))):
+            raise ValueError("tool_prefix may only contain letters, digits and underscores.")
+        for key in ("headers", "env"):
+            if key in server and not isinstance(server[key], dict):
+                raise ValueError(f"{key} must be an object of strings.")
+        if "args" in server and not isinstance(server["args"], list):
+            raise ValueError("args must be a list of strings.")
+        return server
+
+    def get(self, server_id: str) -> dict[str, Any]:
+        for server in self.load():
+            if server["id"] == server_id:
+                return server
+        raise KeyError(f"No MCP server '{server_id}'.")
+
+    def add(self, server: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            servers = self.load()
+            server = self.validate(server)
+            if any(item["id"] == server["id"] for item in servers):
+                raise ValueError(f"An MCP server with id '{server['id']}' already exists.")
+            servers.append(server)
+            self._write(servers)
+            return server
+
+    def update(self, server_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            servers = self.load()
+            for index, item in enumerate(servers):
+                if item["id"] == server_id:
+                    merged = self.validate({**item, **changes, "id": server_id})
+                    servers[index] = merged
+                    self._write(servers)
+                    return merged
+            raise KeyError(f"No MCP server '{server_id}'.")
+
+    def remove(self, server_id: str) -> dict[str, Any]:
+        with self._lock:
+            servers = self.load()
+            for item in servers:
+                if item["id"] == server_id:
+                    servers.remove(item)
+                    self._write(servers)
+                    return item
+            raise KeyError(f"No MCP server '{server_id}'.")
+
+
+# --- one connection -------------------------------------------------------------------
+
+class _Connection:
+    """A long-lived MCP session owned by one asyncio task (opened and closed in that task)."""
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = config
+        self.session = None
+        self.tools: list[Any] = []
+        self.server_info: dict[str, Any] = {}
+        self.state = "connecting"
+        self.error = ""
+        self.connected_at = ""
+        self._task: asyncio.Task | None = None
+        self._ready: asyncio.Event | None = None
+        self._closing: asyncio.Event | None = None
+
+    async def open(self) -> None:
+        self._ready = asyncio.Event()
+        self._closing = asyncio.Event()
+        self._task = asyncio.create_task(self._run(), name=f"mcp-{self.config['id']}")
+        timeout = float(self.config.get("connect_timeout_seconds") or CONNECT_TIMEOUT)
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except asyncio.TimeoutError:
+            self.state, self.error = "error", f"Timed out connecting after {timeout:.0f}s."
+            await self.close()
+        if self.state != "connected":
+            raise ConnectionError(self.error or "MCP server did not connect.")
+
+    async def _run(self) -> None:
+        from mcp import ClientSession
+
+        try:
+            async with self._transport() as streams:
+                read, write = streams[0], streams[1]
+                async with ClientSession(read, write) as session:
+                    init = await session.initialize()
+                    self.server_info = {
+                        "name": getattr(init.serverInfo, "name", ""),
+                        "version": getattr(init.serverInfo, "version", ""),
+                        "protocol": getattr(init, "protocolVersion", ""),
+                    }
+                    self.tools = list((await session.list_tools()).tools)
+                    self.session = session
+                    self.state, self.error, self.connected_at = "connected", "", _now()
+                    self._ready.set()
+                    await self._closing.wait()
+        except BaseException as exc:  # noqa: BLE001 - recorded and surfaced as status
+            if not isinstance(exc, asyncio.CancelledError):
+                self.error = _describe(exc)
+                self.state = "error"
+                LOGGER.warning("MCP server '%s' failed: %s", self.config.get("id"), self.error)
+        finally:
+            self.session = None
+            if self.state == "connected":
+                self.state = "error"
+                self.error = self.error or "Connection closed."
+            if self._ready is not None:
+                self._ready.set()
+
+    def _transport(self):
+        config = self.config
+        if config["transport"] == "stdio":
+            from mcp import StdioServerParameters
+            from mcp.client.stdio import stdio_client
+
+            env = {**os.environ, **{key: resolve_secret(value) for key, value in (config.get("env") or {}).items()}}
+            params = StdioServerParameters(
+                command=config["command"], args=[str(arg) for arg in config.get("args") or []],
+                env=env, cwd=config.get("cwd") or None,
+            )
+            return stdio_client(params)
+        headers = {key: resolve_secret(value) for key, value in (config.get("headers") or {}).items()}
+        return _http_transport(config["url"], headers, float(config.get("timeout_seconds") or DEFAULT_TIMEOUT))
+
+    async def call(self, name: str, arguments: dict[str, Any], timeout: float):
+        if self.session is None:
+            raise ConnectionError(self.error or "Not connected.")
+        from datetime import timedelta
+
+        return await asyncio.wait_for(
+            self.session.call_tool(name, arguments, read_timeout_seconds=timedelta(seconds=timeout)), timeout + 5
+        )
+
+    async def close(self) -> None:
+        if self._closing is not None:
+            self._closing.set()
+        if self._task is not None and not self._task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), 5)
+            except (asyncio.TimeoutError, Exception):
+                self._task.cancel()
+        self.state = "disabled" if not self.config.get("enabled", True) else self.state
+
+
+@asynccontextmanager
+async def _http_transport(url: str, headers: dict[str, str], timeout: float):
+    """Streamable-HTTP streams for one session (current SDK API, older one as a fallback)."""
+    import httpx
+
+    try:
+        from mcp.client.streamable_http import streamable_http_client
+    except ImportError:  # mcp < 1.24
+        from mcp.client.streamable_http import streamablehttp_client
+
+        async with streamablehttp_client(url, headers=headers or None, timeout=timeout) as streams:
+            yield streams
+        return
+    client_timeout = httpx.Timeout(timeout, read=max(timeout, 300.0))
+    async with httpx.AsyncClient(headers=headers, timeout=client_timeout, follow_redirects=True) as client:
+        async with streamable_http_client(url, http_client=client) as streams:
+            yield streams
+
+
+def _describe(exc: BaseException) -> str:
+    """Readable text for SDK errors, which often arrive wrapped in ExceptionGroups."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def _content_result(result) -> Any:
+    """Turn an MCP CallToolResult into plain data: JSON when the text is JSON."""
+    structured = getattr(result, "structuredContent", None)
+    texts = [item.text for item in getattr(result, "content", []) or [] if getattr(item, "type", "") == "text"]
+    other = [item.model_dump() for item in getattr(result, "content", []) or [] if getattr(item, "type", "") != "text"]
+    if len(texts) == 1 and not other:
+        try:
+            return json.loads(texts[0])
+        except ValueError:
+            return texts[0]
+    if texts or other:
+        return {"text": "\n".join(texts), "content": other} if other else "\n".join(texts)
+    if structured is not None:
+        return structured.get("result", structured) if isinstance(structured, dict) else structured
+    return None
+
+
+# --- the hub --------------------------------------------------------------------------
+
+class McpHub:
+    """All MCP connections, on one background event loop."""
+
+    def __init__(self, store: McpConfigStore | None = None):
+        self.store = store or McpConfigStore()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.RLock()
+        self.connections: dict[str, _Connection] = {}
+        self._functions: dict[tuple, Callable] = {}
+        self.listeners: list[Callable[[], None]] = []
+
+    # loop plumbing
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None or not self._thread or not self._thread.is_alive():
+                self._loop = asyncio.new_event_loop()
+                self._thread = threading.Thread(target=self._loop.run_forever, name="mcp-hub", daemon=True)
+                self._thread.start()
+            return self._loop
+
+    def _run(self, coro, timeout: float):
+        future = asyncio.run_coroutine_threadsafe(coro, self._ensure_loop())
+        try:
+            return future.result(timeout)
+        except BaseException:
+            future.cancel()
+            raise
+
+    def _notify(self) -> None:
+        for listener in list(self.listeners):
+            try:
+                listener()
+            except Exception:
+                LOGGER.exception("MCP tool listener failed.")
+
+    # lifecycle
+    def start(self, retries: int = 12, retry_seconds: float = 10.0) -> None:
+        """Connect every enabled server in the background; never blocks Novous startup.
+
+        Servers that are not up yet (for example an app Novous itself is starting) are
+        retried every ``retry_seconds`` for a while; their tools join the catalog on success.
+        """
+
+        def connect_with_retries() -> None:
+            self.refresh()
+            for _attempt in range(retries):
+                failed = [item["id"] for item in self.status() if item["enabled"] and item["state"] == "error"]
+                if not failed:
+                    return
+                time.sleep(retry_seconds)
+                for server_id in failed:
+                    connection = self.connections.get(server_id)
+                    if connection is None or connection.state == "error":
+                        self.refresh(server_id)
+
+        threading.Thread(target=connect_with_retries, name="mcp-hub-start", daemon=True).start()
+
+    def refresh(self, server_id: str | None = None) -> list[dict[str, Any]]:
+        """(Re)connect one or all servers from the current config and rediscover their tools."""
+        servers = self.store.load()
+        wanted = {server["id"]: server for server in servers if server_id in (None, server["id"])}
+        if server_id is None:
+            for stale in set(self.connections) - set(wanted):
+                self._disconnect(stale)
+        for server in wanted.values():
+            self._disconnect(server["id"])
+            if server.get("enabled", True):
+                self._connect(server)
+        self._notify()
+        return self.status()
+
+    def _connect(self, server: dict[str, Any]) -> _Connection:
+        connection = _Connection(server)
+        self.connections[server["id"]] = connection
+        try:
+            self._run(connection.open(), CONNECT_TIMEOUT + 10)
+        except Exception as exc:  # noqa: BLE001
+            if server.get("launch") and self._launch(server):
+                connection = _Connection(server)
+                self.connections[server["id"]] = connection
+                try:
+                    self._run(connection.open(), CONNECT_TIMEOUT + 10)
+                except Exception as retry_exc:  # noqa: BLE001
+                    connection.state, connection.error = "error", connection.error or _describe(retry_exc)
+            else:
+                connection.state, connection.error = "error", connection.error or _describe(exc)
+        return connection
+
+    def _launch(self, server: dict[str, Any]) -> bool:
+        """Start a server's own app (generic ``launch`` command), then wait for ``health_url``."""
+        launch = server.get("launch") or {}
+        command = [str(launch.get("command", ""))] + [str(arg) for arg in launch.get("args") or []]
+        if not command[0]:
+            return False
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        try:
+            subprocess.Popen(command, cwd=launch.get("cwd") or None, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags,
+                             close_fds=True)
+        except OSError as exc:
+            LOGGER.warning("Could not launch MCP server '%s': %s", server["id"], exc)
+            return False
+        health_url = server.get("health_url")
+        if not health_url:
+            time.sleep(3)
+            return True
+        import httpx
+
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(health_url, timeout=2).status_code < 500:
+                    return True
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.5)
+        return False
+
+    def _disconnect(self, server_id: str) -> None:
+        connection = self.connections.pop(server_id, None)
+        if connection is not None:
+            try:
+                self._run(connection.close(), 10)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def shutdown(self) -> None:
+        for server_id in list(self.connections):
+            self._disconnect(server_id)
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+
+    # queries
+    def status(self) -> list[dict[str, Any]]:
+        statuses = []
+        for server in self.store.load():
+            connection = self.connections.get(server["id"])
+            if not server.get("enabled", True):
+                state, error, tools, info, since = "disabled", "", 0, {}, ""
+            elif connection is None:
+                state, error, tools, info, since = "connecting", "", 0, {}, ""
+            else:
+                state, error = connection.state, connection.error
+                tools, info, since = len(connection.tools), connection.server_info, connection.connected_at
+            statuses.append({
+                "id": server["id"], "name": server.get("name", server["id"]), "enabled": server.get("enabled", True),
+                "transport": server["transport"], "url": server.get("url", ""), "command": server.get("command", ""),
+                "tool_prefix": server.get("tool_prefix", ""), "state": state, "error": error, "tools": tools,
+                "server_info": info, "connected_at": since,
+            })
+        return statuses
+
+    def tools(self, server_id: str | None = None) -> list[dict[str, Any]]:
+        listed = []
+        for sid, connection in list(self.connections.items()):
+            if server_id not in (None, sid) or connection.state != "connected":
+                continue
+            prefix = connection.config.get("tool_prefix", "")
+            for tool in connection.tools:
+                listed.append({
+                    "server": sid,
+                    "name": tool.name,
+                    "catalog_name": f"{prefix}_{tool.name}" if prefix else tool.name,
+                    "description": tool.description or "",
+                    "input_schema": copy.deepcopy(tool.inputSchema or {"type": "object", "properties": {}}),
+                })
+        return listed
+
+    # calls
+    def call_tool(self, server_id: str, tool: str, arguments: dict[str, Any] | None = None,
+                  timeout: float | None = None) -> dict[str, Any]:
+        """Call one tool; always returns the envelope ``{ok, server, tool, result, error, duration_ms}``."""
+        started = time.perf_counter()
+        arguments = dict(arguments or {})
+
+        def envelope(ok: bool, result: Any = None, error: str = "") -> dict[str, Any]:
+            return {"ok": ok, "server": server_id, "tool": tool, "result": result, "error": error,
+                    "duration_ms": int((time.perf_counter() - started) * 1000)}
+
+        connection = self.connections.get(server_id)
+        if connection is None:
+            try:
+                config = self.store.get(server_id)
+            except KeyError as exc:
+                return envelope(False, error=str(exc.args[0]) if exc.args else str(exc))
+            if not config.get("enabled", True):
+                return envelope(False, error=f"MCP server '{server_id}' is disabled.")
+            connection = self._connect(config)
+        limit = float(timeout or connection.config.get("timeout_seconds") or DEFAULT_TIMEOUT)
+        for attempt in range(2):
+            if connection.state != "connected":
+                connection = self._connect(connection.config)
+                if connection.state != "connected":
+                    return envelope(False, error=f"MCP server '{server_id}' is not connected: {connection.error}")
+            try:
+                result = self._run(connection.call(tool, arguments, limit), limit + 10)
+            except Exception as exc:  # noqa: BLE001 - one reconnect, then report
+                if attempt == 0:
+                    connection.state = "error"
+                    connection.error = _describe(exc)
+                    continue
+                return envelope(False, error=_describe(exc))
+            data = _content_result(result)
+            if getattr(result, "isError", False):
+                return envelope(False, result=data, error=data if isinstance(data, str) else json.dumps(data))
+            return envelope(True, result=data)
+        return envelope(False, error="MCP call failed.")
+
+    # tool functions for the ToolCatalog
+    def tool_function(self, info: dict[str, Any]) -> Callable:
+        """A stable Python callable for one discovered tool (same object while its schema is unchanged)."""
+        schema = info["input_schema"] or {}
+        key = (info["server"], info["name"], info["catalog_name"], json.dumps(schema, sort_keys=True), info["description"])
+        with self._lock:
+            if key not in self._functions:
+                self._functions[key] = make_tool_function(self, info)
+            return self._functions[key]
+
+
+def _coerce(value: Any, spec: dict[str, Any]) -> Any:
+    """Models send strings; give the server the type its schema asks for."""
+    if not isinstance(value, str):
+        return value
+    kind = spec.get("type")
+    if isinstance(kind, list):
+        kind = next((item for item in kind if item != "null"), None)
+    text = value.strip()
+    try:
+        if kind == "integer":
+            return int(float(text))
+        if kind == "number":
+            return float(text)
+        if kind == "boolean":
+            return text.lower() in {"true", "1", "yes", "y", "on"}
+        if kind in {"object", "array"}:
+            return json.loads(text)
+    except ValueError:
+        return value
+    return value
+
+
+def make_tool_function(hub: McpHub, info: dict[str, Any]) -> Callable:
+    schema = info["input_schema"] or {}
+    properties: dict[str, dict] = schema.get("properties") or {}
+    required = set(schema.get("required") or [])
+    names = {_identifier(name): name for name in properties}
+    ordered = sorted(names.items(), key=lambda item: item[1] not in required)
+    parameters = []
+    for python_name, original in ordered:
+        spec = properties[original]
+        default = inspect.Parameter.empty if original in required else spec.get("default", None)
+        parameters.append(inspect.Parameter(python_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=default))
+
+    server_id, tool_name = info["server"], info["name"]
+
+    def mcp_tool(**kwargs):
+        arguments = {}
+        for python_name, value in kwargs.items():
+            original = names.get(python_name, python_name)
+            if value is None and original not in required:
+                continue
+            arguments[original] = _coerce(value, properties.get(original, {}))
+        result = hub.call_tool(server_id, tool_name, arguments)
+        if not result["ok"]:
+            raise RuntimeError(f"MCP {server_id}/{tool_name}: {result['error']}")
+        return json.dumps(result, ensure_ascii=False, indent=2, default=str)
+
+    mcp_tool.__name__ = info["catalog_name"]
+    mcp_tool.__qualname__ = info["catalog_name"]
+    description = (info["description"] or f"MCP tool {tool_name} from {server_id}.").strip()
+    mcp_tool.__doc__ = " ".join(description.split())
+    mcp_tool.__signature__ = inspect.Signature(parameters)
+    mcp_tool.input_schema = schema
+    mcp_tool.mcp_server = server_id
+    mcp_tool.mcp_tool = tool_name
+    # Only real descriptions; empty ones fall back to Novous's shared parameter wording.
+    mcp_tool.parameter_descriptions = {
+        python_name: str(properties[original].get("description") or "")
+        for python_name, original in names.items()
+    }
+    mcp_tool.parameter_types = {
+        python_name: properties[original].get("type", "string") for python_name, original in names.items()
+    }
+    return mcp_tool
+
+
+mcp_hub = McpHub()
+
+```
+
+## `mcpServers/mcp_servers.example.json`
+```json
+{
+  "servers": [
+    {
+      "id": "rag-memory",
+      "name": "RAG-Memory",
+      "enabled": true,
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "tool_prefix": "ragmem",
+      "timeout_seconds": 180
+    }
+  ]
+}
+
+```
+
+## `mcpServers/schemas_mcpServers.py`
+```python
+"""Shapes used by the MCP client component (documentation only, like the other schemas_* modules)."""
+
+from typing import Any, Literal, TypedDict
+
+
+class McpLaunch(TypedDict, total=False):
+    """Optional: how to start a server that runs as its own app when it is not reachable."""
+
+    command: str
+    args: list[str]
+    cwd: str
+
+
+class McpServerConfig(TypedDict, total=False):
+    id: str
+    name: str
+    enabled: bool
+    transport: Literal["streamable_http", "stdio"]
+    url: str  # streamable_http
+    headers: dict[str, str]  # values may be "env:NAME" or "keyring:service:name"
+    command: str  # stdio
+    args: list[str]
+    env: dict[str, str]
+    cwd: str
+    tool_prefix: str
+    timeout_seconds: float
+    launch: McpLaunch
+    health_url: str
+
+
+class McpToolInfo(TypedDict):
+    server: str
+    name: str  # the server's own tool name
+    catalog_name: str  # the name agents use (prefix_name)
+    description: str
+    input_schema: dict[str, Any]
+
+
+class McpServerStatus(TypedDict, total=False):
+    id: str
+    name: str
+    enabled: bool
+    transport: str
+    state: Literal["disabled", "connecting", "connected", "error"]
+    error: str
+    tools: int
+    server_info: dict[str, Any]
+    connected_at: str
+
+
+class McpCallResult(TypedDict):
+    """The envelope every MCP tool call returns, whatever the server."""
+
+    ok: bool
+    server: str
+    tool: str
+    result: Any  # parsed JSON when the server returned JSON text, else text / structured content
+    error: str
+    duration_ms: int
 
 ```
 
@@ -32112,7 +34206,7 @@ server.py
               ├── SubAgentRunner         library/**/*.md and library/**/*.yaml turns (+ streamed turns)
               │     └── core_engine (AgentLibrary, Agent, ToolCatalog)
               ├── RagRetriever           deterministic retrieval worker
-              │     ├── ragMemory (RagMemoryService)
+              │     ├── ragMemory (doorway to the RAG-Memory daemon)
               │     └── scratchpadMemory (ScratchpadService)
               ├── SquadRegistry          orchestration/data/orchestration_squads.json + metrics
               ├── TelemetryBus           bounded event history, SSE subscribe with resume
@@ -35458,11 +37552,11 @@ class CodeSquadRunContext:
 ```json
 {
   "code-squad": {
-    "total_runs": 50,
-    "successful_runs": 26,
-    "failed_runs": 24,
-    "average_duration_ms": 123366.7,
-    "last_duration_ms": 52018,
+    "total_runs": 55,
+    "successful_runs": 29,
+    "failed_runs": 26,
+    "average_duration_ms": 118754.29,
+    "last_duration_ms": 124955,
     "last_status": "failing"
   },
   "rag-squad": {
@@ -35551,284 +37645,103 @@ class CodeSquadRunContext:
 ```
 
 ## `ragMemory/README_ragMemory.md`
-````markdown
-# ragMemory: knowledge sources (RAG)
+```markdown
+# ragMemory: Novous's doorway to RAG-Memory
 
-`ragMemory` is the long-term knowledge base: named **knowledge sources** (a name plus
-a folder) are scanned in the background, split into chunks, embedded with a local
-**Ollama** model (`nomic-embed-text` by default) and stored in **ChromaDB**. Agents and
-apps then retrieve the passages most relevant to a question.
+The RAG engine, its knowledge data, its MCP server and its desktop manager now live in
+the standalone **RAG-Memory** application, by default at `C:\Rag-memory`. Read its own
+`README.md` for the engine, storage, the manager window and remote access.
 
-The component has no dependency on the rest of Novous, so the same code and the same
-databases can be reused in other applications (see
-[Reuse in another application](#reuse-in-another-application)).
+This folder keeps only Novous's compatibility layer:
 
-## Knowledge sources
+| File | Purpose |
+|---|---|
+| `interface_ragMemory.py` | Same functions, signatures, return shapes and exception types as before. |
+| `__init__.py` | Re-exports the interface. |
 
-Novous supports multiple named knowledge sources from **Knowledge Sources** in
-Chat & Test Controls. Each source connects one folder to a matching name and a
-separate index. Select a source to search or manage its indexed files.
-No implicit default source is created. Older default-source configuration is
-migrated to a named branch, retaining its legacy index until that branch is
-explicitly deleted.
+The interface functions are `list_knowledge_sources`, `selected_source_id`,
+`search_knowledge`, `list_documents`, `read_document`, `add_text`, `add_source`,
+`start_scan` and `scan_status`. They now go over REST to the RAG-Memory daemon. The
+`/api/rag/*` routes are proxied to the same daemon, so the Knowledge tab works unchanged.
+New RAG-Memory routes pass through too; for example, `GET /api/rag/coverage?base_id=`
+gives the folder report behind the Knowledge tab's folder tree.
+`GET /api/rag/connection` shows which implementation Novous is using.
 
-Agent tools expose a live Knowledge TOC with each branch's exact saved name,
-ID, active/archive status, and indexed-document/chunk counts. Agents should
-look up a requested branch by name, then pass its ID to search or document
-tools. Searching returns relevant indexed passages for the agent's context;
-listing documents returns metadata only, while reading a specific indexed
-document returns its extracted text. Archived branches remain accessible by ID
-because archiving preserves the index.
+## Which implementation Novous uses
 
-Sources may point to folders that are currently unavailable; their name and
-path remain saved, and indexing reports that the folder cannot be scanned.
-Archiving removes a source from active selection without deleting its path or
-index. Archived sources can be restored later.
+The first match wins:
 
-Branches can be renamed without changing their folder or index. Deleting a
-branch removes its saved source entry and indexed vectors; it never deletes
-files from the linked folder. A branch cannot be deleted while its scan is
-queued, running, pausing, stopping, awaiting a file-error decision, or paused.
-Deleting a paused branch cancels any scheduled resume and stops its paused
-worker before removing the branch. For other active scans, use **Stop
-indexing** to stop after the current file finishes; wait until the job status
-is **Stopped** before deleting the branch. A stopped source is excluded from
-automatic scans until indexing is manually started again.
+1. `configure(home=... | url=..., transport=...)`, used by tests and embedding apps.
+2. `NOVOUS_RAG_URL` (plus `NOVOUS_RAG_TOKEN`): any daemon, never auto-started. Use this
+   for a remote one.
+3. `NOVOUS_RAG_IMPLEMENTATION=<id>`: an entry in the RAG-Memory Manager registry.
+4. The registry's **active** implementation (`%APPDATA%\RagMemory\implementations.json`).
+5. `C:\Rag-memory` on port 8765. Override it with `NOVOUS_RAG_HOME`.
 
-## Indexing
+## Startup
 
-Indexing runs as a background job. The dialog shows progress and document
-errors, and supports pausing or stopping between files, resuming, and
-scheduling a resume.
-Scheduled resumes use the local time selected in the browser and require the
-Novous server and computer to remain running and awake. Completed files remain
-indexed; on resume, unchanged files are skipped. Stale-document cleanup occurs
-only after a scan reaches completion.
+At startup, `server.py` calls `start_document_scanner()`. In the background, that:
 
-When indexing a file fails, the scan pauses for a choice: retry that file, skip
-only that file and ask again on a later error, or skip all remaining errors.
-Completion reports checked, indexed, unchanged, skipped, and failed counts so
-skipped files are not mistaken for successfully indexed files.
+1. connects to the daemon;
+2. if the daemon isn't running and the target is local, starts it, detached. A
+   cross-process launch lock and the daemon's own home lock mean it's never started twice.
+3. checks the daemon's identity (`instance_id` or home), so Novous never uses a
+   different knowledge base by mistake.
 
-Supported files: `.txt .md .markdown .rst .html .htm .csv .json .xml .yaml .yml
-.log .py .js .ts .css .toml .ini .sql .sh .ps1` read as text, and `.pdf .docx
-.pptx .odt` through Docling. If Docling's PDF parser cannot load, PDFs with
-selectable text fall back to PyMuPDF; scanned PDFs that need OCR still require a
-working OCR-capable parser. Text is split into 1,400-character chunks with a
-200-character overlap, preferring paragraph breaks.
+Set `NOVOUS_RAG_AUTOSTART=0` to never start the daemon from Novous. If RAG-Memory is
+unreachable, the tools raise a clear `RuntimeError` and the routes return 503. Novous
+itself keeps running.
 
-The automatic scanner cycles through active sources for updates every
-60 seconds, with a small delay between files (see `RAG_SCAN_DELAY_SECONDS`).
+## Stopping with Novous
 
-## Storage
+Novous registers itself as the daemon's **owner** (`POST /api/rag/owner`) and checks the
+registration every 10 seconds.
 
-Everything lives under one folder, **`RAG_HOME`** (inside Novous: `ragMemory/`):
+- **When Novous stops,** whether through Ctrl+C, closing the terminal or a crash,
+  RAG-Memory stops itself about **20 seconds** later.
+- **An auto-reload** (`reload=True`) re-registers within that time, so RAG keeps running.
+- **A scan in progress** pauses between files and resumes on the next start.
+- **To keep RAG-Memory running after Novous exits,** set `NOVOUS_RAG_STOP_WITH_NOVOUS=0`.
 
-```
-RAG_HOME/
-  rag_config.json                 # sources: id, name, folder path, active, selected
-  data/
-    rag_scan_job.json             # current/last background index job
-    rag_indexes/
-      <source id>.sqlite3         # manifest: documents (path, mtime, size, chunks) + meta
-      chroma/                     # ChromaDB: one collection "kb_<source id>" per source
-```
+## Knowledge tab buttons
 
-* The **manifest** decides what needs reindexing (file modified time and size) and
-  records the embedding model and vector size (`meta` table).
-* The **Chroma collection** stores each chunk's text, its embedding and
-  `{path, chunk_index}` metadata, using cosine distance. A search hit's `score` is the
-  cosine similarity, `1 - distance`.
-* Each index refuses vectors from a different embedding model or size. After you change
-  `RAG_EMBEDDING_MODEL`, clear and reindex the existing sources.
+| Button | Route | What it does |
+|---|---|---|
+| **Start RAG** | `POST /api/rag/service/start` | Starts RAG-Memory, or reconnects to it. |
+| **Stop RAG** | `POST /api/rag/service/stop` | Stops RAG-Memory. Novous then leaves it off, without auto-starting, until Start RAG. |
+| **Open RAG Manager** | `POST /api/rag/manager/open` | Opens the RAG-Memory Manager window. |
 
-**Migration from the old format:** before Chroma, vectors were stored as JSON text in
-a `chunks` table inside each `.sqlite3` file. The first time an old index is opened,
-its stored vectors are copied into Chroma (no re-embedding), the original file is
-kept as `<id>.sqlite3.pre-chroma.bak`, and the old table is dropped. You can delete
-the `.bak` files once you're happy with the result. On first start, state from the
-former `agentMemory/` package is also moved here; nothing is overwritten.
+All three only work from a browser on the same computer. Under the heading, the tab shows
+which implementation Novous uses and whether it stops with Novous.
 
-## Code layout
+## MCP
 
-| Module | Responsibility |
-| --- | --- |
-| `interface_ragMemory.py` | **The only doorway into the component.** The `/api/rag/*` FastAPI `router`, plus the Python functions `configure`, `get_service`, `list_knowledge_sources`, `selected_source_id`, `search_knowledge`, `list_documents`, `read_document`, `add_text`, `add_source`, `start_scan`, `scan_status` and `start_document_scanner` |
-| `mcp_ragMemory.py` | MCP server (stdio) exposing the knowledge base as tools; calls only the interface |
-| `schemas_ragMemory.py` | `RagConfig`, `KnowledgeBase`, `DocumentRecord`, `ChunkData`, `ScanJobState`, `ScanStatus`, `ScanDecision`, `SearchHit` |
-| `logic_ragMemory.py` | `RagDatabaseEngine` (SQLite manifest + Chroma vectors), `OllamaEmbedder`, `RagConfigStore` (`rag_config.json`), `DocumentIndexer` (parse, chunk, embed), `DocumentScannerService` (background job and scanner loop), `RagMemoryService` (facade) and the `create_rag_memory(home)` factory |
-| `pyproject.toml` | Makes the folder pip-installable as `novous-ragmemory` (import name `ragMemory`) |
-
-Within Novous, `server.py` mounts `interface_ragMemory.router` and calls
-`start_document_scanner()` at startup. `tools/logic_tools.py`, `orchestration/` and
-`core_engine/` use the interface functions. Nothing outside this folder (except the
-tests) imports `logic_ragMemory`.
-
-## Reuse in another application
-
-### 1. Prerequisites
-
-* Python 3.10+.
-* [Ollama](https://ollama.com) running locally, with the embedding model pulled:
-
-  ```
-  ollama pull nomic-embed-text
-  ```
-
-  To use Ollama on another machine, set `OLLAMA_HOST`, for example
-  `OLLAMA_HOST=http://192.168.1.20:11434`.
-
-### 2. Install
-
-Pick one of the following:
-
-* **pip, editable** (picks up changes made in Novous automatically):
-
-  ```
-  pip install -e "E:/NovousV3_claude/ragMemory[documents,mcp]"
-  ```
-
-* **pip from git**:
-
-  ```
-  pip install "novous-ragmemory[documents,mcp] @ git+<repo-url>#subdirectory=ragMemory"
-  ```
-
-* **Copy the folder**: copy `ragMemory/` (without `data/` and `rag_config.json`, unless
-  you want the databases too) into the other project's root and install its
-  dependencies: `pip install ollama "chromadb>=1.0" fastapi`, plus `docling
-  docling-slim[format-pdf-docling] pymupdf` for PDF/Office files and `mcp` for the MCP
-  server.
-
-Extras: `documents` (PDF/DOCX/PPTX/ODT parsing) and `mcp` (the MCP server).
-
-### 3. Configure
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `RAG_HOME` | the `ragMemory/` folder | Where `rag_config.json` and `data/` live |
-| `RAG_EMBEDDING_MODEL` | `nomic-embed-text:latest` | Ollama embedding model (`NOVOUS_EMBEDDING_MODEL` still works) |
-| `RAG_EMBEDDING_BATCH_SIZE` | `16` | Chunks per Ollama embed call |
-| `RAG_SCAN_DELAY_SECONDS` | `0.15` | Pause between files while scanning; `0` disables it (`NOVOUS_RAG_SCAN_DELAY_SECONDS` still works) |
-| `OLLAMA_HOST` | `http://localhost:11434` | Ollama server address |
-
-**Outside Novous, always set `RAG_HOME`** (or call `configure(home)`). Otherwise a pip
-install would write its data into `site-packages`. Set environment variables before
-`ragMemory` is first imported.
-
-### 4. Use it from Python
-
-```python
-from ragMemory import interface_ragMemory as rag
-
-rag.configure("C:/MyApp/rag")                      # rag_config.json + data/ go here
-
-source = rag.add_source("Manuals", "C:/MyApp/manuals")   # absolute folder; becomes selected
-rag.add_text("faq", "Resetting the device: hold power for 10 s.", source["id"])
-
-rag.start_scan(source["id"])                       # background indexing of the folder
-print(rag.scan_status()["status"])                 # queued / running / completed ...
-
-hits = rag.search_knowledge("how do I reset it?", top_k=5, source_id=source["id"])
-for hit in hits["results"]:
-    print(round(hit["score"], 3), hit["path"], hit["content"][:80])
-```
-
-To check for folder changes every 60 seconds, call `rag.start_document_scanner()`.
-`rag.get_service()` returns the full `RagMemoryService` (rename, archive, pause/resume,
-clear index, and so on) when the doorway functions aren't enough.
-
-### 5. Use it from a FastAPI app
-
-```python
-from fastapi import FastAPI
-from ragMemory import interface_ragMemory as rag
-
-rag.configure("C:/MyApp/rag")
-app = FastAPI()
-app.include_router(rag.router)                      # adds /api/rag/*
-
-@app.on_event("startup")
-def start_rag():
-    rag.start_document_scanner()
-```
-
-The routes are the ones the Novous UI uses: `GET /api/rag/bases`, `POST /api/rag/bases`,
-`GET /api/rag/documents`, `POST /api/rag/documents` (add text), `POST /api/rag/reindex`,
-`GET /api/rag/scan`, and the rest in `interface_ragMemory.py`.
-
-### 6. Use it from any agent, through MCP
-
-The MCP server offers the tools `list_knowledge_sources`, `search_knowledge`,
-`list_documents`, `read_document`, `add_text`, `add_source`, `reindex_source` and
-`scan_status`.
+Novous's general MCP client (`mcpServers/`) also connects to
+`http://127.0.0.1:8765/mcp`. RAG-Memory's MCP tools then appear in the tool library as
+`ragmem_*`. Existing agents keep the four knowledge tools (`get_knowledge_catalog`,
+`search_knowledge_branch`, `list_knowledge_branch_documents`,
+`read_knowledge_branch_document`), which go through this layer.
 
 ```
-python -m ragMemory.mcp_ragMemory --home C:/MyApp/rag          # read/search + on-demand indexing
-python -m ragMemory.mcp_ragMemory --home C:/MyApp/rag --scan   # also auto-scan folders
-ragmemory-mcp --home C:/MyApp/rag                               # same, when pip-installed
-```
-
-Claude Code:
-
-```
-claude mcp add ragmemory -- python -m ragMemory.mcp_ragMemory --home C:/MyApp/rag
-```
-
-Claude Desktop and other MCP clients (`mcpServers` config):
-
-```json
-{
-  "mcpServers": {
-    "ragmemory": {
-      "command": "python",
-      "args": ["-m", "ragMemory.mcp_ragMemory", "--home", "C:/MyApp/rag"],
-      "env": { "OLLAMA_HOST": "http://localhost:11434" }
-    }
-  }
-}
-```
-
-If you copied the folder instead of installing it, add `"cwd"` pointing to the folder
-that *contains* `ragMemory/`, so that `-m ragMemory...` resolves.
-
-### 7. Reuse the databases
-
-To move an existing knowledge base (for example the one Novous built) to another app or
-machine:
-
-1. Stop indexing: stop the Novous server, or wait until the scan status isn't running.
-2. Copy `rag_config.json` and the whole `data/` folder from the old `RAG_HOME` into the
-   new app's `RAG_HOME`. The `.sqlite3` manifests and the `chroma/` folder belong
-   together, so copy both.
-3. Use the **same embedding model** (`RAG_EMBEDDING_MODEL`) in the new app. A
-   different model would produce incompatible vectors, and search would ask you to
-   reindex.
-
-Search and document reads work straight away, even if the source folders don't exist
-on the new machine. Only rescans need the folders. To point a source at its new
-location, use `rag.get_service().set_rag_folder(path)` (for the selected source) or edit
-`path` in `rag_config.json`. Paths are stored as absolute paths, and documents indexed
-from the old path are replaced on the next full scan.
-
-Several apps can point `RAG_HOME` at the **same** folder to share one knowledge base,
-as long as only one of them runs the background scanner.
-
-````
 
 ## `ragMemory/__init__.py`
 ```python
-"""Long-term RAG knowledge base: named sources, Chroma vector indexes, Ollama embeddings
-and the document scanner. Use it through ``ragMemory.interface_ragMemory`` (re-exported here)."""
+"""Novous's doorway to the standalone RAG-Memory application (default ``C:\\Rag-memory``).
+
+The engine, knowledge data, MCP server and manager window live in that application;
+this package only forwards Novous's calls to its daemon (see ``interface_ragMemory``).
+"""
 
 from ragMemory.interface_ragMemory import (
     add_source,
     add_text,
     configure,
-    get_service,
+    connection_info,
+    ensure_running,
     list_documents,
     list_knowledge_sources,
     read_document,
+    resolve_target,
     router,
     scan_status,
     search_knowledge,
@@ -35841,10 +37754,12 @@ __all__ = [
     "add_source",
     "add_text",
     "configure",
-    "get_service",
+    "connection_info",
+    "ensure_running",
     "list_documents",
     "list_knowledge_sources",
     "read_document",
+    "resolve_target",
     "router",
     "scan_status",
     "search_knowledge",
@@ -35855,2408 +37770,721 @@ __all__ = [
 
 ```
 
+## `ragMemory/instructions_for_mcp.md`
+```markdown
+
+```
+
 ## `ragMemory/interface_ragMemory.py`
 ```python
-"""RAG doorway: the only entry point into ragMemory for everything outside the package.
+"""RAG doorway: Novous's compatibility layer for the standalone RAG-Memory application.
 
-* ``router``: the FastAPI routes under /api/rag/*; ``server.py`` (or any FastAPI app)
-  mounts it with ``app.include_router(router)``.
-* Python functions for tools, orchestration, the MCP server and other applications:
-  ``configure`` picks the data home, the rest delegate to the active RagMemoryService.
+The RAG engine, its knowledge data, its MCP server and its desktop manager live in their
+own application (by default ``C:\\Rag-memory``), which runs as a background daemon. This
+module keeps the functions and routes Novous has always used, with the same signatures,
+return shapes and exception types, and forwards them to that daemon over REST:
+
+* Python functions for tools and orchestration: ``list_knowledge_sources``,
+  ``selected_source_id``, ``search_knowledge``, ``list_documents``, ``read_document``,
+  ``add_text``, ``add_source``, ``start_scan``, ``scan_status``.
+* ``router``: ``/api/rag/*`` proxied to the daemon, so the Knowledge tab works unchanged,
+  plus ``GET /api/rag/connection`` (which implementation Novous is using, and its health).
+* ``start_document_scanner``: called at Novous startup; connects to the daemon in the
+  background and starts it (detached, once) when it is not running.
+
+Which implementation is used (first match wins):
+
+1. ``configure(...)`` (tests and embedding applications);
+2. ``NOVOUS_RAG_URL`` (+ ``NOVOUS_RAG_TOKEN``): any daemon, never auto-started;
+3. ``NOVOUS_RAG_IMPLEMENTATION``: an id from the RAG-Memory Manager registry;
+4. the registry's active implementation (``%APPDATA%\\RagMemory\\implementations.json``);
+5. ``C:\\Rag-memory`` on port 8765.
+
+Set ``NOVOUS_RAG_AUTOSTART=0`` to never start a daemon from Novous.
+
+Lifetime: Novous registers itself as the local daemon's owner, so RAG-Memory stops about
+20 seconds after Novous stops (an auto-reload comes back sooner and keeps it running).
+Set ``NOVOUS_RAG_STOP_WITH_NOVOUS=0`` to leave RAG-Memory running after Novous exits.
+``stop_service`` / ``start_service`` (the Knowledge tab's Stop RAG / Start RAG buttons)
+stop it on demand; after a stop Novous does not auto-start it again until Start.
 """
 
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 
-from ragMemory import logic_ragMemory
-from ragMemory.logic_ragMemory import RagMemoryService
+LOGGER = logging.getLogger(__name__)
+
+DEFAULT_HOME = Path(os.environ.get("NOVOUS_RAG_HOME") or r"C:\Rag-memory")
+DEFAULT_PORT = 8765
+REGISTRY_ENV = "RAG_MEMORY_REGISTRY"
+KEYRING_SERVICE = "RagMemory"
+LONG_TIMEOUT = 180.0  # Searches and text additions wait on Ollama embeddings.
+SHORT_TIMEOUT = 30.0
+_EXCEPTIONS: dict[str, type[Exception]] = {
+    "ValueError": ValueError,
+    "FileNotFoundError": FileNotFoundError,
+    "RuntimeError": RuntimeError,
+    "KeyError": ValueError,
+    "PermissionError": PermissionError,
+    "TypeError": ValueError,
+}
 
 router = APIRouter()
-_service: RagMemoryService | None = None
 
 
-def configure(home: str | Path | None = None) -> RagMemoryService:
-    """Use the RAG config and indexes under ``home``; ``None`` restores the default home."""
-    global _service
-    if _service is not None:
-        _service.scanner.stop_scanner()
-    _service = logic_ragMemory.create_rag_memory(home) if home else None
-    return get_service()
+@dataclass(frozen=True)
+class RagTarget:
+    """Where the RAG daemon is and how to reach (and, for local ones, start) it."""
+
+    id: str
+    name: str
+    kind: str  # "local" (startable), "remote" or "url" (connect only)
+    url: str
+    folder: str = ""
+    home: str = ""
+    port: int = DEFAULT_PORT
+    python: str = ""
+    instance_id: str = ""
+    token: str = ""
+    source: str = "default"
+
+    def public(self) -> dict[str, Any]:
+        info = asdict(self)
+        info["token"] = bool(self.token)
+        return info
 
 
-def get_service() -> RagMemoryService:
-    """The active RAG service (the module default unless ``configure`` chose a home)."""
-    return _service or logic_ragMemory.rag_memory
+_lock = threading.RLock()
+_override: RagTarget | None = None
+_transport: httpx.BaseTransport | None = None
+_client: httpx.Client | None = None
+_client_key: tuple | None = None
+_learned_instance: dict[str, str] = {}
+_startup_thread: threading.Thread | None = None
+_keeper_thread: threading.Thread | None = None
+_user_stopped = False  # Stop RAG was clicked: no auto-start until Start RAG.
+OWNER_GRACE_SECONDS = 20.0
+KEEPER_INTERVAL_SECONDS = 10.0
+
+
+# --- target resolution ---------------------------------------------------------------
+
+def _registry_path() -> Path:
+    override = os.environ.get(REGISTRY_ENV)
+    if override:
+        return Path(override)
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    return Path(base) / "RagMemory" / "implementations.json"
+
+
+def _read_registry() -> dict[str, Any]:
+    try:
+        data = json.loads(_registry_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _keyring_token(ref: str) -> str:
+    if not ref:
+        return ""
+    try:
+        import keyring
+
+        return keyring.get_password(KEYRING_SERVICE, ref) or ""
+    except Exception:
+        return ""
+
+
+def _manifest_port(folder: str | Path) -> int:
+    try:
+        manifest = json.loads((Path(folder) / "ragmemory.json").read_text(encoding="utf-8"))
+        return int(manifest.get("default_port") or DEFAULT_PORT)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return DEFAULT_PORT
+
+
+def _target_from_entry(entry: dict[str, Any], source: str) -> RagTarget:
+    kind = "remote" if entry.get("kind") == "remote" else "local"
+    port = int(entry.get("port") or DEFAULT_PORT)
+    url = str(entry.get("url", "")).rstrip("/") if kind == "remote" else f"http://127.0.0.1:{port}"
+    folder = str(entry.get("path") or "")
+    return RagTarget(
+        id=str(entry.get("id") or ""),
+        name=str(entry.get("name") or entry.get("id") or "RAG-Memory"),
+        kind=kind,
+        url=url,
+        folder=folder,
+        home=str(entry.get("home") or folder),
+        port=port,
+        python=str(entry.get("python") or ""),
+        instance_id=str(entry.get("instance_id") or ""),
+        token=_keyring_token(str(entry.get("token_ref") or "")) if kind == "remote" else "",
+        source=source,
+    )
+
+
+def resolve_target() -> RagTarget:
+    """The implementation Novous talks to right now (see the module docstring for the order)."""
+    with _lock:
+        if _override is not None:
+            return _override
+    url = os.environ.get("NOVOUS_RAG_URL", "").strip()
+    if url:
+        return RagTarget(id="env", name="NOVOUS_RAG_URL", kind="url", url=url.rstrip("/"),
+                         token=os.environ.get("NOVOUS_RAG_TOKEN", ""), source="env")
+    registry = _read_registry()
+    entries = [item for item in registry.get("implementations", []) if isinstance(item, dict)]
+    wanted = os.environ.get("NOVOUS_RAG_IMPLEMENTATION", "").strip()
+    if wanted:
+        for entry in entries:
+            if entry.get("id") == wanted:
+                return _target_from_entry(entry, "env:NOVOUS_RAG_IMPLEMENTATION")
+        LOGGER.warning("NOVOUS_RAG_IMPLEMENTATION=%s is not in the RAG-Memory registry.", wanted)
+    for entry in entries:
+        if entry.get("id") == registry.get("active"):
+            return _target_from_entry(entry, "registry")
+    home = DEFAULT_HOME
+    port = _manifest_port(home)
+    return RagTarget(id="default", name=home.name, kind="local", url=f"http://127.0.0.1:{port}",
+                     folder=str(home), home=str(home), port=port, source="default")
+
+
+def configure(
+    home: str | Path | None = None,
+    url: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    token: str = "",
+) -> dict[str, Any]:
+    """Point the doorway at an implementation; with no arguments, go back to automatic resolution.
+
+    ``home``: a local implementation folder (its manifest gives the port). ``url``: any
+    daemon (connect only). ``transport``: an httpx transport, so tests can use a fake daemon.
+    """
+    global _override, _transport
+    with _lock:
+        if url:
+            _override = RagTarget(id="configured", name="configured", kind="url", url=url.rstrip("/"),
+                                  token=token, source="configure")
+        elif home:
+            home = Path(home)
+            port = _manifest_port(home)
+            _override = RagTarget(id="configured", name=home.name, kind="local", url=f"http://127.0.0.1:{port}",
+                                  folder=str(home), home=str(home), port=port, token=token, source="configure")
+        else:
+            _override = None
+        _transport = transport
+        _reset_client()
+    return resolve_target().public()
+
+
+def _reset_client() -> None:
+    global _client, _client_key
+    if _client is not None:
+        _client.close()
+    _client = None
+    _client_key = None
+
+
+def _http(target: RagTarget) -> httpx.Client:
+    global _client, _client_key
+    key = (target.url, target.token, id(_transport))
+    with _lock:
+        if _client is None or _client_key != key:
+            _reset_client()
+            headers = {"Authorization": f"Bearer {target.token}"} if target.token else {}
+            _client = httpx.Client(base_url=target.url, headers=headers, timeout=SHORT_TIMEOUT, transport=_transport)
+            _client_key = key
+        return _client
+
+
+# --- health, identity and auto-start --------------------------------------------------
+
+def _health(target: RagTarget, timeout: float = 2.0) -> dict[str, Any] | None:
+    try:
+        response = _http(target).get("/health", timeout=timeout)
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and data.get("status") == "ok" else None
+
+
+def _identity_problem(target: RagTarget, health: dict[str, Any]) -> str:
+    expected = target.instance_id or _learned_instance.get(target.url, "")
+    if expected:
+        if health.get("instance_id") != expected:
+            return (f"{target.url} is serving a different knowledge base (instance {health.get('instance_id')}, "
+                    f"home {health.get('home')}); expected instance {expected}.")
+        return ""
+    if target.kind == "local" and target.home:
+        try:
+            if Path(str(health.get("home", ""))).resolve() != Path(target.home).resolve():
+                return f"{target.url} is serving {health.get('home')}, not {target.home}."
+        except OSError:
+            return ""
+    return ""
+
+
+def _autostart_allowed(target: RagTarget) -> bool:
+    return target.kind == "local" and os.environ.get("NOVOUS_RAG_AUTOSTART", "1") != "0" and _transport is None
+
+
+class _LaunchLock:
+    """Cross-process lock so concurrent Novous workers never launch the daemon twice."""
+
+    def __init__(self, target: RagTarget):
+        self.path = _registry_path().parent / f"launch-{target.id or 'default'}.lock"
+        self.handle = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = open(self.path, "a+")
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    self.handle.seek(0)
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"Timed out waiting for the RAG launch lock {self.path}.")
+                time.sleep(0.25)
+
+    def __exit__(self, *_exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                try:
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        finally:
+            self.handle.close()
+
+
+def _spawn(target: RagTarget) -> int:
+    folder = Path(target.folder or target.home)
+    try:
+        manifest = json.loads((folder / "ragmemory.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"{folder} is not a RAG-Memory implementation (no valid ragmemory.json).") from exc
+    module = str(manifest.get("launch_module") or "rag_memory.launcher")
+    python = target.python or sys.executable
+    if Path(python).name.lower() == "pythonw.exe":
+        python = str(Path(python).with_name("python.exe"))
+    command = [python, "-m", module, "serve", "--home", target.home or str(folder), "--port", str(target.port)]
+    log_dir = Path(target.home or folder) / "data" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    env = {key: value for key, value in os.environ.items() if key not in {"RAG_HOME", "PYTHONPATH"}}
+    env["PYTHONUNBUFFERED"] = "1"
+    with open(log_dir / "daemon.log", "ab") as log:
+        log.write(f"\n=== launched by Novous: {' '.join(command)}\n".encode("utf-8"))
+        log.flush()
+        kwargs: dict[str, Any] = {"cwd": str(folder), "stdin": subprocess.DEVNULL, "stdout": log,
+                                  "stderr": subprocess.STDOUT, "close_fds": True, "env": env}
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            try:
+                process = subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+            except OSError:
+                process = subprocess.Popen(command, creationflags=flags, **kwargs)
+        else:
+            process = subprocess.Popen(command, start_new_session=True, **kwargs)
+    return process.pid
+
+
+def _stops_with_novous(target: RagTarget) -> bool:
+    return target.kind == "local" and os.environ.get("NOVOUS_RAG_STOP_WITH_NOVOUS", "1") != "0"
+
+
+def _register_owner(target: RagTarget, health: dict[str, Any] | None) -> bool:
+    """Ask the local daemon to stop after this Novous process exits (no-op when already registered)."""
+    if not health or not _stops_with_novous(target):
+        return False
+    if any(int(owner.get("pid", 0)) == os.getpid() for owner in health.get("owners") or []):
+        return True
+    try:
+        response = _http(target).post("/api/rag/owner", timeout=5, json={
+            "pid": os.getpid(), "name": "Novous", "grace_seconds": OWNER_GRACE_SECONDS,
+        })
+    except httpx.HTTPError as exc:
+        LOGGER.debug("Could not register Novous as the RAG-Memory owner: %s", exc)
+        return False
+    return response.status_code == 200
+
+
+def _keep_ownership() -> None:
+    """Background: stay registered as owner (also after RAG-Memory was restarted elsewhere)."""
+    global _user_stopped
+    while True:
+        time.sleep(KEEPER_INTERVAL_SECONDS)
+        try:
+            target = resolve_target()
+            health = _health(target)
+            if health and not _identity_problem(target, health):
+                _user_stopped = False  # Someone started it again (e.g. from the manager).
+                _register_owner(target, health)
+        except Exception as exc:  # The keeper must never die.
+            LOGGER.debug("RAG-Memory ownership check failed: %s", exc)
+
+
+def ensure_running(timeout: float = 60.0) -> dict[str, Any]:
+    """Connect to the target daemon, starting it (detached, at most once) when it is local and down.
+
+    Returns its ``/health``; raises ``RuntimeError`` with a clear reason otherwise.
+    """
+    target = resolve_target()
+    health = _health(target)
+    if health:
+        problem = _identity_problem(target, health)
+        if problem:
+            raise RuntimeError(problem)
+        _learned_instance.setdefault(target.url, str(health.get("instance_id", "")))
+        _register_owner(target, health)
+        return health
+    if _user_stopped:
+        raise RuntimeError("RAG-Memory was stopped from Novous. Click Start RAG on the Knowledge tab to start it.")
+    if not _autostart_allowed(target):
+        raise RuntimeError(f"RAG-Memory is not reachable at {target.url} ({target.name}).")
+    with _LaunchLock(target):
+        health = _health(target)  # Another worker may have started it meanwhile.
+        if not health:
+            pid = _spawn(target)
+            LOGGER.info("Started RAG-Memory '%s' (pid %s) for %s on port %s.", target.name, pid, target.home, target.port)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and not health:
+                time.sleep(0.5)
+                health = _health(target)
+    if not health:
+        log = Path(target.home or target.folder) / "data" / "logs" / "daemon.log"
+        raise RuntimeError(f"RAG-Memory did not start at {target.url}; see {log}.")
+    problem = _identity_problem(target, health)
+    if problem:
+        raise RuntimeError(problem)
+    _learned_instance.setdefault(target.url, str(health.get("instance_id", "")))
+    _register_owner(target, health)
+    return health
+
+
+def stop_service() -> dict[str, Any]:
+    """Stop the local RAG-Memory daemon (scans pause and resume on the next start).
+
+    Novous then leaves it stopped, without auto-starting, until ``start_service``.
+    """
+    global _user_stopped
+    target = resolve_target()
+    if target.kind != "local":
+        raise PermissionError(f"{target.name} runs on another computer; stop it there.")
+    health = _health(target)
+    if not health:
+        _user_stopped = True
+        return {"stopping": False, "running": False}
+    problem = _identity_problem(target, health)
+    if problem:
+        raise RuntimeError(problem)
+    response = _http(target).post("/api/rag/shutdown", timeout=10)
+    _raise_for(response)
+    _user_stopped = True
+    _stopping_pids.add(int(health.get("pid") or 0))
+    return {"stopping": True, "running": True, "pid": health.get("pid")}
+
+
+_stopping_pids: set[int] = set()
+
+
+def start_service() -> dict[str, Any]:
+    """Start (or reconnect to) RAG-Memory and resume normal auto-start behaviour."""
+    global _user_stopped
+    _user_stopped = False
+    target = resolve_target()
+    deadline = time.monotonic() + 30
+    # A daemon that was just told to stop may still be pausing its scan: let it finish first.
+    while time.monotonic() < deadline:
+        health = _health(target)
+        if not health or int(health.get("pid") or 0) not in _stopping_pids:
+            break
+        time.sleep(0.5)
+    _stopping_pids.clear()
+    return ensure_running()
 
 
 def start_document_scanner() -> bool:
-    """Start automatic background indexing of the configured knowledge sources."""
-    return get_service().start_document_scanner()
+    """Novous startup hook: connect to (or start) the RAG daemon in the background.
 
+    The daemon runs its own background scanner; Novous never blocks on this.
+    """
+    global _startup_thread
+
+    def connect():
+        try:
+            health = ensure_running()
+            LOGGER.info("RAG-Memory connected: %s %s (%s).", health.get("name"), health.get("version"), health.get("home"))
+        except Exception as exc:  # Startup must never fail because RAG is unavailable.
+            LOGGER.warning("RAG-Memory is unavailable: %s", exc)
+
+    global _keeper_thread
+    with _lock:
+        if _keeper_thread is None or not _keeper_thread.is_alive():
+            _keeper_thread = threading.Thread(target=_keep_ownership, name="rag-memory-owner", daemon=True)
+            _keeper_thread.start()
+        if _startup_thread and _startup_thread.is_alive():
+            return False
+        _startup_thread = threading.Thread(target=connect, name="rag-memory-connect", daemon=True)
+        _startup_thread.start()
+    return True
+
+
+def open_manager() -> dict[str, Any]:
+    """Open the RAG-Memory Manager window on this computer (what ``rag_manager.bat`` does).
+
+    The manager belongs to the local RAG-Memory install: the active implementation's
+    folder when it is local, otherwise ``DEFAULT_HOME``. Only the script named in that
+    folder's ``ragmemory.json`` (``manager_script``, default ``rag_manager.pyw``) is run;
+    no path comes from the caller. It starts detached, so closing Novous never closes it.
+    """
+    target = resolve_target()
+    folder = Path(target.folder) if target.kind == "local" and target.folder else DEFAULT_HOME
+    try:
+        manifest = json.loads((folder / "ragmemory.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    script = (folder / str(manifest.get("manager_script") or "rag_manager.pyw")).resolve()
+    if folder.resolve() not in script.parents or not script.is_file():
+        raise FileNotFoundError(f"No RAG-Memory Manager found in {folder} (expected {script.name}).")
+    python = Path((target.python if target.kind == "local" else "") or sys.executable)
+    windowless = python.with_name("pythonw.exe")
+    interpreter = str(windowless if os.name == "nt" and windowless.is_file() else python)
+    env = {key: value for key, value in os.environ.items() if key not in {"RAG_HOME", "PYTHONPATH"}}
+    kwargs: dict[str, Any] = {"cwd": str(folder), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                              "stderr": subprocess.DEVNULL, "close_fds": True, "env": env}
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            process = subprocess.Popen([interpreter, str(script)], creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+        except OSError:
+            process = subprocess.Popen([interpreter, str(script)], creationflags=flags, **kwargs)
+    else:
+        process = subprocess.Popen([interpreter, str(script)], start_new_session=True, **kwargs)
+    return {"opened": True, "pid": process.pid, "folder": str(folder), "script": script.name}
+
+
+def connection_info() -> dict[str, Any]:
+    target = resolve_target()
+    health = _health(target)
+    problem = _identity_problem(target, health) if health else ""
+    return {
+        "target": target.public(),
+        "connected": bool(health) and not problem,
+        "health": health,
+        "problem": problem,
+        "mcp_url": f"{target.url}/mcp",
+        "stopped_by_user": _user_stopped,
+        "stops_with_novous": _stops_with_novous(target),
+        "can_control": target.kind == "local",
+    }
+
+
+# --- requests -------------------------------------------------------------------------
+
+def _raise_for(response: httpx.Response) -> None:
+    if response.status_code < 400:
+        return
+    try:
+        detail = response.json().get("detail", response.text)
+    except (ValueError, AttributeError):
+        detail = response.text
+    error_type = response.headers.get("X-Rag-Error", "")
+    exc_type = _EXCEPTIONS.get(error_type)
+    if exc_type is None:
+        exc_type = ValueError if response.status_code in (400, 404, 422) else RuntimeError
+    raise exc_type(str(detail))
+
+
+def _request(method: str, path: str, *, timeout: float = SHORT_TIMEOUT, **kwargs) -> Any:
+    target = resolve_target()
+    try:
+        response = _http(target).request(method, path, timeout=timeout, **kwargs)
+    except httpx.TransportError:
+        ensure_running()  # Starts a local daemon, or raises a clear RuntimeError.
+        try:
+            response = _http(resolve_target()).request(method, path, timeout=timeout, **kwargs)
+        except httpx.TransportError as exc:
+            raise RuntimeError(f"RAG-Memory is not reachable at {target.url}: {exc}") from exc
+    _raise_for(response)
+    return response.json() if response.content else None
+
+
+def _params(**values) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value not in (None, "")}
+
+
+# --- the functions Novous's tools and orchestration call ------------------------------
 
 def list_knowledge_sources() -> list[dict[str, Any]]:
     """Every named source with its id, folder, status and indexed document/chunk counts."""
-    return get_service().list_rag_bases()
+    return _request("GET", "/api/rag/bases")["bases"]
 
 
 def selected_source_id() -> str:
-    return get_service().config.selected_knowledge_base_id()
+    return str(_request("GET", "/api/rag/selected")["base_id"])
 
 
 def search_knowledge(
     query: str, top_k: int = 5, document_path: str = "", source_id: str | None = None
 ) -> dict[str, Any]:
     """Semantic search in one source; ``document_path`` limits it to that (absolute) file."""
-    return get_service().search_knowledge_base(query, top_k, document_path, source_id)
+    return _request("POST", "/api/rag/search", timeout=LONG_TIMEOUT, json={
+        "query": query, "top_k": top_k, "document_path": document_path or "", "base_id": source_id or "",
+    })
 
 
 def list_documents(source_id: str | None = None) -> list[dict[str, Any]]:
-    return get_service().list_documents(source_id)
+    return _request("GET", "/api/rag/documents/list", params=_params(base_id=source_id))["documents"]
 
 
 def read_document(path: str, source_id: str | None = None) -> dict[str, Any]:
     """Indexed metadata plus ``chunks_data`` (text and vectors) of one document."""
-    return get_service().get_document(path, source_id)
+    return _request("GET", "/api/rag/documents/read", timeout=LONG_TIMEOUT,
+                    params=_params(path=path, base_id=source_id, include_embeddings="true"))
 
 
 def add_text(title: str, text: str, source_id: str | None = None) -> dict[str, Any]:
     """Embed pasted text as the document ``manual:<title>``."""
-    return get_service().add_text_document(title, text, source_id)
+    return _request("POST", "/api/rag/documents", timeout=LONG_TIMEOUT,
+                    json={"title": title, "text": text, "base_id": source_id or ""})
 
 
 def add_source(name: str, folder: str) -> dict[str, Any]:
     """Register a named source for an absolute folder path and select it."""
-    return get_service().add_rag_base(name, folder)
+    return _request("POST", "/api/rag/bases", json={"name": name, "path": folder})
 
 
 def start_scan(source_id: str | None = None, force: bool = False) -> dict[str, Any]:
     """Start a background index job for one source; poll ``scan_status``."""
-    return get_service().start_rag_scan(source_id, force=force)
+    return _request("POST", "/api/rag/reindex", params=_params(base_id=source_id, force=str(bool(force)).lower()))
 
 
 def scan_status() -> dict[str, Any]:
-    return get_service().get_rag_scan_job()
+    return _request("GET", "/api/rag/scan")
 
 
-@router.get("/api/rag/config")
-def api_get_rag_config():
+# --- routes: /api/rag/* proxied to the daemon -----------------------------------------
+
+_HOP_HEADERS = {"content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive"}
+_BLOCKED_PATHS = {"shutdown"}  # The daemon is stopped from its own manager, not from Novous's web UI.
+
+
+@router.get("/api/rag/connection")
+def api_rag_connection():
+    return connection_info()
+
+
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+
+
+@router.post("/api/rag/manager/open")
+def api_open_rag_manager(request: Request):
+    """Open the RAG-Memory Manager window; only for a browser on this same computer."""
+    if (request.client.host if request.client else "") not in _LOCAL_CLIENTS:
+        raise HTTPException(status_code=403, detail="The RAG-Memory Manager can only be opened from this computer.")
     try:
-        return get_service().get_rag_status()
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.get("/api/rag/documents")
-def api_list_rag_documents(base_id: str | None = None):
-    try:
-        return get_service().get_rag_overview(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.get("/api/rag/bases")
-def api_list_rag_bases():
-    return {"bases": get_service().list_rag_bases()}
-
-
-@router.post("/api/rag/bases/{base_id}/open-folder")
-def api_open_rag_base_folder(base_id: str):
-    try:
-        return get_service().open_rag_base_folder(base_id)
-    except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=501, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/bases")
-def api_add_rag_base(payload: dict):
-    try:
-        return get_service().add_rag_base(
-            str(payload.get("name", "")),
-            str(payload.get("path", "")),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.put("/api/rag/bases/{base_id}")
-def api_rename_rag_base(base_id: str, payload: dict):
-    try:
-        return get_service().rename_rag_base(base_id, str(payload.get("name", "")))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.delete("/api/rag/bases/{base_id}")
-def api_delete_rag_base(base_id: str):
-    try:
-        return get_service().delete_rag_base(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.put("/api/rag/bases/{base_id}/select")
-def api_select_rag_base(base_id: str):
-    try:
-        return get_service().select_rag_base(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/bases/{base_id}/archive")
-def api_archive_rag_base(base_id: str):
-    try:
-        return get_service().archive_rag_base(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/bases/{base_id}/restore")
-def api_restore_rag_base(base_id: str):
-    try:
-        return get_service().restore_rag_base(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/documents")
-def api_add_rag_text(payload: dict):
-    try:
-        return get_service().add_text_document(
-            str(payload.get("title", "")),
-            str(payload.get("text", "")),
-            str(payload.get("base_id") or "") or None,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Embedding failed: {exc}") from exc
-
-
-@router.post("/api/rag/documents/delete")
-def api_delete_rag_document(payload: dict):
-    try:
-        return get_service().delete_document(
-            str(payload.get("path", "")),
-            str(payload.get("base_id") or "") or None,
-        )
+        return open_manager()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not start the RAG-Memory Manager: {exc}") from exc
 
 
-@router.put("/api/rag/config")
-def api_set_rag_config(payload: dict):
+def _require_local_client(request: Request) -> None:
+    if (request.client.host if request.client else "") not in _LOCAL_CLIENTS:
+        raise HTTPException(status_code=403, detail="RAG-Memory can only be started or stopped from this computer.")
+
+
+@router.post("/api/rag/service/stop")
+def api_stop_rag_service(request: Request):
+    """Stop RAG-Memory (the Knowledge tab's Stop RAG button)."""
+    _require_local_client(request)
     try:
-        return get_service().set_rag_folder(str(payload.get("path", "")))
-    except ValueError as exc:
+        return {**stop_service(), "connection": connection_info()}
+    except PermissionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post("/api/rag/reindex")
-def api_reindex_rag(base_id: str | None = None):
+@router.post("/api/rag/service/start")
+async def api_start_rag_service(request: Request):
+    """Start RAG-Memory (the Knowledge tab's Start RAG button)."""
+    _require_local_client(request)
     try:
-        return get_service().start_rag_scan(base_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        health = await run_in_threadpool(start_service)
     except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"running": True, "health": health, "connection": connection_info()}
 
 
-@router.get("/api/rag/scan")
-def api_get_rag_scan():
-    return get_service().get_rag_scan_job()
+def _forward(method: str, path: str, query: list[tuple[str, str]], body: bytes, content_type: str) -> Response:
+    target = resolve_target()
+    headers = {"Content-Type": content_type} if content_type else {}
+    timeout = LONG_TIMEOUT if path in {"documents", "search", "documents/read"} else SHORT_TIMEOUT
 
+    def send() -> httpx.Response:
+        return _http(resolve_target()).request(method, f"/api/rag/{path}", params=query, content=body,
+                                               headers=headers, timeout=timeout)
 
-@router.post("/api/rag/scan/pause")
-def api_pause_rag_scan():
-    return get_service().pause_rag_scan()
-
-
-@router.post("/api/rag/scan/stop")
-def api_stop_rag_scan():
-    return get_service().stop_rag_scan()
-
-
-@router.post("/api/rag/scan/resume")
-def api_resume_rag_scan():
     try:
-        return get_service().resume_rag_scan()
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/scan/decision")
-def api_decide_rag_scan_error(payload: dict):
-    try:
-        return get_service().decide_rag_scan_error(str(payload.get("decision", "")))
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.post("/api/rag/scan/schedule")
-def api_schedule_rag_scan(payload: dict):
-    try:
-        return get_service().schedule_rag_scan_resume(str(payload.get("resume_at", "")))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.delete("/api/rag/index")
-def api_clear_rag_index(base_id: str | None = None):
-    try:
-        return get_service().clear_rag_index(base_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-```
-
-## `ragMemory/logic_ragMemory.py`
-```python
-"""RAG domain logic: named knowledge sources, their isolated indexes, document
-parsing/chunking/embedding, the background scanner and semantic search.
-
-Storage per knowledge source: a small SQLite manifest (``rag_indexes/<id>.sqlite3``:
-documents and meta) plus a ChromaDB collection (``rag_indexes/chroma/``, collection
-``kb_<id>``) holding the chunk text and its Ollama embedding vectors.
-
-Object graph (built by ``create_rag_memory``): RagDatabaseEngine is used by
-RagConfigStore; both feed DocumentIndexer, which embeds through OllamaEmbedder;
-DocumentScannerService drives the indexer; RagMemoryService is the facade over all of
-them. Nothing here imports other Novous components, so the folder can be reused as is;
-callers outside this package go through ``interface_ragMemory``.
-"""
-
-import json
-import logging
-import os
-import re
-import shutil
-import sqlite3
-import tempfile
-import threading
-import uuid
-from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
-from datetime import datetime, timezone
-from functools import lru_cache
-from io import BytesIO
-from pathlib import Path
-from typing import Any, Iterable, Iterator
-
-import ollama
-
-LOGGER = logging.getLogger(__name__)
-COMPONENT_ROOT = Path(__file__).resolve().parent
-# RAG_HOME holds rag_config.json and data/; inside Novous it is this folder.
-RAG_HOME = Path(os.environ.get("RAG_HOME") or COMPONENT_ROOT).expanduser().resolve()
-DATA_DIR = RAG_HOME / "data"
-LEGACY_ROOT = COMPONENT_ROOT.parent / "agentMemory"
-
-
-def _env(name: str, default: str) -> str:
-    """Read a RAG_* setting, falling back to its former NOVOUS_* name."""
-    return os.environ.get(f"RAG_{name}") or os.environ.get(f"NOVOUS_{name}") or default
-
-
-def migrate_legacy_layout() -> list[str]:
-    """Move RAG state left by the former ``agentMemory`` package, once.
-
-    Only paths that do not exist yet in ``ragMemory/`` are moved, so this is a
-    no-op after the first start and never overwrites newer data.
-    """
-    moved = []
-    candidates = [
-        (LEGACY_ROOT / "rag_config.json", COMPONENT_ROOT / "rag_config.json"),
-        (LEGACY_ROOT / "data" / "rag_indexes", COMPONENT_ROOT / "data" / "rag_indexes"),
-        (LEGACY_ROOT / "data" / "rag_scan_job.json", COMPONENT_ROOT / "data" / "rag_scan_job.json"),
-    ] + [
-        (
-            LEGACY_ROOT / "data" / f"knowledge.sqlite3{suffix}",
-            COMPONENT_ROOT / "data" / f"knowledge.sqlite3{suffix}",
-        )
-        for suffix in ("", "-wal", "-shm")
-    ]
-    for source, target in candidates:
-        if source.exists() and not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            moved.append(str(target))
-    return moved
-
-
-@lru_cache(maxsize=32)
-def _volume_label(anchor: str) -> str:
-    """The Windows volume label of a drive root such as ``G:\\``; empty elsewhere."""
-    if os.name != "nt" or not anchor:
-        return ""
-    import ctypes
-
-    label = ctypes.create_unicode_buffer(261)
-    if not ctypes.windll.kernel32.GetVolumeInformationW(anchor, label, 261, None, None, None, None, 0):
-        return ""
-    return label.value
-
-
-class _ScanStopped(Exception):
-    pass
-
-
-class RagDatabaseEngine:
-    """Index storage: a SQLite manifest of documents plus a ChromaDB vector collection.
-
-    Each named knowledge source has its own manifest file; ``use_database`` routes the
-    operations of the current context to that file and to its Chroma collection
-    (``<manifest folder>/chroma``, collection ``kb_<manifest stem>``). Chroma clients are
-    opened per operation, like the SQLite connections, so no file stays locked.
-    """
-
-    VECTOR_STORE = "chroma"
-
-    def __init__(self, data_dir: Path = DATA_DIR):
-        self.DATABASE_PATH = Path(data_dir) / "knowledge.sqlite3"
-        self._active_path: ContextVar[Path | None] = ContextVar("rag_database_path", default=None)
-        self._vector_lock = threading.RLock()
-
-    @contextmanager
-    def use_database(self, path: Path) -> Iterator[None]:
-        """Route database operations in this context to a named knowledge-base index."""
-        token = self._active_path.set(Path(path))
+        response = send()
+    except httpx.TransportError:
         try:
-            yield
-        finally:
-            self._active_path.reset(token)
-
-    def _database_path(self) -> Path:
-        return self._active_path.get() or self.DATABASE_PATH
-
-    @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        database_path = self._database_path()
-        database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(database_path, timeout=30)
-        try:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA journal_mode = WAL")
-            yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-
-    @staticmethod
-    def collection_name(database_path: Path) -> str:
-        clean = re.sub(r"[^A-Za-z0-9_-]", "_", database_path.stem)[:60].strip("_-")
-        return f"kb_{clean or 'default'}"
-
-    @contextmanager
-    def _client(self, create: bool = True) -> Iterator[Any]:
-        """Open the Chroma client next to the active manifest; ``None`` if absent and not creating."""
-        import chromadb
-        from chromadb.config import Settings
-
-        chroma_dir = self._database_path().parent / "chroma"
-        with self._vector_lock:
-            if not create and not chroma_dir.is_dir():
-                yield None
-                return
-            with chromadb.PersistentClient(
-                path=str(chroma_dir), settings=Settings(anonymized_telemetry=False)
-            ) as client:
-                yield client
-
-    @contextmanager
-    def vectors(self, create: bool = True) -> Iterator[Any]:
-        """Open this index's Chroma collection for one operation.
-
-        Yields ``None`` when ``create`` is false and the collection does not exist yet.
-        """
-        name = self.collection_name(self._database_path())
-        with self._client(create) as client:
-            if client is None:
-                yield None
-                return
-            if create:
-                collection = client.get_or_create_collection(
-                    name, metadata={"hnsw:space": "cosine"}, embedding_function=None
-                )
-            elif name in {item.name for item in client.list_collections()}:
-                collection = client.get_collection(name, embedding_function=None)
-            else:
-                yield None
-                return
-            collection.max_batch_size = client.get_max_batch_size()
-            yield collection
-
-    def initialize(self) -> None:
-        with self.connect() as connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS documents (
-                    path TEXT PRIMARY KEY,
-                    modified_ns INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    indexed_at TEXT NOT NULL,
-                    chunks INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                """
-            )
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(documents)")}
-            if "chunks" not in columns:
-                connection.execute(
-                    "ALTER TABLE documents ADD COLUMN chunks INTEGER NOT NULL DEFAULT 0"
-                )
-            legacy_chunks = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunks'"
-            ).fetchone()
-        if legacy_chunks:
-            self._migrate_legacy_chunks()
-
-    def _migrate_legacy_chunks(self) -> None:
-        """Move vectors stored as JSON in the former ``chunks`` table into Chroma, once.
-
-        The stored embeddings are reused, so no Ollama calls are made. The manifest is
-        backed up to ``<name>.pre-chroma.bak`` before the old table is dropped.
-        """
-        database_path = self._database_path()
-        backup = database_path.with_name(f"{database_path.name}.pre-chroma.bak")
-        with self.connect() as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        if not backup.exists():
-            shutil.copy2(database_path, backup)
-
-        dimensions = None
-        with self.connect() as connection, self.vectors() as collection:
-            total = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            cursor = connection.execute(
-                "SELECT path, chunk_index, content, embedding FROM chunks ORDER BY path, chunk_index"
-            )
-            while rows := cursor.fetchmany(min(1000, collection.max_batch_size)):
-                embeddings = [json.loads(row["embedding"]) for row in rows]
-                dimensions = dimensions or len(embeddings[0])
-                collection.upsert(
-                    ids=[self._chunk_id(row["path"], row["chunk_index"]) for row in rows],
-                    embeddings=embeddings,
-                    documents=[row["content"] for row in rows],
-                    metadatas=[{"path": row["path"], "chunk_index": row["chunk_index"]} for row in rows],
-                )
-            if collection.count() < total:
-                raise RuntimeError(
-                    f"Chroma migration of {database_path} stored {collection.count()} of {total} chunks."
-                )
-            connection.execute(
-                "UPDATE documents SET chunks = "
-                "(SELECT COUNT(*) FROM chunks c WHERE c.path = documents.path)"
-            )
-            connection.execute("DROP TABLE chunks")
-            self._set_meta(connection, "vector_store", self.VECTOR_STORE)
-            if dimensions:
-                self._set_meta(connection, "embedding_dimensions", str(dimensions))
-        with self.connect() as connection:
-            connection.execute("VACUUM")
-        LOGGER.info("Migrated %d RAG chunks from %s into Chroma.", total, database_path)
-
-    @staticmethod
-    def _chunk_id(path: str, chunk_index: int) -> str:
-        return f"{path}#{chunk_index}"
-
-    def replace_document(self,
-        path: str,
-        modified_ns: int,
-        size_bytes: int,
-        indexed_at: str,
-        chunks: Iterable[tuple[str, list[float]]],
-    ) -> None:
-        """Replace one indexed document and all of its chunks.
-
-        The manifest row is written last, so an interrupted replace leaves the document
-        unlisted and the next scan indexes it again.
-        """
-        chunks = list(chunks)
-        with self.connect() as connection:
-            connection.execute("DELETE FROM documents WHERE path = ?", (path,))
-        with self.vectors(create=bool(chunks)) as collection:
-            if collection is not None:
-                collection.delete(where={"path": path})
-                numbered = list(enumerate(chunks))
-                for offset in range(0, len(numbered), collection.max_batch_size):
-                    batch = numbered[offset:offset + collection.max_batch_size]
-                    collection.add(
-                        ids=[self._chunk_id(path, index) for index, _ in batch],
-                        embeddings=[vector for _, (_, vector) in batch],
-                        documents=[content for _, (content, _) in batch],
-                        metadatas=[{"path": path, "chunk_index": index} for index, _ in batch],
-                    )
-        with self.connect() as connection:
-            connection.execute(
-                "INSERT INTO documents(path, modified_ns, size_bytes, indexed_at, chunks) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (path, modified_ns, size_bytes, indexed_at, len(chunks)),
-            )
-
-    def document_metadata(self, path: str) -> dict[str, Any] | None:
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT path, modified_ns, size_bytes, indexed_at FROM documents WHERE path = ?",
-                (path,),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def list_documents(self) -> list[dict[str, Any]]:
-        with self.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT path, modified_ns, size_bytes, indexed_at, chunks
-                FROM documents ORDER BY path COLLATE NOCASE
-                """
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def _delete_vectors(self, paths: list[str]) -> None:
-        if not paths:
-            return
-        with self.vectors(create=False) as collection:
-            if collection is None:
-                return
-            for offset in range(0, len(paths), 500):
-                collection.delete(where={"path": {"$in": paths[offset:offset + 500]}})
-
-    def delete_document(self, path: str) -> bool:
-        with self.connect() as connection:
-            cursor = connection.execute("DELETE FROM documents WHERE path = ?", (path,))
-        self._delete_vectors([path])
-        return cursor.rowcount > 0
-
-    def delete_documents_under(self, prefix: str, keep_paths: set[str]) -> list[str]:
-        """Remove stale documents below a normalized source directory."""
-        normalized_prefix = prefix.rstrip("/\\").replace("\\", "/") + "/"
-        normalized_keep = {path.replace("\\", "/") for path in keep_paths}
-        with self.connect() as connection:
-            rows = connection.execute("SELECT path FROM documents").fetchall()
-            stale = [
-                row["path"] for row in rows
-                if row["path"].replace("\\", "/").startswith(normalized_prefix)
-                and row["path"].replace("\\", "/") not in normalized_keep
-            ]
-            connection.executemany("DELETE FROM documents WHERE path = ?", [(path,) for path in stale])
-        self._delete_vectors(stale)
-        return stale
-
-    def clear_all(self) -> int:
-        """Delete every indexed document and chunk; returns the document count removed."""
-        with self.connect() as connection:
-            count = connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-            connection.execute("DELETE FROM documents")
-            connection.execute(
-                "DELETE FROM meta WHERE key IN ('embedding_model', 'embedding_dimensions')"
-            )
-        self.drop_vectors()
-        return count
-
-    def drop_vectors(self) -> None:
-        """Delete this index's Chroma collection."""
-        name = self.collection_name(self._database_path())
-        with self._client(create=False) as client:
-            if client is not None and name in {item.name for item in client.list_collections()}:
-                client.delete_collection(name)
-
-    @staticmethod
-    def _set_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
-        connection.execute(
-            "INSERT INTO meta(key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-
-    def get_meta(self, key: str) -> str | None:
-        with self.connect() as connection:
-            row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else None
-
-    def set_meta(self, key: str, value: str) -> None:
-        with self.connect() as connection:
-            self._set_meta(connection, key, value)
-
-    def check_embedding_space(self, model: str, dimensions: int, record: bool = True) -> None:
-        """Refuse vectors from a different model or size than the ones already indexed."""
-        stored_model = self.get_meta("embedding_model")
-        stored_dimensions = self.get_meta("embedding_dimensions")
-        has_documents = bool(self.list_documents())
-        if has_documents and (
-            (stored_model and stored_model != model)
-            or (stored_dimensions and int(stored_dimensions) != dimensions)
-        ):
-            raise RuntimeError(
-                f"This index was built with '{stored_model or 'unknown model'}' "
-                f"({stored_dimensions or '?'} dimensions) but '{model}' produces "
-                f"{dimensions}. Clear and reindex this knowledge base."
-            )
-        if record and (stored_model != model or stored_dimensions != str(dimensions)):
-            self.set_meta("embedding_model", model)
-            self.set_meta("embedding_dimensions", str(dimensions))
-
-    @staticmethod
-    def _chunk_rows(result: dict) -> list[dict[str, Any]]:
-        embeddings = result.get("embeddings")
-        rows = [
-            {
-                "path": metadata["path"],
-                "chunk_index": int(metadata["chunk_index"]),
-                "content": content,
-                "embedding": [float(value) for value in embeddings[index]] if embeddings is not None else [],
-            }
-            for index, (content, metadata) in enumerate(zip(result["documents"], result["metadatas"]))
-        ]
-        rows.sort(key=lambda row: (row["path"], row["chunk_index"]))
-        return rows
-
-    def list_chunks(self) -> list[dict[str, Any]]:
-        with self.vectors(create=False) as collection:
-            if collection is None:
-                return []
-            return self._chunk_rows(collection.get(include=["documents", "metadatas", "embeddings"]))
-
-    def get_document_chunks(self, path: str) -> list[dict[str, Any]]:
-        with self.vectors(create=False) as collection:
-            if collection is None:
-                return []
-            return self._chunk_rows(collection.get(
-                where={"path": path}, include=["documents", "metadatas", "embeddings"]
-            ))
-
-    def query_chunks(self, vector: list[float], top_k: int, path: str | None = None) -> list[dict[str, Any]]:
-        """Return the ``top_k`` nearest chunks with a cosine similarity ``score``."""
-        with self.vectors(create=False) as collection:
-            if collection is None or not collection.count():
-                return []
-            result = collection.query(
-                query_embeddings=[vector],
-                n_results=int(top_k),
-                where={"path": path} if path else None,
-                include=["documents", "metadatas", "distances"],
-            )
-        return [
-            {
-                "path": metadata["path"],
-                "chunk_index": int(metadata["chunk_index"]),
-                "score": 1.0 - float(distance),
-                "content": content,
-            }
-            for content, metadata, distance in zip(
-                result["documents"][0], result["metadatas"][0], result["distances"][0]
-            )
-        ]
-
-
-class OllamaEmbedder:
-    """Local Ollama embeddings; ``OLLAMA_HOST`` selects a remote Ollama server."""
-
-    def __init__(self, model: str | None = None, batch_size: int | None = None):
-        self.model = model or _env("EMBEDDING_MODEL", "nomic-embed-text:latest")
-        self.batch_size = max(1, int(batch_size or _env("EMBEDDING_BATCH_SIZE", "16")))
-
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        vectors = []
-        for offset in range(0, len(texts), self.batch_size):
-            requested = texts[offset:offset + self.batch_size]
-            try:
-                from core_engine.logic_core_engine import serialized_ollama_embed
-
-                response = serialized_ollama_embed(model=self.model, input=requested)
-            except ollama.ResponseError as exc:
-                if getattr(exc, "status_code", None) == 404:
-                    raise RuntimeError(
-                        f"Embedding model '{self.model}' is not installed. Run: ollama pull {self.model}"
-                    ) from exc
-                raise
-            batch = response.get("embeddings") if isinstance(response, dict) else response.embeddings
-            if len(batch) != len(requested):
-                raise RuntimeError("Embedding model returned a different number of vectors than requested.")
-            vectors.extend([[float(value) for value in vector] for vector in batch])
-        if vectors and any(len(vector) != len(vectors[0]) for vector in vectors):
-            raise RuntimeError("Embedding model returned vectors with inconsistent dimensions.")
-        return vectors
-
-
-class RagConfigStore:
-    """Configuration and persistence for named RAG knowledge bases (``rag_config.json``)."""
-
-    def __init__(self, database: RagDatabaseEngine, home: Path = RAG_HOME):
-        self.database = database
-        self.CONFIG_PATH = Path(home) / "rag_config.json"
-        self.DATA_DIR = Path(home) / "data"
-
-    def _read_config(self) -> dict:
-        if not self.CONFIG_PATH.is_file():
-            return {}
-        try:
-            data = json.loads(self.CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            return {}
-        return data if isinstance(data, dict) else {}
-
-    def _normalized_config(self) -> dict:
-        data = self._read_config()
-        original = json.dumps(data, sort_keys=True)
-        bases = data.get("knowledge_bases")
-        if not isinstance(bases, list) or not bases:
-            legacy_path = str(data.get("knowledge_base_path") or "").strip()
-            if legacy_path:
-                legacy_folder = Path(legacy_path)
-                bases = [{
-                    "id": "legacy",
-                    "name": legacy_folder.name or "Legacy source",
-                    "path": legacy_path,
-                    "active": True,
-                    "legacy_index": True,
-                }]
-            else:
-                bases = []
-
-        valid_bases = []
-        nonlegacy_names = {
-            str(entry.get("name", "")).strip().casefold()
-            for entry in bases
-            if isinstance(entry, dict)
-            and entry.get("name")
-            and not (
-                str(entry.get("id")) == "default"
-                or str(entry.get("name", "")).strip().casefold() == "default knowledge base"
-            )
-        }
-        used_names = set()
-        for entry in bases:
-            if not isinstance(entry, dict) or not entry.get("id") or not entry.get("path"):
-                continue
-            base = dict(entry)
-            path = str(base["path"])
-            legacy_name = str(base.get("name", "")).strip().casefold() == "default knowledge base"
-            legacy_source = str(base.get("id")) == "default" or legacy_name
-            if legacy_source and not base.get("legacy_name_migrated"):
-                folder_name = Path(path).name.strip() or "Legacy source"
-                base["name"] = folder_name
-                if folder_name.casefold() in used_names or folder_name.casefold() in nonlegacy_names:
-                    base["name"] = f"{folder_name} (legacy index)"
-                base["legacy_name_migrated"] = True
-            base["name"] = " ".join(str(base.get("name") or Path(path).name or "Knowledge source").split())
-            if base["name"].casefold() in used_names:
-                suffix = 2
-                while f"{base['name']} ({suffix})".casefold() in used_names:
-                    suffix += 1
-                base["name"] = f"{base['name']} ({suffix})"
-            used_names.add(base["name"].casefold())
-            valid_bases.append(base)
-        bases = valid_bases
-        data["knowledge_bases"] = bases
-        data.pop("knowledge_base_path", None)
-
-        valid_ids = {
-            str(base.get("id"))
-            for base in bases
-            if isinstance(base, dict) and base.get("id")
-        }
-        selected = str(data.get("selected_knowledge_base") or "")
-        active_ids = [
-            str(base["id"]) for base in bases if base.get("active", True)
-        ]
-        if selected not in valid_ids or not any(
-            str(base["id"]) == selected and base.get("active", True)
-            for base in bases
-        ):
-            data["selected_knowledge_base"] = next(
-                iter(active_ids),
-                None,
-            )
-        if json.dumps(data, sort_keys=True) != original:
-            self._write_config(data)
-        return data
-
-    def _write_config(self, data: dict) -> None:
-        self.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(dir=self.CONFIG_PATH.parent, suffix=".tmp")
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2)
-                handle.write("\n")
-            os.replace(temp_name, self.CONFIG_PATH)
-        except Exception:
-            Path(temp_name).unlink(missing_ok=True)
-            raise
-
-    def configured_path(self) -> str:
-        """Return the selected named source folder."""
-        return str(self.get_knowledge_base()["path"])
-
-    def knowledge_base_path(self, base_id: str | None = None) -> Path:
-        """Return the selected or specified knowledge-base folder."""
-        base = self.get_knowledge_base(base_id)
-        return Path(str(base["path"])).expanduser().resolve()
-
-    def get_knowledge_base(self, base_id: str | None = None) -> dict:
-        data = self._normalized_config()
-        key = base_id or data.get("selected_knowledge_base")
-        if not key:
-            raise ValueError("No knowledge source exists. Add a named source first.")
-        for base in data["knowledge_bases"]:
-            if isinstance(base, dict) and str(base.get("id")) == key:
-                return dict(base)
-        raise ValueError(f"Unknown knowledge base: {key}")
-
-    def list_knowledge_bases(self, include_archived: bool = True) -> list[dict]:
-        data = self._normalized_config()
-        bases = [
-            dict(base) for base in data["knowledge_bases"]
-            if isinstance(base, dict) and (include_archived or base.get("active", True))
-        ]
-        selected = data["selected_knowledge_base"]
-        for base in bases:
-            base["selected"] = str(base.get("id")) == selected
-        return bases
-
-    def selected_knowledge_base_id(self) -> str:
-        selected = self._normalized_config().get("selected_knowledge_base")
-        if not selected:
-            raise ValueError("No knowledge source exists. Add a named source first.")
-        return str(selected)
-
-    def database_path(self, base_id: str | None = None) -> Path | None:
-        base = self.get_knowledge_base(base_id)
-        if base.get("legacy_index"):
-            return None
-        return self.DATA_DIR / "rag_indexes" / f"{base['id']}.sqlite3"
-
-    def database_context(self, base_id: str | None = None):
-        """Select the isolated index for one named source."""
-        path = self.database_path(base_id)
-        if path is None:
-            return nullcontext()
-        return self.database.use_database(path)
-
-    def select_knowledge_base(self, base_id: str) -> dict:
-        data = self._normalized_config()
-        base = next(
-            (
-                entry for entry in data["knowledge_bases"]
-                if isinstance(entry, dict) and str(entry.get("id")) == str(base_id)
-            ),
-            None,
-        )
-        if base is None or not base.get("active", True):
-            raise ValueError(f"Active knowledge base not found: {base_id}")
-        data["selected_knowledge_base"] = str(base_id)
-        self._write_config(data)
-        return dict(base)
-
-    def add_knowledge_base(self, name: str, raw_path: str) -> dict:
-        clean_name = " ".join(str(name or "").split())
-        raw = str(raw_path or "").strip().strip('"')
-        if not clean_name:
-            raise ValueError("A knowledge-base name is required.")
-        if clean_name.casefold() == "default knowledge base":
-            raise ValueError("The default knowledge-base name is reserved; choose a branch name.")
-        if not raw:
-            raise ValueError("A knowledge-base folder path is required.")
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            raise ValueError("The RAG folder path must be absolute.")
-        path = path.resolve()
-        data = self._normalized_config()
-        if any(
-            str(base.get("name", "")).casefold() == clean_name.casefold()
-            for base in data["knowledge_bases"]
-        ):
-            raise ValueError(f"A knowledge source named '{clean_name}' already exists.")
-        base = {
-            "id": uuid.uuid4().hex,
-            "name": clean_name,
-            "path": str(path),
-            "active": True,
-            "legacy_index": False,
-        }
-        data["knowledge_bases"].append(base)
-        data["selected_knowledge_base"] = base["id"]
-        self._write_config(data)
-        return base
-
-    def rename_knowledge_base(self, base_id: str, name: str) -> dict:
-        clean_name = " ".join(str(name or "").split())
-        if not clean_name:
-            raise ValueError("A knowledge-source name is required.")
-        if clean_name.casefold() == "default knowledge base":
-            raise ValueError("The default knowledge-base name is reserved; choose a branch name.")
-        data = self._normalized_config()
-        base = next(
-            (
-                entry for entry in data["knowledge_bases"]
-                if str(entry.get("id")) == str(base_id)
-            ),
-            None,
-        )
-        if base is None:
-            raise ValueError(f"Unknown knowledge base: {base_id}")
-        if any(
-            str(entry.get("id")) != str(base_id)
-            and str(entry.get("name", "")).casefold() == clean_name.casefold()
-            for entry in data["knowledge_bases"]
-        ):
-            raise ValueError(f"A knowledge source named '{clean_name}' already exists.")
-        base["name"] = clean_name
-        self._write_config(data)
-        return dict(base)
-
-    def delete_knowledge_base(self, base_id: str) -> dict:
-        data = self._normalized_config()
-        base = next(
-            (
-                entry for entry in data["knowledge_bases"]
-                if str(entry.get("id")) == str(base_id)
-            ),
-            None,
-        )
-        if base is None:
-            raise ValueError(f"Unknown knowledge base: {base_id}")
-        data["knowledge_bases"].remove(base)
-        if data.get("selected_knowledge_base") == str(base_id):
-            data["selected_knowledge_base"] = next(
-                (
-                    str(entry["id"])
-                    for entry in data["knowledge_bases"]
-                    if entry.get("active", True)
-                ),
-                None,
-            )
-        self._write_config(data)
-        return dict(base)
-
-    def archive_knowledge_base(self, base_id: str) -> dict:
-        data = self._normalized_config()
-        base = next(
-            (
-                entry for entry in data["knowledge_bases"]
-                if isinstance(entry, dict) and str(entry.get("id")) == str(base_id)
-            ),
-            None,
-        )
-        if base is None:
-            raise ValueError(f"Unknown knowledge base: {base_id}")
-        base["active"] = False
-        if data["selected_knowledge_base"] == str(base_id):
-            data["selected_knowledge_base"] = next(
-                (
-                    str(item["id"])
-                    for item in data["knowledge_bases"]
-                    if item.get("active", True)
-                ),
-                None,
-            )
-        self._write_config(data)
-        return dict(base)
-
-    def restore_knowledge_base(self, base_id: str) -> dict:
-        data = self._normalized_config()
-        base = next(
-            (
-                entry for entry in data["knowledge_bases"]
-                if isinstance(entry, dict) and str(entry.get("id")) == str(base_id)
-            ),
-            None,
-        )
-        if base is None:
-            raise ValueError(f"Unknown knowledge base: {base_id}")
-        base["active"] = True
-        data["selected_knowledge_base"] = str(base_id)
-        self._write_config(data)
-        return dict(base)
-
-    def set_knowledge_base_path(self, raw_path: str) -> Path:
-        """Change the selected named source folder."""
-        raw = str(raw_path or "").strip().strip('"')
-        if not raw:
-            raise ValueError("A knowledge-source folder path is required.")
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            raise ValueError("The RAG folder path must be absolute.")
-        path = path.resolve()
-        if not path.is_dir():
-            raise ValueError(f"The RAG folder does not exist or is not a directory: {path}")
-        data = self._normalized_config()
-        selected = data.get("selected_knowledge_base")
-        if not selected:
-            raise ValueError("Select or add a named knowledge source first.")
-        base = next(item for item in data["knowledge_bases"] if str(item["id"]) == selected)
-        base["path"] = str(path)
-        self._write_config(data)
-        return path
-
-
-class DocumentIndexer:
-    """Document discovery, parsing, chunking and embedding through ``OllamaEmbedder``."""
-
-    LEGACY_PREFIX = "workspace/Knowledge Base"
-    ROOT_META_KEY = "knowledge_root"
-    WARNINGS_META_KEY = "scan_warnings"
-    MANUAL_PREFIX = "manual:"
-    MAX_DOCUMENT_BYTES = 100_000_000
-    CHUNK_CHARACTERS = 1400
-    CHUNK_OVERLAP = 200
-    SCAN_FILE_DELAY_SECONDS = max(0.0, float(
-        os.environ.get("RAG_SCAN_DELAY_SECONDS")
-        or os.environ.get("NOVOUS_RAG_SCAN_DELAY_SECONDS")
-        or "0.15"
-    ))
-    TEXT_EXTENSIONS = {
-        ".txt", ".md", ".markdown", ".rst", ".html", ".htm", ".csv",
-        ".json", ".xml", ".yaml", ".yml", ".log",
-        ".py", ".js", ".ts", ".css", ".toml", ".ini", ".sql", ".sh", ".ps1",
-    }
-    DOCLING_EXTENSIONS = {".pdf", ".docx", ".pptx", ".odt"}
-    # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS: OneDrive/cloud files not on disk yet.
-    CLOUD_PLACEHOLDER_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
-    # HIDDEN | SYSTEM: desktop.ini, Thumbs.db and similar files are not documents.
-    HIDDEN_ATTRIBUTES = 0x2 | 0x4
-    CLOUD_DOWNLOAD_TIMEOUT_SECONDS = max(1.0, float(_env("CLOUD_DOWNLOAD_TIMEOUT", "120")))
-    GENERIC_CLOUD = "the cloud sync app"
-    CLOUD_OFFLINE_TIPS = {
-        "OneDrive": "right-click the folder in File Explorer and choose 'Always keep on this device'",
-        "Google Drive": "right-click the folder in File Explorer and choose 'Offline access' > 'Available offline'",
-    }
-    # Google Docs/Sheets/Slides etc.: link files whose content exists only on Google's servers.
-    GOOGLE_NATIVE_EXTENSIONS = {
-        ".gdoc", ".gsheet", ".gslides", ".gdraw", ".gform", ".gjam", ".gsite", ".gmap", ".gtable",
-    }
-    # "auto" parses PDFs without OCR and retries with OCR only when no text came out.
-    PDF_OCR = _env("PDF_OCR", "auto").strip().lower()
-
-    def __init__(self,
-        config: RagConfigStore,
-        database: RagDatabaseEngine,
-        embedder: OllamaEmbedder | None = None,
-    ):
-        self.config = config
-        self.database = database
-        self.embedder = embedder or OllamaEmbedder()
-        self._doc_converter = None
-        self._ocr_converter = None
-        self.scan_lock = threading.RLock()
-        # Set when the background scanner stops; also interrupts per-file throttling.
-        self.stop_event = threading.Event()
-
-    def _is_cloud_placeholder(self, path: Path) -> bool:
-        return bool(getattr(path.stat(), "st_file_attributes", 0) & self.CLOUD_PLACEHOLDER_ATTRIBUTES)
-
-    def cloud_provider(self, path: Path) -> str | None:
-        """Name the sync service a file or folder lives in ("Google Drive", "OneDrive"), if any."""
-        if _volume_label(path.anchor) == "Google Drive":
-            return "Google Drive"
-        for variable in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
-            root = os.environ.get(variable)
-            if root and path.is_relative_to(Path(root)):
-                return "OneDrive"
-        if path.exists() and self._is_cloud_placeholder(path):
-            return self.GENERIC_CLOUD
-        return None
-
-    def _read_source(self, path: Path, phase=None) -> bytes:
-        """Read a document's bytes; files in a cloud folder get a download time limit."""
-        provider = self.cloud_provider(path)
-        if provider is None:
-            return path.read_bytes()
-        if phase:
-            online_only = self._is_cloud_placeholder(path)
-            phase(f"{'downloading' if online_only else 'reading'} from {provider}")
-        outcome: dict[str, Any] = {}
-
-        def read() -> None:
-            try:
-                outcome["data"] = path.read_bytes()
-            except OSError as exc:
-                outcome["error"] = exc
-
-        # A read stuck inside the sync app cannot be cancelled, so it is left to finish on its own.
-        reader = threading.Thread(target=read, name="rag-cloud-read", daemon=True)
-        reader.start()
-        reader.join(self.CLOUD_DOWNLOAD_TIMEOUT_SECONDS)
-        advice = (
-            f"It is online-only (not stored on this PC). Check that {provider} is running, "
-            f"signed in and not paused, then choose Retry. To keep these files on this PC, "
-            f"{self.CLOUD_OFFLINE_TIPS.get(provider, 'make the folder available offline in the sync app')}."
-        )
-        if reader.is_alive():
-            raise RuntimeError(
-                f"File not downloaded: {provider} did not deliver it within "
-                f"{self.CLOUD_DOWNLOAD_TIMEOUT_SECONDS:g} seconds. {advice}"
-            )
-        if "error" in outcome:
-            exc = outcome["error"]
-            winerror = getattr(exc, "winerror", None)
-            code = f"WinError {winerror}" if winerror else f"error {exc.errno}"
-            raise RuntimeError(f"File not downloaded: {provider} could not deliver it ({code}). {advice}") from exc
-        return outcome["data"]
-
-    @staticmethod
-    def _build_converter(ocr: bool):
-        from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import PdfPipelineOptions
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-
-        return DocumentConverter(format_options={
-            InputFormat.PDF: PdfFormatOption(pipeline_options=PdfPipelineOptions(do_ocr=ocr)),
-        })
-
-    @staticmethod
-    def _convert(converter, path: Path, data: bytes) -> str:
-        from docling.datamodel.base_models import DocumentStream
-
-        result = converter.convert(DocumentStream(name=path.name, stream=BytesIO(data)))
-        return result.document.export_to_markdown()
-
-    @staticmethod
-    def _has_text(markdown: str) -> bool:
-        return bool(re.sub(r"<!--.*?-->", "", markdown, flags=re.S).strip())
-
-    def _document_text(self, path: Path, data: bytes | None = None, phase=None) -> str:
-        suffix = path.suffix.lower()
-        if suffix not in self.TEXT_EXTENSIONS | self.DOCLING_EXTENSIONS:
-            raise ValueError(f"Unsupported knowledge-base file type: {path.suffix or '(no extension)'}")
-        if data is None:
-            data = self._read_source(path, phase)
-        if suffix in self.TEXT_EXTENSIONS:
-            return data.decode("utf-8", errors="replace")
-        if phase:
-            phase("parsing")
-        try:
-            if self._doc_converter is None:
-                try:
-                    self._doc_converter = self._build_converter(ocr=self.PDF_OCR == "always")
-                except ImportError as exc:
-                    if suffix == ".pdf":
-                        return self._pdf_text_fallback(path, exc, data)
-                    raise RuntimeError(
-                        "Docling is required to index PDF, DOCX, PPTX, and ODT files."
-                    ) from exc
-            text = self._convert(self._doc_converter, path, data)
-            if suffix == ".pdf" and self.PDF_OCR == "auto" and not self._has_text(text):
-                if phase:
-                    phase("parsing with OCR")
-                if self._ocr_converter is None:
-                    self._ocr_converter = self._build_converter(ocr=True)
-                text = self._convert(self._ocr_converter, path, data)
-        except ImportError as exc:
-            if suffix == ".pdf":
-                return self._pdf_text_fallback(path, exc, data)
-            raise
-        return text
-
-    def _pdf_text_fallback(self, path: Path, docling_error: ImportError, data: bytes) -> str:
-        try:
-            import fitz
-        except ImportError as exc:
-            raise RuntimeError(
-                "Docling's PDF parser could not load and the PyMuPDF fallback is unavailable."
-            ) from exc
-
-        LOGGER.warning("Docling PDF parser unavailable; using PyMuPDF for %s: %s", path, docling_error)
-        with fitz.open(stream=data, filetype="pdf") as document:
-            text = "\n\n".join(page.get_text("text") for page in document)
-        if not text.strip():
-            raise RuntimeError(
-                f"No selectable text could be extracted from {path}; scanned PDFs require a working OCR parser."
-            )
-        return text
-
-    def _chunk_text(self, text: str) -> list[str]:
-        clean = text.strip()
-        if not clean:
-            return []
-        chunks = []
-        start = 0
-        while start < len(clean):
-            end = min(start + self.CHUNK_CHARACTERS, len(clean))
-            if end < len(clean):
-                boundary = clean.rfind("\n\n", start, end)
-                if boundary > start + self.CHUNK_CHARACTERS // 2:
-                    end = boundary
-            chunk = clean[start:end].strip()
-            if chunk:
-                chunks.append(chunk)
-            if end >= len(clean):
-                break
-            start = max(start + 1, end - self.CHUNK_OVERLAP)
-        return chunks
-
-    @property
-    def EMBEDDING_MODEL(self) -> str:
-        return self.embedder.model
-
-    def _embed(self, texts: list[str]) -> list[list[float]]:
-        vectors = self.embedder.embed(texts)
-        if vectors:
-            self.database.check_embedding_space(self.embedder.model, len(vectors[0]))
-        return vectors
-
-    def index_file(self,
-        path: Path, relative_path: str | None = None, force: bool = False, phase=None
-    ) -> dict:
-        """Extract, embed, and persist one supported document; ``phase`` reports each step."""
-        resolved = path.resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Knowledge-base document not found: {resolved}")
-        stat = resolved.stat()
-        if stat.st_size > self.MAX_DOCUMENT_BYTES:
-            raise ValueError(f"Document exceeds the {self.MAX_DOCUMENT_BYTES}-byte indexing limit: {resolved}")
-        path_key = relative_path or resolved.as_posix()
-        existing = self.database.document_metadata(path_key)
-        if not force and existing and (
-            existing["modified_ns"] == stat.st_mtime_ns and existing["size_bytes"] == stat.st_size
-        ):
-            return {"path": path_key, "status": "unchanged", "chunks": 0}
-
-        chunks = self._chunk_text(self._document_text(resolved, phase=phase))
-        if phase:
-            phase("embedding")
-        embeddings = self._embed(chunks)
-        self.database.replace_document(
-            path_key,
-            stat.st_mtime_ns,
-            stat.st_size,
-            datetime.now(timezone.utc).isoformat(),
-            zip(chunks, embeddings),
-        )
-        return {"path": path_key, "status": "indexed", "chunks": len(chunks)}
-
-    def index_text(self, title: str, text: str) -> dict:
-        """Embed and store pasted text under a manual:<title> key, replacing any entry with that title."""
-        clean_title = " ".join(str(title or "").split())
-        if not clean_title:
-            raise ValueError("A title is required.")
-        chunks = self._chunk_text(str(text or ""))
-        if not chunks:
-            raise ValueError("Text is required.")
-        path_key = f"{self.MANUAL_PREFIX}{clean_title}"
-        embeddings = self._embed(chunks)
-        self.database.initialize()
-        self.database.replace_document(
-            path_key,
-            0,
-            len(text.encode("utf-8")),
-            datetime.now(timezone.utc).isoformat(),
-            zip(chunks, embeddings),
-        )
-        return {"path": path_key, "status": "indexed", "chunks": len(chunks)}
-
-    def knowledge_base_folder(self, base_id: str | None = None) -> Path:
-        """The selected or specified Knowledge Base folder."""
-        return self.config.knowledge_base_path(base_id)
-
-    def _purge_previous_folder(self, root: Path) -> list[str]:
-        """Remove documents indexed from a different folder than the current one."""
-        root_key = root.as_posix()
-        previous = self.database.get_meta(self.ROOT_META_KEY)
-        removed: list[str] = []
-        if previous != root_key:
-            if previous:
-                removed += self.database.delete_documents_under(previous, set())
-            removed += self.database.delete_documents_under(self.LEGACY_PREFIX, set())
-            self.database.set_meta(self.ROOT_META_KEY, root_key)
-        return removed
-
-    def scan_knowledge_base(self,
-        force: bool = False,
-        base_id: str | None = None,
-        progress=None,
-        pause_point=None,
-        error_decider=None,
-    ) -> dict:
-        """Index supported files in one knowledge base and remove stale records."""
-        with self.scan_lock:
-            with self.config.database_context(base_id):
-                return self._scan_knowledge_base(
-                    force, base_id, progress, pause_point, error_decider
-                )
-
-    def _scan_knowledge_base(self,
-        force: bool, base_id: str | None, progress, pause_point, error_decider=None
-    ) -> dict:
-        root = self.knowledge_base_folder(base_id)
-        if not root.is_dir():
-            raise FileNotFoundError(f"The RAG folder does not exist: {root}")
-        self.database.initialize()
-        removed = self._purge_previous_folder(root)
-        files = []
-        skipped = []
-        google_native = []
-        for path in root.rglob("*"):
-            if not path.is_file() or path.is_symlink() or any(part.startswith(".") for part in path.relative_to(root).parts):
-                continue
-            if getattr(path.stat(), "st_file_attributes", 0) & self.HIDDEN_ATTRIBUTES:
-                continue
-            if path.suffix.lower() in self.GOOGLE_NATIVE_EXTENSIONS:
-                google_native.append(path.resolve().as_posix())
-                continue
-            if path.suffix.lower() not in self.TEXT_EXTENSIONS | self.DOCLING_EXTENSIONS:
-                continue
-            if path.stat().st_size > self.MAX_DOCUMENT_BYTES:
-                skipped.append({
-                    "path": path.resolve().as_posix(),
-                    "status": "skipped",
-                    "error": f"Document exceeds the {self.MAX_DOCUMENT_BYTES}-byte indexing limit.",
-                })
-                continue
-            files.append(path)
-
-        warnings = []
-        if google_native:
-            warnings.append({
-                "message": (
-                    f"{len(google_native)} Google Docs/Sheets/Slides file(s) cannot be indexed: they are "
-                    "links to documents stored only on Google's servers, with no content on this PC. "
-                    "To index them, open each in Google Drive, choose File > Download (.docx or .pdf) "
-                    "and save the download into this folder."
-                ),
-                "paths": google_native,
-            })
-
-        results = []
-        if progress:
-            progress(discovered=len(files), current="", phase="", skipped=skipped, warnings=warnings)
-        report_phase = (lambda name: progress(phase=name)) if progress else None
-        for index, path in enumerate(files, start=1):
-            if pause_point:
-                pause_point()
-            if progress:
-                progress(current=str(path), completed=index - 1, phase="")
-            key = path.resolve().as_posix()
-            while True:
-                try:
-                    results.append(self.index_file(path, key, force=force, phase=report_phase))
-                    break
-                except Exception as exc:
-                    LOGGER.exception("Could not index knowledge-base document %s", path)
-                    decision = error_decider(path, exc) if error_decider else "error"
-                    if decision == "retry":
-                        continue
-                    failed = {"path": key, "status": "error", "error": str(exc)}
-                    if decision in {"skip", "skip_all"}:
-                        skipped.append({**failed, "status": "skipped"})
-                        results.append({"path": key, "status": "skipped"})
-                    else:
-                        results.append(failed)
-                    break
-            if progress:
-                    progress(
-                    completed=index,
-                    indexed=sum(item["status"] == "indexed" for item in results),
-                    unchanged=sum(item["status"] == "unchanged" for item in results),
-                    errors=[item for item in results if item["status"] == "error"],
-                    skipped=skipped,
-                    current="",
-                    phase="",
-                )
-            if self.SCAN_FILE_DELAY_SECONDS:
-                self.stop_event.wait(self.SCAN_FILE_DELAY_SECONDS)
-
-        if pause_point:
-            pause_point()
-        keep = {path.resolve().as_posix() for path in files}
-        stale = self.database.delete_documents_under(root.as_posix(), keep)
-        # Kept with the source so its views can show them after other sources are scanned.
-        self.database.set_meta(self.WARNINGS_META_KEY, json.dumps(warnings))
-        return {
-            "folder": str(root),
-            "discovered": len(files),
-            "indexed": sum(result["status"] == "indexed" for result in results),
-            "unchanged": sum(result["status"] == "unchanged" for result in results),
-            "errors": [result for result in results if result["status"] == "error"],
-            "skipped": skipped,
-            "warnings": warnings,
-            "removed": removed + stale,
-        }
-
-    def refresh_index(self, force: bool = False) -> dict:
-        """Synchronously scan the knowledge-base folder and return indexing results."""
-        return self.scan_knowledge_base(force=force)
-
-
-class DocumentScannerService:
-    """Persistent, pausable background indexing job plus the periodic scanner loop."""
-
-    SCAN_INTERVAL_SECONDS = 60
-
-    def __init__(self, config: "RagConfigStore", indexer: "DocumentIndexer", data_dir: Path = DATA_DIR):
-        self.config = config
-        self.indexer = indexer
-        self.JOB_PATH = Path(data_dir) / "rag_scan_job.json"
-        self._job_lock = threading.RLock()
-        self._job_thread: threading.Thread | None = None
-        self._stop_requested = threading.Event()
-        self._pause_requested = threading.Event()
-        self._resume_event = threading.Event()
-        self._resume_event.set()
-        self._error_decision_event = threading.Event()
-        self._error_decision = None
-        self._scanner_lock = threading.Lock()
-        self._scanner_thread: threading.Thread | None = None
-        self._job = self._load_job()
-
-    def _load_job(self) -> dict:
-        """Restore the persisted job; an interrupted run comes back paused or stopped."""
-        try:
-            job = json.loads(self.JOB_PATH.read_text(encoding="utf-8"))
-            if job.get("status") in {"running", "awaiting_decision"}:
-                job["status"] = "paused"
-            elif job.get("status") == "stopping":
-                job["status"] = "stopped"
-                job["resume_at"] = None
-                job["current"] = ""
-                job["pending_error"] = None
-            if job.get("status") == "stopped" and job.get("base_id"):
-                stopped_base_ids = set(job.get("stopped_base_ids", []))
-                stopped_base_ids.add(job["base_id"])
-                job["stopped_base_ids"] = sorted(stopped_base_ids)
-        except (OSError, json.JSONDecodeError, AttributeError):
-            job = {"status": "idle"}
-        return job
-
-    def _save_job(self) -> None:
-        self.JOB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(dir=self.JOB_PATH.parent, suffix=".tmp")
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(self._job, handle, indent=2)
-                handle.write("\n")
-            os.replace(temp_name, self.JOB_PATH)
-        except Exception:
-            Path(temp_name).unlink(missing_ok=True)
-            raise
-
-    def get_scan_job(self) -> dict:
-        with self._job_lock:
-            return dict(self._job)
-
-    def _update_job(self, **changes) -> None:
-        with self._job_lock:
-            self._job.update(changes)
-            self._save_job()
-
-    def _mark_scan_stopped(self) -> None:
-        with self._job_lock:
-            base_id = self._job.get("base_id")
-            stopped_base_ids = set(self._job.get("stopped_base_ids", []))
-            if base_id:
-                stopped_base_ids.add(base_id)
-            self._job.update(
-                status="stopped",
-                current="",
-                phase="",
-                pending_error=None,
-                resume_at=None,
-                finished_at=datetime.now(timezone.utc).isoformat(),
-                stopped_base_ids=sorted(stopped_base_ids),
-            )
-            self._save_job()
-
-    def _pause_point(self) -> None:
-        if self._stop_requested.is_set():
-            raise _ScanStopped()
-        if self._pause_requested.is_set():
-            self._update_job(status="paused", current="")
-            self._resume_event.wait()
-            if self._stop_requested.is_set():
-                raise _ScanStopped()
-            self._pause_requested.clear()
-            self._update_job(status="running")
-
-    def decide_scan_error(self, decision: str) -> dict:
-        """Apply the user's choice for a document that failed during indexing."""
-        if decision not in {"retry", "skip", "skip_all"}:
-            raise ValueError("Choose retry, skip, or skip_all.")
-        with self._job_lock:
-            if self._job.get("status") != "awaiting_decision":
-                raise ValueError("There is no indexing error waiting for a decision.")
-            if decision == "skip_all":
-                self._job["error_mode"] = "skip_all"
-            self._error_decision = decision
-            self._job["status"] = "running"
-            self._error_decision_event.set()
-            self._save_job()
-            return dict(self._job)
-
-    def _await_error_decision(self, path: Path, error: Exception) -> str:
-        if self._stop_requested.is_set():
-            raise _ScanStopped()
-        with self._job_lock:
-            if self._stop_requested.is_set():
-                raise _ScanStopped()
-            if self._job.get("error_mode") == "skip_all":
-                return "skip"
-            self._error_decision = None
-            self._error_decision_event.clear()
-            self._job.update(
-                status="awaiting_decision",
-                current="",
-                pending_error={"path": str(path), "error": str(error)},
-            )
-            self._save_job()
-        self._error_decision_event.wait()
-        if self._stop_requested.is_set():
-            raise _ScanStopped()
-        with self._job_lock:
-            decision = self._error_decision
-            self._error_decision = None
-            self._job.pop("pending_error", None)
-            self._save_job()
-        return decision or "skip"
-
-    def _run_scan_job(self, base_id: str, force: bool) -> None:
-        try:
-            self._update_job(
-                base_id=base_id,
-                status="stopping" if self._stop_requested.is_set() else "running",
-                current="",
-                phase="",
-                discovered=0,
-                completed=0,
-                indexed=0,
-                unchanged=0,
-                errors=[],
-                skipped=[],
-                warnings=[],
-                pending_error=None,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                finished_at=None,
-            )
-
-            def update_progress(**changes):
-                self._update_job(**changes)
-
-            result = self.indexer.scan_knowledge_base(
-                force=force,
-                base_id=base_id,
-                progress=update_progress,
-                pause_point=self._pause_point,
-                error_decider=self._await_error_decision,
-            )
-            status = (
-                "completed_with_errors" if result["errors"]
-                else "completed_with_skips" if result.get("skipped")
-                else "completed"
-            )
-            self._update_job(
-                status=status,
-                current="",
-                phase="",
-                removed=result["removed"],
-                errors=result["errors"],
-                skipped=result.get("skipped", []),
-                warnings=result.get("warnings", []),
-                pending_error=None,
-                finished_at=datetime.now(timezone.utc).isoformat(),
-            )
-        except _ScanStopped:
-            self._mark_scan_stopped()
-        except FileNotFoundError as exc:
-            LOGGER.warning("Knowledge-base scan skipped: %s", exc)
-            self._update_job(
-                status="unavailable",
-                current="",
-                errors=[{"error": str(exc)}],
-                pending_error=None,
-                finished_at=datetime.now(timezone.utc).isoformat(),
-            )
-        except Exception as exc:
-            LOGGER.exception("Knowledge-base scan failed.")
-            self._update_job(
-                status="failed",
-                current="",
-                errors=[{"error": str(exc)}],
-                pending_error=None,
-                finished_at=datetime.now(timezone.utc).isoformat(),
-            )
-        finally:
-            self._job_thread = None
-
-    def start_scan_job(self,
-        base_id: str | None = None,
-        force: bool = False,
-        resume_paused: bool = False,
-    ) -> dict:
-        """Start or resume a persistent background scan for a knowledge base."""
-        selected_id = base_id or self.config.selected_knowledge_base_id()
-        if not self.config.get_knowledge_base(selected_id).get("active", True):
-            raise ValueError("Restore the archived knowledge base before indexing it.")
-        root = self.indexer.knowledge_base_folder(selected_id)
-        if not root.is_dir():
-            message = f"The RAG folder does not exist: {root}"
-            self._update_job(
-                base_id=selected_id,
-                status="unavailable",
-                current="",
-                errors=[{"error": message}],
-                finished_at=datetime.now(timezone.utc).isoformat(),
-            )
-            raise FileNotFoundError(message)
-        with self._job_lock:
-            if self._job_thread and self._job_thread.is_alive():
-                if self._job.get("base_id") != selected_id:
-                    raise RuntimeError("Another knowledge-base scan is already running.")
-                return dict(self._job)
-            if self._job.get("status") == "paused":
-                if self._job.get("base_id") != selected_id:
-                    raise RuntimeError("Resume or finish the paused knowledge-base scan first.")
-                if not resume_paused:
-                    return dict(self._job)
-            stopped_base_ids = set(self._job.get("stopped_base_ids", []))
-            stopped_base_ids.discard(selected_id)
-            self._job["stopped_base_ids"] = sorted(stopped_base_ids)
-            self._stop_requested.clear()
-            self._pause_requested.clear()
-            self._resume_event.set()
-            self._job["resume_at"] = None
-            error_mode = (
-                self._job.get("error_mode", "ask")
-                if resume_paused
-                else "ask"
-            )
-            self._error_decision_event.clear()
-            self._job_thread = threading.Thread(
-                target=self._run_scan_job,
-                args=(selected_id, force),
-                name="agent-memory-rag-scan",
-                daemon=True,
-            )
-            self._job.update(status="queued", base_id=selected_id, error_mode=error_mode)
-            self._save_job()
-            self._job_thread.start()
-            return dict(self._job)
-
-    def pause_scan_job(self) -> dict:
-        with self._job_lock:
-            if self._job.get("status") not in {"running", "queued"}:
-                return dict(self._job)
-            self._pause_requested.set()
-            self._resume_event.clear()
-            self._job["status"] = "pausing"
-            self._save_job()
-            return dict(self._job)
-
-    def stop_scan_job(self) -> dict:
-        """Stop the current scan after its current file finishes."""
-        with self._job_lock:
-            status = self._job.get("status")
-            if status not in {
-                "queued", "running", "pausing", "paused", "awaiting_decision", "stopping"
-            }:
-                return dict(self._job)
-            self._stop_requested.set()
-            self._pause_requested.clear()
-            self._resume_event.set()
-            self._error_decision_event.set()
-            self._job["resume_at"] = None
-            thread = self._job_thread
-            if thread is None or not thread.is_alive():
-                self._mark_scan_stopped()
-            else:
-                self._job["status"] = "stopping"
-                self._save_job()
-            return dict(self._job)
-
-    def resume_scan_job(self) -> dict:
-        with self._job_lock:
-            base_id = self._job.get("base_id") or self.config.selected_knowledge_base_id()
-            if not self.config.get_knowledge_base(base_id).get("active", True):
-                raise RuntimeError("Restore the archived knowledge base before resuming indexing.")
-            if self._job.get("status") == "paused" and self._job_thread and self._job_thread.is_alive():
-                self._pause_requested.clear()
-                self._resume_event.set()
-                self._job["status"] = "running"
-                self._job["resume_at"] = None
-                self._save_job()
-                return dict(self._job)
-        return self.start_scan_job(base_id, resume_paused=True)
-
-    def schedule_scan_resume(self, resume_at: str) -> dict:
-        try:
-            scheduled = datetime.fromisoformat(resume_at.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("A valid scheduled resume time is required.") from exc
-        if scheduled.tzinfo is None:
-            raise ValueError("The scheduled resume time must include a timezone.")
-        scheduled = scheduled.astimezone(timezone.utc)
-        if scheduled <= datetime.now(timezone.utc):
-            raise ValueError("The scheduled resume time must be in the future.")
-        with self._job_lock:
-            if self._job.get("status") != "paused":
-                raise ValueError("Pause indexing before scheduling its resume.")
-            self._job["resume_at"] = scheduled.isoformat()
-            self._save_job()
-            return dict(self._job)
-
-    def _scanner_loop(self) -> None:
-        while not self.indexer.stop_event.is_set():
-            try:
-                job = self.get_scan_job()
-                if job.get("status") == "paused" and job.get("resume_at"):
-                    try:
-                        resume_at = datetime.fromisoformat(job["resume_at"].replace("Z", "+00:00"))
-                        if resume_at <= datetime.now(timezone.utc):
-                            self.resume_scan_job()
-                    except ValueError:
-                        LOGGER.warning("Ignoring invalid scheduled RAG resume time: %s", job["resume_at"])
-                elif job.get("status") not in {
-                    "running", "queued", "pausing", "paused", "stopping", "awaiting_decision"
-                }:
-                    bases = self.config.list_knowledge_bases(include_archived=False)
-                    stopped_base_ids = set(job.get("stopped_base_ids", []))
-                    base_ids = [
-                        str(base["id"]) for base in bases
-                        if str(base["id"]) not in stopped_base_ids
-                    ]
-                    if base_ids:
-                        last_id = job.get("last_auto_base_id")
-                        if last_id in base_ids:
-                            next_index = (base_ids.index(last_id) + 1) % len(base_ids)
-                            next_id = base_ids[next_index]
-                        else:
-                            next_id = self.config.selected_knowledge_base_id()
-                            if next_id not in base_ids:
-                                next_id = base_ids[0]
-                        self._update_job(last_auto_base_id=next_id)
-                        self.start_scan_job(next_id)
-            except FileNotFoundError as exc:
-                LOGGER.warning(
-                    "Knowledge-base folder is unavailable; skipping this scan: %s. "
-                    "Check the configured path or reconnect the drive. The scanner will retry in %d seconds.",
-                    exc,
-                    self.SCAN_INTERVAL_SECONDS,
-                )
-            except Exception:
-                LOGGER.exception("Knowledge-base scan failed.")
-            self.indexer.stop_event.wait(self.SCAN_INTERVAL_SECONDS)
-
-    def start_scanner(self) -> bool:
-        """Start one background scan loop; performs a scan immediately."""
-        with self._scanner_lock:
-            if self._scanner_thread and self._scanner_thread.is_alive():
-                return False
-            self.indexer.stop_event.clear()
-            self._scanner_thread = threading.Thread(
-                target=self._scanner_loop,
-                name="agent-memory-document-indexer",
-                daemon=True,
-            )
-            self._scanner_thread.start()
-        return True
-
-    def stop_scanner(self) -> None:
-        self.indexer.stop_event.set()
-
-
-class RagMemoryService:
-    """Public facade over the knowledge base used by routers, tools and orchestration."""
-
-    def __init__(
-        self,
-        config: RagConfigStore,
-        database: RagDatabaseEngine,
-        indexer: DocumentIndexer,
-        scanner: DocumentScannerService,
-    ):
-        self.config = config
-        self.database = database
-        self.indexer = indexer
-        self.scanner = scanner
-
-    def list_documents(self, base_id: str | None = None) -> list[dict[str, Any]]:
-        """List documents currently indexed in the SQLite knowledge base."""
-        with self.config.database_context(base_id):
-            self.database.initialize()
-            return self.database.list_documents()
-
-    def get_document(self, path: str, base_id: str | None = None) -> dict[str, Any]:
-        """Read the indexed chunks for one document."""
-        with self.config.database_context(base_id):
-            self.database.initialize()
-            metadata = next((item for item in self.database.list_documents() if item["path"] == path), None)
-            if metadata is None:
-                raise FileNotFoundError(f"Knowledge-base document is not indexed: {path}")
-            metadata["chunks_data"] = self.database.get_document_chunks(path)
-            return metadata
-
-    def index_document(self, relative_path: str, force: bool = False) -> dict:
-        """Index one file inside the Knowledge Base folder."""
-        base_id = self.config.selected_knowledge_base_id()
-        root = self.indexer.knowledge_base_folder(base_id)
-        requested_path = root / relative_path
-        if requested_path.is_symlink():
-            raise ValueError("Symbolic links cannot be indexed.")
-        candidate = requested_path.resolve()
-        try:
-            candidate.relative_to(root.resolve())
-        except ValueError:
-            raise ValueError("Document path must stay inside the Knowledge Base folder.") from None
-        with self.config.database_context(base_id):
-            return self.indexer.index_file(candidate, force=force)
-
-    def get_rag_status(self, base_id: str | None = None) -> dict[str, Any]:
-        """Describe the selected or specified folder and its isolated index."""
-        selected_id = base_id or self.config.selected_knowledge_base_id()
-        with self.config.database_context(selected_id):
-            self.database.initialize()
-            folder = self.indexer.knowledge_base_folder(selected_id)
-            documents = self.database.list_documents()
-            warnings = self._scan_warnings()
-        base = self.config.get_knowledge_base(selected_id)
-        return {
-            "base_id": base["id"],
-            "name": base["name"],
-            "path": str(folder),
-            "configured_path": str(base["path"]),
-            "exists": folder.is_dir(),
-            "cloud_provider": self.indexer.cloud_provider(folder),
-            "documents": len(documents),
-            "chunks": sum(item["chunks"] for item in documents),
-            "warnings": warnings,
-        }
-
-    def _scan_warnings(self) -> list[dict[str, Any]]:
-        """Warnings from the active source's last completed scan (call inside its database context)."""
-        try:
-            warnings = json.loads(self.database.get_meta(self.indexer.WARNINGS_META_KEY) or "[]")
-        except json.JSONDecodeError:
-            return []
-        return warnings if isinstance(warnings, list) else []
-
-    def get_rag_overview(self, base_id: str | None = None) -> dict[str, Any]:
-        """Status plus every indexed document with its type, for the Chat Console dialog."""
-        status = self.get_rag_status(base_id)
-        documents = []
-        types: dict[str, int] = {}
-        for item in self.list_documents(base_id):
-            manual = item["path"].startswith(self.indexer.MANUAL_PREFIX)
-            kind = "manual" if manual else (Path(item["path"]).suffix.lower().lstrip(".") or "none")
-            types[kind] = types.get(kind, 0) + 1
-            documents.append({**item, "type": kind, "name": item["path"] if manual else Path(item["path"]).name})
-        return {**status, "types": types, "files": documents}
-
-    def add_text_document(self, title: str, text: str, base_id: str | None = None) -> dict:
-        """Embed pasted text into the vector database."""
-        with self.indexer.scan_lock:
-            with self.config.database_context(base_id):
-                return self.indexer.index_text(title, text)
-
-    def set_rag_folder(self, path: str) -> dict[str, Any]:
-        """Change the selected named source folder."""
-        self.config.set_knowledge_base_path(path)
-        return self.get_rag_status()
-
-    def list_rag_bases(self) -> list[dict[str, Any]]:
-        bases = self.config.list_knowledge_bases()
-        for base in bases:
-            base["exists"] = Path(base["path"]).is_dir()
-            base["cloud_provider"] = self.indexer.cloud_provider(Path(base["path"]))
-            with self.config.database_context(str(base["id"])):
-                self.database.initialize()
-                documents = self.database.list_documents()
-                base["warnings"] = self._scan_warnings()
-            base["documents"] = len(documents)
-            base["chunks"] = sum(item["chunks"] for item in documents)
-        return bases
-
-    def open_rag_base_folder(self, base_id: str) -> dict[str, Any]:
-        """Open a saved knowledge-source folder in the local Windows file manager."""
-        path = self.config.knowledge_base_path(base_id)
-        if not path.is_dir():
-            raise FileNotFoundError(f"Knowledge-source folder is unavailable: {path}")
-        if os.name != "nt":
-            raise RuntimeError("Opening knowledge-source folders is supported only on Windows.")
-        os.startfile(str(path))
-        return {"opened": True, "path": str(path)}
-
-    def add_rag_base(self, name: str, path: str) -> dict[str, Any]:
-        base = self.config.add_knowledge_base(name, path)
-        return {**base, **self.get_rag_status(str(base["id"]))}
-
-    def rename_rag_base(self, base_id: str, name: str) -> dict[str, Any]:
-        return self.config.rename_knowledge_base(base_id, name)
-
-    def delete_rag_base(self, base_id: str) -> dict[str, Any]:
-        job = self.scanner.get_scan_job()
-        if job.get("base_id") == base_id and job.get("status") in {
-            "paused", "awaiting_decision"
-        }:
-            self.scanner.stop_scan_job()
-            worker = self.scanner._job_thread
-            if worker and worker.is_alive():
-                worker.join()
-
-        with self.indexer.scan_lock:
-            job = self.scanner.get_scan_job()
-            if job.get("base_id") == base_id and job.get("status") in {
-                "queued", "running", "pausing", "paused", "stopping", "awaiting_decision"
-            }:
-                raise RuntimeError("Stop or finish indexing before deleting this knowledge source.")
-
-            self.config.get_knowledge_base(base_id)
-            database_file = self.config.database_path(base_id)
-            legacy_database_file = self.database.DATABASE_PATH if database_file is None else None
-            if legacy_database_file and any(
-                str(other["id"]) != str(base_id) and other.get("legacy_index")
-                for other in self.config.list_knowledge_bases()
-            ):
-                raise RuntimeError(
-                    "This legacy index is shared by another source and cannot be deleted independently."
-                )
-            with self.config.database_context(base_id):
-                self.database.initialize()
-                documents = self.database.list_documents()
-                self.database.clear_all()
-
-            deleted = self.config.delete_knowledge_base(base_id)
-            self.scanner._update_job(
-                stopped_base_ids=[
-                    stopped_id
-                    for stopped_id in self.scanner.get_scan_job().get("stopped_base_ids", [])
-                    if stopped_id != base_id
-                ]
-            )
-            index_file = database_file or legacy_database_file
-            if index_file is not None:
-                for suffix in ("", "-wal", "-shm", ".pre-chroma.bak"):
-                    Path(f"{index_file}{suffix}").unlink(missing_ok=True)
-                try:
-                    index_file.parent.rmdir()
-                except OSError:
-                    pass
-            return {
-                "deleted": True,
-                "id": deleted["id"],
-                "name": deleted["name"],
-                "documents_removed": len(documents),
-                "folder_deleted": False,
-            }
-
-    def select_rag_base(self, base_id: str) -> dict[str, Any]:
-        self.config.select_knowledge_base(base_id)
-        return self.get_rag_status(base_id)
-
-    def archive_rag_base(self, base_id: str) -> dict[str, Any]:
-        job = self.scanner.get_scan_job()
-        if job.get("base_id") == base_id and (
-            job.get("status") in {"queued", "running", "pausing", "stopping", "awaiting_decision"}
-            or (job.get("status") == "paused" and job.get("resume_at"))
-        ):
-            raise RuntimeError("Pause or finish indexing and clear its scheduled resume before archiving.")
-        return self.config.archive_knowledge_base(base_id)
-
-    def restore_rag_base(self, base_id: str) -> dict[str, Any]:
-        base = self.config.restore_knowledge_base(base_id)
-        return {**base, **self.get_rag_status(base_id)}
-
-    def get_rag_scan_job(self) -> dict[str, Any]:
-        job = self.scanner.get_scan_job()
-        if job.get("base_id"):
-            try:
-                job["base_name"] = self.config.get_knowledge_base(job["base_id"])["name"]
-            except ValueError:
-                job["base_name"] = "Unknown knowledge base"
-        return job
-
-    def start_rag_scan(self, base_id: str | None = None, force: bool = False) -> dict[str, Any]:
-        return self.scanner.start_scan_job(base_id, force=force)
-
-    def pause_rag_scan(self) -> dict[str, Any]:
-        return self.scanner.pause_scan_job()
-
-    def stop_rag_scan(self) -> dict[str, Any]:
-        return self.scanner.stop_scan_job()
-
-    def resume_rag_scan(self) -> dict[str, Any]:
-        return self.scanner.resume_scan_job()
-
-    def schedule_rag_scan_resume(self, resume_at: str) -> dict[str, Any]:
-        return self.scanner.schedule_scan_resume(resume_at)
-
-    def clear_rag_index(self, base_id: str | None = None) -> dict[str, Any]:
-        """Delete all indexed RAG data; source files are untouched."""
-        with self.indexer.scan_lock:
-            with self.config.database_context(base_id):
-                self.database.initialize()
-                removed = self.database.clear_all()
-        return {"removed": removed, **self.get_rag_status(base_id)}
-
-    def delete_document(self, path: str, base_id: str | None = None) -> dict[str, Any]:
-        """Remove one indexed document and its chunks."""
-        with self.config.database_context(base_id):
-            self.database.initialize()
-            if not self.database.delete_document(path):
-                raise FileNotFoundError(f"Knowledge-base document is not indexed: {path}")
-        return {"deleted": True, "path": path}
-
-    def refresh_knowledge_base(self, force: bool = False) -> dict:
-        """Scan Knowledge Base and index additions or changes."""
-        return self.indexer.refresh_index(force=force)
-
-    def search_knowledge_base(self,
-        query: str,
-        top_k: int = 5,
-        relative_path: str = "",
-        base_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Return semantically relevant document passages and their source paths.
-
-        ``relative_path`` limits the search to one file, indexing it first; a relative
-        value is resolved against the current directory.
-        """
-        clean_query = str(query or "").strip()
-        if not clean_query:
-            raise ValueError("A search query is required.")
-        if isinstance(top_k, bool) or not 1 <= int(top_k) <= 20:
-            raise ValueError("top_k must be between 1 and 20.")
-
-        selected_id = base_id or self.config.selected_knowledge_base_id()
-        base = self.config.get_knowledge_base(selected_id)
-        selected_path = ""
-        with self.config.database_context(selected_id):
-            self.database.initialize()
-            if relative_path.strip():
-                source_path = Path(relative_path).expanduser().resolve()
-                if not source_path.is_file():
-                    raise FileNotFoundError(f"Knowledge-base document not found: {source_path}")
-                selected_path = source_path.as_posix()
-                self.indexer.index_file(source_path, selected_path)
-            if not self.database.list_documents():
-                return {
-                    "query": clean_query,
-                    "knowledge_base": base["name"],
-                    "knowledge_base_id": selected_id,
-                    "results": [],
-                    "message": (
-                        "No documents are indexed yet. Place supported files in "
-                        f"'{self.indexer.knowledge_base_folder(selected_id)}' and wait for the automatic scan."
-                    ),
-                }
-
-            model = self.indexer.embedder.model
-            try:
-                query_vector = self.indexer.embedder.embed([clean_query])[0]
-            except Exception as exc:
-                raise RuntimeError(f"Could not create a query embedding with '{model}': {exc}") from exc
-            self.database.check_embedding_space(model, len(query_vector))
-            results = self.database.query_chunks(query_vector, int(top_k), selected_path or None)
-        return {
-            "query": clean_query,
-            "knowledge_base": base["name"],
-            "knowledge_base_id": selected_id,
-            "model": model,
-            "skipped_incompatible_chunks": 0,
-            "results": results,
-        }
-
-    def start_document_scanner(self) -> bool:
-        """Start automatic indexing of the workspace Knowledge Base folder."""
-        return self.scanner.start_scanner()
-
-    def decide_rag_scan_error(self, decision: str) -> dict[str, Any]:
-        return self.scanner.decide_scan_error(decision)
-
-
-def create_rag_memory(home: Path | str | None = None, embedder: OllamaEmbedder | None = None) -> RagMemoryService:
-    """Build an independent RAG service whose config and indexes live under ``home``.
-
-    ``home`` defaults to ``RAG_HOME`` (this folder inside Novous). It receives
-    ``rag_config.json`` and ``data/`` (``rag_indexes/*.sqlite3`` manifests, the
-    ``rag_indexes/chroma`` vectors and ``rag_scan_job.json``).
-    """
-    root = Path(home).expanduser().resolve() if home else RAG_HOME
-    data_dir = root / "data"
-    database = RagDatabaseEngine(data_dir)
-    config = RagConfigStore(database, root)
-    indexer = DocumentIndexer(config, database, embedder)
-    scanner = DocumentScannerService(config, indexer, data_dir)
-    return RagMemoryService(config, database, indexer, scanner)
-
-
-if RAG_HOME == COMPONENT_ROOT:
-    migrate_legacy_layout()
-rag_memory = create_rag_memory()
-rag_database = rag_memory.database
-rag_config = rag_memory.config
-document_indexer = rag_memory.indexer
-document_scanner = rag_memory.scanner
-
-```
-
-## `ragMemory/mcp_ragMemory.py`
-```python
-"""MCP doorway: exposes the knowledge base as tools to any MCP client over stdio.
-
-    python -m ragMemory.mcp_ragMemory --home <RAG_HOME> [--scan]
-
-Every tool calls ``interface_ragMemory``; ``--home`` picks the folder holding
-``rag_config.json`` and ``data/`` and ``--scan`` also runs the background scanner.
-"""
-
-import argparse
-import json
-
-from mcp.server.fastmcp import FastMCP
-
-from ragMemory import interface_ragMemory as rag
-
-mcp = FastMCP("ragMemory")
-
-
-def _json(value) -> str:
-    return json.dumps(value, ensure_ascii=False, indent=2)
-
-
-@mcp.tool()
-def list_knowledge_sources() -> str:
-    """List knowledge sources: exact names, IDs, status and indexed document/chunk counts. Call this first to find a source ID."""
-    return _json([
-        {
-            "name": base["name"],
-            "id": str(base["id"]),
-            "status": "active" if base.get("active", True) else "archived",
-            "selected": bool(base.get("selected")),
-            "folder": base.get("path"),
-            "folder_available": bool(base.get("exists")),
-            "indexed_documents": int(base.get("documents", 0)),
-            "chunks": int(base.get("chunks", 0)),
-        }
-        for base in rag.list_knowledge_sources()
-    ])
-
-
-@mcp.tool()
-def search_knowledge(query: str, top_k: int = 5, source_id: str = "") -> str:
-    """Find the passages most relevant to a question in one knowledge source (default: the selected one)."""
-    return _json(rag.search_knowledge(query, top_k, source_id=source_id or None))
-
-
-@mcp.tool()
-def list_documents(source_id: str = "") -> str:
-    """List indexed document paths and chunk counts in a source (metadata only)."""
-    return _json(rag.list_documents(source_id or None))
-
-
-@mcp.tool()
-def read_document(path: str, source_id: str = "") -> str:
-    """Read the full indexed text of one document; pass a path exactly as list_documents shows it."""
-    document = rag.read_document(path, source_id or None)
-    return _json({
-        "path": document["path"],
-        "chunks": len(document["chunks_data"]),
-        "content": "\n\n".join(chunk["content"] for chunk in document["chunks_data"]),
-    })
-
-
-@mcp.tool()
-def add_text(title: str, text: str, source_id: str = "") -> str:
-    """Embed a piece of text into a source as the document 'manual:<title>' (replaces one with the same title)."""
-    return _json(rag.add_text(title, text, source_id or None))
-
-
-@mcp.tool()
-def add_source(name: str, folder: str) -> str:
-    """Register a named knowledge source for an absolute folder path; index it with reindex_source."""
-    return _json(rag.add_source(name, folder))
-
-
-@mcp.tool()
-def reindex_source(source_id: str = "", force: bool = False) -> str:
-    """Start background indexing of a source's folder; follow progress with scan_status."""
-    return _json(rag.start_scan(source_id or None, force=force))
-
-
-@mcp.tool()
-def scan_status() -> str:
-    """Report the current or last indexing job: status, progress and errors."""
-    return _json(rag.scan_status())
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve the ragMemory knowledge base over MCP (stdio).")
-    parser.add_argument("--home", help="Folder holding rag_config.json and data/ (default: RAG_HOME).")
-    parser.add_argument("--scan", action="store_true", help="Also run the automatic background scanner.")
-    args = parser.parse_args()
-    if args.home:
-        rag.configure(args.home)
-    if args.scan:
-        rag.start_document_scanner()
-    mcp.run()
-
-
-if __name__ == "__main__":
-    main()
-
-```
-
-## `ragMemory/schemas_ragMemory.py`
-```python
-"""RAG data contracts: knowledge-source configuration, index rows, scan-job state and
-search results. Request bodies stay plain JSON objects (``dict``) so that the
-existing HTTP validation behaviour of the /api/rag/* routes is unchanged."""
-
-from enum import Enum
-from typing import Any, TypedDict
-
-
-class ScanStatus(str, Enum):
-    IDLE = "idle"
-    QUEUED = "queued"
-    RUNNING = "running"
-    PAUSING = "pausing"
-    PAUSED = "paused"
-    STOPPING = "stopping"
-    STOPPED = "stopped"
-    AWAITING_DECISION = "awaiting_decision"
-    COMPLETED = "completed"
-    COMPLETED_WITH_ERRORS = "completed_with_errors"
-    COMPLETED_WITH_SKIPS = "completed_with_skips"
-    UNAVAILABLE = "unavailable"
-    FAILED = "failed"
-
-
-class ScanDecision(str, Enum):
-    RETRY = "retry"
-    SKIP = "skip"
-    SKIP_ALL = "skip_all"
-
-
-class KnowledgeBase(TypedDict, total=False):
-    id: str
-    name: str
-    path: str
-    active: bool
-    legacy_index: bool
-    legacy_name_migrated: bool
-    selected: bool
-
-
-class RagConfig(TypedDict, total=False):
-    """Shape of ``ragMemory/rag_config.json``."""
-    knowledge_bases: list[KnowledgeBase]
-    selected_knowledge_base: str | None
-
-
-class DocumentRecord(TypedDict):
-    path: str
-    modified_ns: int
-    size_bytes: int
-    indexed_at: str
-    chunks: int
-
-
-class ChunkData(TypedDict):
-    path: str
-    chunk_index: int
-    content: str
-    embedding: list[float]
-
-
-class ScanJobState(TypedDict, total=False):
-    """Shape of ``ragMemory/data/rag_scan_job.json`` and of GET /api/rag/scan."""
-    status: str
-    base_id: str
-    base_name: str
-    current: str
-    discovered: int
-    completed: int
-    indexed: int
-    unchanged: int
-    removed: list[str]
-    errors: list[dict[str, Any]]
-    skipped: list[dict[str, Any]]
-    pending_error: dict[str, str] | None
-    error_mode: str
-    resume_at: str | None
-    started_at: str
-    finished_at: str | None
-    stopped_base_ids: list[str]
-    last_auto_base_id: str
-
-
-class SearchHit(TypedDict):
-    path: str
-    chunk_index: int
-    score: float
-    content: str
-
-```
-
-## `ragMemory/novous_ragmemory.egg-info/SOURCES.txt`
-```text
-README_ragMemory.md
-pyproject.toml
-./__init__.py
-./interface_ragMemory.py
-./logic_ragMemory.py
-./mcp_ragMemory.py
-./schemas_ragMemory.py
-novous_ragmemory.egg-info/PKG-INFO
-novous_ragmemory.egg-info/SOURCES.txt
-novous_ragmemory.egg-info/dependency_links.txt
-novous_ragmemory.egg-info/entry_points.txt
-novous_ragmemory.egg-info/requires.txt
-novous_ragmemory.egg-info/top_level.txt
-```
-
-## `ragMemory/novous_ragmemory.egg-info/dependency_links.txt`
-```text
-
-
-```
-
-## `ragMemory/novous_ragmemory.egg-info/entry_points.txt`
-```text
-[console_scripts]
-ragmemory-mcp = ragMemory.mcp_ragMemory:main
-
-```
-
-## `ragMemory/novous_ragmemory.egg-info/requires.txt`
-```text
-ollama>=0.4
-chromadb>=1.0
-fastapi>=0.110
-
-[documents]
-docling>=1.0.0
-docling-slim[format-pdf-docling]>=1.0.0
-pymupdf>=1.24.0
-
-[mcp]
-mcp>=1.0
-
-```
-
-## `ragMemory/novous_ragmemory.egg-info/top_level.txt`
-```text
-ragMemory
+            ensure_running()
+            response = send()
+        except Exception as exc:  # noqa: BLE001 - reported to the browser as 503
+            log = Path(target.home or target.folder or ".") / "data" / "logs" / "daemon.log"
+            detail = f"RAG-Memory is not running at {target.url} ({exc})."
+            if target.kind == "local":
+                detail += f" Start it from the RAG-Memory Manager or see {log}."
+            raise HTTPException(status_code=503, detail=detail) from exc
+    passthrough = {key: value for key, value in response.headers.items() if key.lower() not in _HOP_HEADERS}
+    return Response(content=response.content, status_code=response.status_code, headers=passthrough)
+
+
+@router.api_route("/api/rag/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def api_rag_proxy(path: str, request: Request):
+    if path.strip("/") in _BLOCKED_PATHS:
+        raise HTTPException(status_code=403, detail="Stop RAG-Memory from its own manager window.")
+    body = await request.body()
+    return await run_in_threadpool(
+        _forward, request.method, path, list(request.query_params.multi_items()), body,
+        request.headers.get("content-type", ""),
+    )
 
 ```
 
@@ -39248,6 +39476,7 @@ PRIVATE_DIRS = ("ragMemory/data", "scratchpadMemory/data", "modelProfiles/data")
 PRIVATE_CONTENT_FILES = (
     "ragMemory/rag_config.json",
     "tools/allowed_paths.json",
+    "mcpServers/mcp_servers.json",
     "library/library_paths.json",
 )
 
@@ -39413,7 +39642,8 @@ with module-level singletons).
 - squads/: squad definitions and squad-folder management
 - library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
-- ragMemory/: named knowledge sources, isolated SQLite indexes, document indexer, background scanner, semantic search
+- ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon
+- mcpServers/: MCP client; discovers tools on independent MCP servers and registers them in the ToolCatalog
 - scratchpadMemory/: shared agent scratchpad (latest reads, workspace maps, sub-agent results) and the separate code scratchpad for the coding agents
 - codebuilder/: code execution pillar (isolated child-process engine in execution.py), sandbox terminal and script files
 - file_manager/: sandboxed file CRUD service and REST/elFinder API
@@ -40754,27 +40984,13 @@ def delete_template(name):
 ```
 
 ## `squad_developement/prompt_starter_choices.yaml`
-````yaml
+```yaml
 AGENT ID:
 - Thinker
 - Thinker-Starter-01
 - Enginner-01
 - SideKik-01
 - caller-01
-- '```markdown
-
-  # Goal Setter
-
-
-  - Analyzes questions/statement
-
-  - Describes goal
-
-  - Summarizes goal in 1-3 sentences
-
-  - Provides timeframe (up to 8 weeks)
-
-  ```'
 AGENT NAME:
 - You are a thinker who deconstructs problems
 - a thinker who deconstructs problems
@@ -41067,7 +41283,7 @@ TOOL 2 AGENT:
 TOOL 2 TITLE:
 - analytical reasoning specialist
 
-````
+```
 
 ## `squad_developement/prompt_starter_templates.yaml`
 ```yaml
@@ -46271,6 +46487,201 @@ def isolated_test_suites(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logic_test_suites, "SUITES_ROOT", tmp_path / "saved_test_suites")
 
+
+@pytest.fixture(autouse=True)
+def fake_rag(tmp_path, monkeypatch):
+    """Point Novous's RAG doorway at an in-memory fake daemon: no test touches the real
+    RAG-Memory application, its knowledge data, or starts a daemon."""
+    from tests import rag_fake_daemon
+
+    monkeypatch.setenv("NOVOUS_RAG_AUTOSTART", "0")
+    monkeypatch.setenv("RAG_MEMORY_REGISTRY", str(tmp_path / "rag_registry.json"))
+    fake = rag_fake_daemon.install()
+    yield fake
+    rag_fake_daemon.uninstall()
+
+
+@pytest.fixture(autouse=True)
+def isolated_mcp_servers(tmp_path, monkeypatch):
+    """Keep tests off the real MCP server list and away from live MCP connections."""
+    from mcpServers.logic_mcpServers import McpConfigStore, mcp_hub
+
+    monkeypatch.setattr(mcp_hub, "store", McpConfigStore(tmp_path / "mcp_servers.json", tmp_path / "none.json"))
+    monkeypatch.setattr(mcp_hub, "start", lambda: None)
+    monkeypatch.setattr(mcp_hub, "connections", {})
+
+```
+
+## `tests/rag_fake_daemon.py`
+```python
+"""An in-memory stand-in for the RAG-Memory daemon's REST API, for Novous's tests.
+
+``interface_ragMemory.configure(url=..., transport=fake.transport)`` points Novous's RAG
+doorway at it, so tests exercise the real HTTP client code (error mapping, return shapes)
+without a daemon, Ollama or any user data. ``tests/conftest.py`` installs one for every test.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+from urllib.parse import unquote
+
+import httpx
+
+URL = "http://rag.test"
+CURRENT: "FakeRagDaemon | None" = None
+
+
+class FakeRagDaemon:
+    def __init__(self) -> None:
+        self.bases: list[dict[str, Any]] = []
+        self.selected: str | None = None
+        self.documents: dict[str, list[dict[str, Any]]] = {}
+        self.chunks: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.search_result: dict[str, Any] = {"knowledge_base_id": "", "knowledge_base": "", "results": []}
+        self.search_error: Exception | None = None
+        self.scan_job: dict[str, Any] = {"status": "idle"}
+        self.calls: list[tuple[str, str, dict, Any]] = []
+        self.opened: list[str] = []
+        self.owners: list[dict[str, Any]] = []
+        self.running = True  # False after /api/rag/shutdown: every request is refused
+        self.pid = 4242  # a restarted daemon is a new process: give it a new pid
+        self.transport = httpx.MockTransport(self.handle)
+
+    # --- convenience ------------------------------------------------------------------
+    def add_base(self, name: str, path: str, base_id: str | None = None, active: bool = True) -> dict[str, Any]:
+        base = {"id": base_id or uuid.uuid4().hex, "name": name, "path": path, "active": active,
+                "legacy_index": False, "exists": True, "cloud_provider": None, "warnings": [],
+                "documents": 0, "chunks": 0}
+        self.bases.append(base)
+        self.selected = self.selected or base["id"]
+        return base
+
+    @property
+    def search_calls(self) -> list[dict[str, Any]]:
+        return [body for method, path, _params, body in self.calls if path == "/api/rag/search"]
+
+    # --- HTTP -------------------------------------------------------------------------
+    @staticmethod
+    def _error(status: int, exc: Exception) -> httpx.Response:
+        return httpx.Response(status, json={"detail": str(exc)}, headers={"X-Rag-Error": type(exc).__name__})
+
+    def _base(self, base_id: str | None) -> dict[str, Any] | None:
+        key = base_id or self.selected
+        return next((base for base in self.bases if base["id"] == key), None)
+
+    def _view(self, base: dict[str, Any]) -> dict[str, Any]:
+        documents = self.documents.get(base["id"], [])
+        return {**base, "selected": base["id"] == self.selected, "documents": len(documents),
+                "chunks": sum(item.get("chunks", 0) for item in documents)}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = unquote(request.url.path)
+        params = dict(request.url.params)
+        body = json.loads(request.content) if request.content else None
+        if not self.running:
+            raise httpx.ConnectError("connection refused (fake daemon stopped)", request=request)
+        self.calls.append((request.method, path, params, body))
+        method = request.method
+
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "name": "fake", "version": "test", "pid": self.pid,
+                                             "instance_id": "fake-instance", "home": "fake-home",
+                                             "owners": self.owners})
+        if path == "/api/rag/shutdown":
+            self.running = False
+            return httpx.Response(200, json={"stopping": True, "pid": self.pid})
+        if path == "/api/rag/owner" and method == "POST":
+            self.owners = [owner for owner in self.owners if owner["pid"] != body["pid"]] + [body]
+            return httpx.Response(200, json={"owners": self.owners, "grace_seconds": body.get("grace_seconds")})
+        if path == "/api/rag/bases" and method == "GET":
+            return httpx.Response(200, json={"bases": [self._view(base) for base in self.bases]})
+        if path == "/api/rag/bases" and method == "POST":
+            if not str(body.get("name", "")).strip():
+                return self._error(400, ValueError("A knowledge-source name is required."))
+            base = self.add_base(body["name"], body["path"])
+            self.selected = base["id"]
+            return httpx.Response(200, json=self._view(base))
+        if path == "/api/rag/selected":
+            if not self.selected:
+                return self._error(404, ValueError("No knowledge source exists. Add a named source first."))
+            return httpx.Response(200, json={"base_id": self.selected})
+        if path.startswith("/api/rag/bases/"):
+            parts = path.split("/")
+            base = self._base(parts[4])
+            if base is None:
+                return self._error(404, ValueError(f"Unknown knowledge base: {parts[4]}"))
+            action = parts[5] if len(parts) > 5 else ""
+            if method == "PUT" and not action:
+                base["name"] = body["name"]
+                return httpx.Response(200, json=self._view(base))
+            if method == "DELETE":
+                self.bases.remove(base)
+                if self.selected == base["id"]:
+                    self.selected = self.bases[0]["id"] if self.bases else None
+                return httpx.Response(200, json={**base, "deleted": True, "folder_deleted": False})
+            if action == "open-folder":
+                self.opened.append(base["path"])
+                return httpx.Response(200, json={"opened": True, "path": base["path"]})
+            if action == "select":
+                self.selected = base["id"]
+                return httpx.Response(200, json=self._view(base))
+        if path == "/api/rag/search":
+            if self.search_error is not None:
+                status = 400 if isinstance(self.search_error, ValueError) else 502
+                return self._error(status, self.search_error)
+            if not 1 <= int(body.get("top_k", 5)) <= 20:
+                return self._error(400, ValueError("top_k must be between 1 and 20."))
+            return httpx.Response(200, json=self.search_result)
+        if path == "/api/rag/documents/list":
+            base = self._base(params.get("base_id"))
+            if base is None:
+                return self._error(404, ValueError(f"Unknown knowledge base: {params.get('base_id')}"))
+            return httpx.Response(200, json={"documents": self.documents.get(base["id"], [])})
+        if path == "/api/rag/documents/read":
+            base = self._base(params.get("base_id"))
+            key = (base["id"] if base else "", params.get("path", ""))
+            if key not in self.chunks:
+                return self._error(404, FileNotFoundError(f"Knowledge-base document is not indexed: {key[1]}"))
+            return httpx.Response(200, json={"path": key[1], "chunks": len(self.chunks[key]),
+                                             "chunks_data": self.chunks[key]})
+        if path == "/api/rag/documents" and method == "POST":
+            return httpx.Response(200, json={"path": f"manual:{body['title']}", "status": "indexed", "chunks": 1})
+        if path == "/api/rag/scan":
+            return httpx.Response(200, json=self.scan_job)
+        if path == "/api/rag/reindex":
+            self.scan_job = {"status": "queued", "base_id": params.get("base_id") or self.selected}
+            return httpx.Response(200, json=self.scan_job)
+        return httpx.Response(404, json={"detail": f"Fake RAG daemon has no route {method} {path}"})
+
+
+def install() -> FakeRagDaemon:
+    """Point Novous's RAG doorway at a fresh fake daemon (and remember it as CURRENT)."""
+    global CURRENT
+    from ragMemory import interface_ragMemory
+
+    CURRENT = FakeRagDaemon()
+    interface_ragMemory.configure(url=URL, transport=CURRENT.transport)
+    _reset_lifecycle(interface_ragMemory)
+    return CURRENT
+
+
+def uninstall() -> None:
+    global CURRENT
+    from ragMemory import interface_ragMemory
+
+    interface_ragMemory.configure(None)
+    _reset_lifecycle(interface_ragMemory)
+    CURRENT = None
+
+
+def _reset_lifecycle(module) -> None:
+    module._user_stopped = False
+    module._stopping_pids.clear()
+    module._learned_instance.clear()
+
 ```
 
 ## `tests/test_agents_and_squads.py`
@@ -47128,7 +47539,7 @@ import yaml
 
 from orchestration.logic_orchestration import pipeline_registry, subagent_runner
 from orchestration.schemas_orchestration import OrchestrationRequest
-from ragMemory.logic_ragMemory import rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -47237,17 +47648,14 @@ def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, mon
 
     fake_chat.calls = 0
 
-    with patch.object(
-        rag_memory, "search_knowledge_base",
-        return_value={
-            "knowledge_base_id": "branch-1",
-            "knowledge_base": "Test branch",
-            "results": retrieval_payload["results"],
-        },
-    ) as search, patch.object(
-        rag_config, "selected_knowledge_base_id",
-        return_value="branch-1",
-    ), patch(
+    fake_rag = rag_fake_daemon.CURRENT
+    fake_rag.add_base("Test branch", "C:/test-branch", base_id="branch-1")
+    fake_rag.search_result = {
+        "knowledge_base_id": "branch-1",
+        "knowledge_base": "Test branch",
+        "results": retrieval_payload["results"],
+    }
+    with patch(
         "core_engine.logic_core_engine.ollama.chat",
         side_effect=fake_chat,
     ) as chat:
@@ -47263,7 +47671,9 @@ def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, mon
             chat_service.reset_session("test-rag-presenter-delegation")
 
     assert answer["reply"] == "The source says relevant evidence."
-    search.assert_called_once_with("What does the source say?", 5, "", "branch-1")
+    assert fake_rag.search_calls == [
+        {"query": "What does the source say?", "top_k": 5, "document_path": "", "base_id": "branch-1"}
+    ]
     assert chat.call_count == 2
     assert [event["tool"] for event in answer["tool_events"]] == [
         "call_subagent",
@@ -47516,7 +47926,7 @@ from orchestration.logic_orchestration import (
     telemetry_bus,
 )
 from orchestration.schemas_orchestration import OrchestrationRequest
-from ragMemory.logic_ragMemory import rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 
 
@@ -47822,9 +48232,10 @@ def test_rag_worker_reports_safe_scratchpad_handoff(tmp_path, monkeypatch):
         "results": [{"path": "notes.md", "content": "private evidence", "score": 0.9}],
     }
 
-    with patch.object(rag_memory, "search_knowledge_base", return_value=result_payload), \
-            patch.object(rag_config, "selected_knowledge_base_id", return_value="branch-1"), \
-            telemetry_bus.agent_context(trace_id, "rag-retriever"):
+    fake_rag = rag_fake_daemon.CURRENT
+    fake_rag.add_base("Test branch", "C:/test-branch", base_id="branch-1")
+    fake_rag.search_result = result_payload
+    with telemetry_bus.agent_context(trace_id, "rag-retriever"):
         rag_retriever.run("private query", {})
 
     handoff = next(
@@ -49407,7 +49818,7 @@ from fastapi.testclient import TestClient
 
 from core_engine.logic_core_engine import Agent, tool_catalog
 from core_engine.schemas_core_engine import AgentProfile
-from ragMemory.logic_ragMemory import document_scanner, rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 from server import app
 from editor.logic_editor import editor_files
@@ -49821,50 +50232,51 @@ class TestToolsInterface(unittest.TestCase):
         self.assertEqual(resp.json()["status"], "healthy")
 
     def test_rag_branch_rename_and_delete_routes(self):
+        """Novous proxies /api/rag/* to the RAG-Memory daemon (a fake one here)."""
         client = TestClient(app)
+        fake = rag_fake_daemon.CURRENT
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         (folder / "keep.txt").write_text("Keep user files.", encoding="utf-8")
-        config_path = folder / "rag_config.json"
-        index_dir = folder / "indexes"
-        with patch.object(rag_config, "CONFIG_PATH", config_path), \
-                patch.object(rag_config, "DATA_DIR", index_dir), \
-                patch.object(document_scanner, "_job", {"status": "idle"}):
-            base = rag_memory.add_rag_base("Original branch", str(folder))
-            renamed = client.put(
-                f"/api/rag/bases/{base['id']}",
-                json={"name": "Renamed branch"},
-            )
-            self.assertEqual(renamed.status_code, 200, renamed.text)
-            self.assertEqual(renamed.json()["name"], "Renamed branch")
+        created = client.post("/api/rag/bases", json={"name": "Original branch", "path": str(folder)})
+        self.assertEqual(created.status_code, 200, created.text)
+        base = created.json()
+        renamed = client.put(
+            f"/api/rag/bases/{base['id']}",
+            json={"name": "Renamed branch"},
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["name"], "Renamed branch")
 
-            deleted = client.delete(f"/api/rag/bases/{base['id']}")
-            self.assertEqual(deleted.status_code, 200, deleted.text)
-            self.assertEqual(deleted.json()["name"], "Renamed branch")
-            self.assertFalse(deleted.json()["folder_deleted"])
-            self.assertEqual((folder / "keep.txt").read_text(encoding="utf-8"), "Keep user files.")
-            self.assertEqual(rag_memory.list_rag_bases(), [])
+        deleted = client.delete(f"/api/rag/bases/{base['id']}")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["name"], "Renamed branch")
+        self.assertFalse(deleted.json()["folder_deleted"])
+        self.assertEqual((folder / "keep.txt").read_text(encoding="utf-8"), "Keep user files.")
+        self.assertEqual(fake.bases, [])
+        self.assertEqual(client.get("/api/rag/bases").json(), {"bases": []})
 
-    @unittest.skipUnless(os.name == "nt", "Opening folders uses os.startfile, which exists only on Windows.")
     def test_open_rag_branch_folder_route(self):
         client = TestClient(app)
+        fake = rag_fake_daemon.CURRENT
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
-        config_path = folder / "rag_config.json"
-        index_dir = folder / "indexes"
-        with patch.object(rag_config, "CONFIG_PATH", config_path), \
-                patch.object(rag_config, "DATA_DIR", index_dir), \
-                patch.object(document_scanner, "_job", {"status": "idle"}):
-            base = rag_memory.add_rag_base("Local branch", str(folder))
-            with patch("ragMemory.logic_ragMemory.os.startfile", create=True) as open_folder:
-                response = client.post(f"/api/rag/bases/{base['id']}/open-folder")
+        base = fake.add_base("Local branch", str(folder.resolve()))
+        response = client.post(f"/api/rag/bases/{base['id']}/open-folder")
 
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json(), {"opened": True, "path": str(folder.resolve())})
-            open_folder.assert_called_once_with(str(folder.resolve()))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"opened": True, "path": str(folder.resolve())})
+        self.assertEqual(fake.opened, [str(folder.resolve())])
 
-            missing = client.post("/api/rag/bases/unknown/open-folder")
-            self.assertEqual(missing.status_code, 404)
+        missing = client.post("/api/rag/bases/unknown/open-folder")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.headers["X-Rag-Error"], "ValueError")
+
+    def test_rag_connection_route_reports_the_target(self):
+        response = TestClient(app).get("/api/rag/connection")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["connected"])
+        self.assertEqual(response.json()["mcp_url"], f"{rag_fake_daemon.URL}/mcp")
 
     def test_registered_tool_library_shows_only_tools_package_functions(self):
         client = TestClient(app)
@@ -50516,6 +50928,166 @@ def test_legacy_subagent_paths_are_merged_once(roots, tmp_path):
     assert json.loads((library / "library_paths.json").read_text(encoding="utf-8")) == {
         "paths": [{"path": str(extra_yaml), "name": "Workers"}]}
     assert agent_library.find_subagent_file("far-worker") is not None
+
+```
+
+## `tests/test_mcp_servers.py`
+```python
+"""MCP client hub: discovery, schema-to-signature, coercion, envelopes, catalog sync, routes.
+
+A tiny FastMCP server (written to a temp folder, run over stdio) stands in for a real
+application; nothing here touches the user's MCP servers or RAG data.
+"""
+
+import inspect
+import json
+import sys
+import textwrap
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core_engine.logic_core_engine import tool_catalog
+from mcpServers.logic_mcpServers import McpConfigStore, McpHub, mcp_hub
+
+TINY_SERVER = textwrap.dedent('''
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("tiny")
+
+    @mcp.tool()
+    def add(a: int, b: int, note: str = "") -> int:
+        """Add two integers."""
+        return a + b
+
+    @mcp.tool()
+    def describe(text: str, shout: bool = False) -> str:
+        """Return a JSON description of the text."""
+        import json
+        return json.dumps({"text": text.upper() if shout else text, "length": len(text)})
+
+    @mcp.tool()
+    def explode() -> str:
+        """Always fails."""
+        raise ValueError("boom")
+
+    if __name__ == "__main__":
+        mcp.run()
+''')
+
+
+@pytest.fixture
+def tiny_server(tmp_path):
+    script = tmp_path / "tiny_server.py"
+    script.write_text(TINY_SERVER, encoding="utf-8")
+    return {"id": "tiny", "name": "Tiny", "transport": "stdio", "command": sys.executable,
+            "args": [str(script)], "tool_prefix": "tiny", "timeout_seconds": 30}
+
+
+@pytest.fixture
+def hub(tmp_path, tiny_server):
+    store = McpConfigStore(tmp_path / "servers.json", tmp_path / "none.json")
+    store.add(tiny_server)
+    hub = McpHub(store)
+    yield hub
+    hub.shutdown()
+
+
+def test_config_store_validates_and_persists(tmp_path):
+    store = McpConfigStore(tmp_path / "servers.json", tmp_path / "none.json")
+    with pytest.raises(ValueError, match="url"):
+        store.add({"name": "Bad", "transport": "streamable_http", "url": "localhost"})
+    with pytest.raises(ValueError, match="transport"):
+        store.add({"name": "Bad", "transport": "carrier-pigeon"})
+    server = store.add({"name": "My App", "url": "http://127.0.0.1:9/mcp"})
+    assert (server["id"], server["transport"], server["tool_prefix"]) == ("my-app", "streamable_http", "my_app")
+    with pytest.raises(ValueError, match="already exists"):
+        store.add({"name": "My App", "url": "http://127.0.0.1:9/mcp"})
+    assert store.update("my-app", {"enabled": False})["enabled"] is False
+    assert [item["id"] for item in McpConfigStore(store.path, store.example).load()] == ["my-app"]
+    store.remove("my-app")
+    assert store.load() == []
+
+
+def test_discovers_tools_and_calls_them_with_coerced_arguments(hub):
+    status = hub.refresh()
+    assert status[0]["state"] == "connected", status
+    tools = {tool["name"]: tool for tool in hub.tools()}
+    assert set(tools) == {"add", "describe", "explode"}
+    assert tools["add"]["catalog_name"] == "tiny_add"
+
+    add = hub.tool_function(tools["add"])
+    assert str(inspect.signature(add)) == "(a, b, note='')"
+    assert add is hub.tool_function(tools["add"])  # stable object for the catalog
+    envelope = json.loads(add(a="2", b="3"))  # models send strings
+    assert envelope["ok"] is True and envelope["result"] == 5
+    assert (envelope["server"], envelope["tool"]) == ("tiny", "add")
+
+    describe = hub.tool_function(tools["describe"])
+    assert json.loads(describe(text="hi", shout="true"))["result"] == {"text": "HI", "length": 2}
+
+
+def test_failures_return_an_error_envelope_and_raise_for_agents(hub):
+    hub.refresh()
+    envelope = hub.call_tool("tiny", "explode")
+    assert envelope["ok"] is False and "boom" in envelope["error"]
+    explode = hub.tool_function(next(tool for tool in hub.tools() if tool["name"] == "explode"))
+    with pytest.raises(RuntimeError, match="boom"):
+        explode()
+    unknown = hub.call_tool("nope", "x")
+    assert (unknown["ok"], unknown["server"], unknown["error"]) == (False, "nope", "No MCP server 'nope'.")
+
+
+def test_unreachable_server_is_reported_without_blocking(tmp_path):
+    store = McpConfigStore(tmp_path / "servers.json", tmp_path / "none.json")
+    store.add({"id": "down", "name": "Down", "url": "http://127.0.0.1:9/mcp", "connect_timeout_seconds": 3})
+    hub = McpHub(store)
+    try:
+        status = hub.refresh()
+        assert status[0]["state"] == "error" and status[0]["error"]
+        assert hub.tools() == []
+        assert hub.call_tool("down", "anything")["ok"] is False
+    finally:
+        hub.shutdown()
+
+
+def test_catalog_gains_and_drops_mcp_tools(tiny_server):
+    mcp_hub.store.add(tiny_server)
+    try:
+        mcp_hub.refresh()
+        tool_catalog.load_tools()
+        meta = tool_catalog.registry["tiny_add"]
+        assert meta["provider"] == "mcp:tiny"
+        assert tool_catalog.tool_parameters("tiny_add")[0]["name"] == "a"
+        mcp_hub.store.update("tiny", {"enabled": False})
+        mcp_hub.refresh()
+        tool_catalog.load_tools()
+        assert "tiny_add" not in tool_catalog.registry
+        assert "calculator" in tool_catalog.registry  # built-ins untouched
+    finally:
+        mcp_hub.shutdown()
+        mcp_hub.connections.clear()
+
+
+def test_routes_add_list_and_call(tiny_server):
+    from server import app
+
+    client = TestClient(app)
+    try:
+        added = client.post("/api/mcp/servers", json=tiny_server)
+        assert added.status_code == 200, added.text
+        assert added.json()["servers"][0]["state"] == "connected"
+        tools = client.get("/api/mcp/tools", params={"server_id": "tiny"}).json()["tools"]
+        assert {tool["catalog_name"] for tool in tools} == {"tiny_add", "tiny_describe", "tiny_explode"}
+        called = client.post("/api/mcp/servers/tiny/tools/add/call", json={"arguments": {"a": 4, "b": 5}})
+        assert called.json()["result"] == 9
+        disabled = client.post("/api/mcp/servers/tiny/disable").json()["servers"][0]
+        assert disabled["state"] == "disabled"
+        assert client.delete("/api/mcp/servers/tiny").status_code == 200
+        assert client.get("/api/mcp/servers").json()["servers"] == []
+    finally:
+        mcp_hub.shutdown()
+        mcp_hub.connections.clear()
 
 ```
 
@@ -51931,39 +52503,35 @@ import unittest
 from unittest.mock import patch
 
 from core_engine.logic_core_engine import tool_catalog
-from ragMemory import logic_ragMemory
-from ragMemory.logic_ragMemory import rag_config, rag_memory
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
+from tests import rag_fake_daemon
 from tools import logic_tools
 
 
 class TestKnowledgeSourceTools(unittest.TestCase):
-    def test_search_tool_targets_archived_source_id(self):
-        with patch.object(rag_memory,
-            "search_knowledge_base",
-            return_value={"knowledge_base_id": "archived-id", "results": []},
-        ) as search:
-            result = json.loads(
-                logic_tools.search_knowledge_branch(
-                    "leadership", knowledge_branch_id="archived-id"
-                )
-            )
+    """The knowledge tools reach the RAG-Memory daemon through interface_ragMemory; the
+    autouse fake daemon (tests/rag_fake_daemon.py) stands in for it."""
 
-        search.assert_called_once_with("leadership", 5, "", "archived-id")
+    def setUp(self):
+        self.fake = rag_fake_daemon.CURRENT
+
+    def test_search_tool_targets_archived_source_id(self):
+        self.fake.search_result = {"knowledge_base_id": "archived-id", "results": []}
+        result = json.loads(
+            logic_tools.search_knowledge_branch("leadership", knowledge_branch_id="archived-id")
+        )
+
+        self.assertEqual(
+            self.fake.search_calls,
+            [{"query": "leadership", "top_k": 5, "document_path": "", "base_id": "archived-id"}],
+        )
         self.assertEqual(result["knowledge_base_id"], "archived-id")
 
     def test_knowledge_catalog_uses_branch_names_and_ids(self):
-        saved_branch = {
-            "id": "branch-id",
-            "name": "OLC500 Introduction To Leadership",
-            "active": True,
-            "selected": True,
-            "exists": True,
-            "documents": 4,
-            "chunks": 12,
-        }
-        with patch.object(rag_memory, "list_rag_bases", return_value=[saved_branch]):
-            result = json.loads(logic_tools.get_knowledge_catalog())
+        self.fake.add_base("OLC500 Introduction To Leadership", "C:/olc500", base_id="branch-id")
+        self.fake.documents["branch-id"] = [{"path": f"doc{index}.md", "chunks": 3} for index in range(4)]
+
+        result = json.loads(logic_tools.get_knowledge_catalog())
 
         self.assertEqual(result["title"], "Knowledge TOC")
         self.assertEqual(result["branches"], [{
@@ -51977,28 +52545,24 @@ class TestKnowledgeSourceTools(unittest.TestCase):
         }])
 
     def test_document_read_returns_indexed_text_without_embeddings(self):
-        with patch.object(rag_memory,
-            "get_document",
-            return_value={
-                "path": "manual:Leadership notes",
-                "chunks_data": [
-                    {"content": "First passage", "embedding": [0.1, 0.2]},
-                    {"content": "Second passage", "embedding": [0.3, 0.4]},
-                ],
-            },
-        ) as read_document:
-            result = json.loads(
-                logic_tools.read_knowledge_branch_document(
-                    "manual:Leadership notes", "branch-id"
-                )
-            )
+        self.fake.add_base("Leadership", "C:/leadership", base_id="branch-id")
+        self.fake.chunks[("branch-id", "manual:Leadership notes")] = [
+            {"path": "manual:Leadership notes", "chunk_index": 0, "content": "First passage", "embedding": [0.1, 0.2]},
+            {"path": "manual:Leadership notes", "chunk_index": 1, "content": "Second passage", "embedding": [0.3, 0.4]},
+        ]
 
-        read_document.assert_called_once_with("manual:Leadership notes", "branch-id")
+        result = json.loads(
+            logic_tools.read_knowledge_branch_document("manual:Leadership notes", "branch-id")
+        )
+
+        reads = [params for _method, path, params, _body in self.fake.calls if path == "/api/rag/documents/read"]
+        self.assertEqual((reads[0]["path"], reads[0]["base_id"]), ("manual:Leadership notes", "branch-id"))
         self.assertEqual(result["content"], "First passage\n\nSecond passage")
         self.assertEqual(result["chunks"], 2)
         self.assertNotIn("embedding", result)
 
     def test_rag_retriever_persists_success_nothing_found_and_error(self):
+        self.fake.add_base("Leadership", "C:/leadership", base_id="branch-id")
         cases = [
             (
                 {
@@ -52022,29 +52586,17 @@ class TestKnowledgeSourceTools(unittest.TestCase):
             temp_path = Path(temp_dir)
             with patch.object(scratchpad, "DATA_DIR", temp_path), patch.object(
                 scratchpad, "SCRATCHPAD_PATH", temp_path / "scratchpad.json"
-            ), patch.object(
-                rag_config,
-                "selected_knowledge_base_id",
-                return_value="branch-id",
             ):
                 for search_result, expected_status in cases:
                     with self.subTest(status=expected_status):
                         if isinstance(search_result, Exception):
-                            search_patch = patch.object(rag_memory,
-                                "search_knowledge_base",
-                                side_effect=search_result,
-                            )
+                            self.fake.search_error = search_result
                         else:
-                            search_patch = patch.object(rag_memory,
-                                "search_knowledge_base",
-                                return_value=search_result,
-                            )
-                        with search_patch:
-                            response = json.loads(
-                                logic_tools.call_subagent(
-                                    "rag-retriever", "Find leadership evidence"
-                                )
-                            )
+                            self.fake.search_error = None
+                            self.fake.search_result = search_result
+                        response = json.loads(
+                            logic_tools.call_subagent("rag-retriever", "Find leadership evidence")
+                        )
 
                         latest = scratchpad.read_memory(
                             "latest_subagent_result"
@@ -52053,25 +52605,22 @@ class TestKnowledgeSourceTools(unittest.TestCase):
                         self.assertEqual(latest["status"], expected_status)
                         self.assertEqual(latest["subagent_id"], "rag-retriever")
                         if expected_status == "error":
-                            self.assertIn(
-                                "embedding service unavailable",
-                                latest["payload"]["error"],
+                            # The daemon's exception type survives the trip over HTTP.
+                            self.assertEqual(
+                                latest["payload"]["error"], "RuntimeError: embedding service unavailable"
                             )
+        self.assertTrue(all(call["base_id"] == "branch-id" for call in self.fake.search_calls))
 
-    def test_vector_search_rejects_index_from_another_embedding_size(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
-            service = logic_ragMemory.create_rag_memory(temp_dir)
-            branch = service.add_rag_base("Leadership", temp_dir)
-            with patch.object(
-                logic_ragMemory.ollama, "embed",
-                return_value={"embeddings": [[1.0, 0.0, 0.0]]},
-            ):
-                service.add_text_document("notes", "Compatible evidence", branch["id"])
-            with patch.object(
-                logic_ragMemory.ollama, "embed",
-                return_value={"embeddings": [[1.0, 0.0]]},
-            ), self.assertRaisesRegex(RuntimeError, "reindex"):
-                service.search_knowledge_base("leadership")
+    def test_rag_errors_keep_their_in_process_exception_types(self):
+        from ragMemory import interface_ragMemory as rag
+
+        self.fake.add_base("Leadership", "C:/leadership", base_id="branch-id")
+        with self.assertRaisesRegex(FileNotFoundError, "not indexed: nope"):
+            rag.read_document("nope", "branch-id")
+        with self.assertRaisesRegex(ValueError, "top_k"):
+            rag.search_knowledge("leadership", 99)
+        with self.assertRaisesRegex(ValueError, "Unknown knowledge base"):
+            rag.list_documents("missing-id")
 
     def test_scratchpad_rejects_unsupported_subagent_status(self):
         with self.assertRaisesRegex(ValueError, "Sub-agent status"):
@@ -52100,16 +52649,15 @@ class TestKnowledgeSourceTools(unittest.TestCase):
 
     def test_rag_agent_tool_accepts_archived_source_id(self):
         tool_catalog.load_tools()
-        with patch.object(
-            rag_memory,
-            "search_knowledge_base",
-            return_value={"knowledge_base_id": "archived-id", "results": []},
-        ) as search:
-            tool_catalog.registry["rag_agent_tool"]["function"](
-                query="leadership", top_k=3, knowledge_base_id="archived-id"
-            )
+        self.fake.search_result = {"knowledge_base_id": "archived-id", "results": []}
+        tool_catalog.registry["rag_agent_tool"]["function"](
+            query="leadership", top_k=3, knowledge_base_id="archived-id"
+        )
 
-        search.assert_called_once_with("leadership", 3, "", "archived-id")
+        self.assertEqual(
+            self.fake.search_calls,
+            [{"query": "leadership", "top_k": 3, "document_path": "", "base_id": "archived-id"}],
+        )
 
 
 if __name__ == "__main__":
@@ -52264,25 +52812,16 @@ class TestModelProfileRoutes(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-# --- Consolidated from test_rag_and_scratchpad_memory.py ---
+# --- Consolidated from test_rag_and_scratchpad_memory.py (scratchpad part) ---
+# The RAG engine tests moved with the engine to the RAG-Memory application (C:\\Rag-memory\\tests).
 
 import json
-import os
-from contextlib import nullcontext
-import threading
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from ragMemory import logic_ragMemory
-from ragMemory.logic_ragMemory import document_indexer as indexer
-from ragMemory.logic_ragMemory import document_scanner as scanner
-from ragMemory.logic_ragMemory import rag_config, rag_database, rag_memory
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
-
-_chunk_text = indexer._chunk_text
 
 
 class TestAgentMemory(unittest.TestCase):
@@ -52290,44 +52829,13 @@ class TestAgentMemory(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.temp_path = Path(self.temp_dir.name)
-        self.database_patch = patch.object(
-            rag_database, "DATABASE_PATH", self.temp_path / "knowledge.sqlite3"
-        )
-        self.scratchpad_path_patch = patch.object(
-            scratchpad, "SCRATCHPAD_PATH", self.temp_path / "scratchpad.json"
-        )
-        self.scratchpad_dir_patch = patch.object(
-            scratchpad, "DATA_DIR", self.temp_path
-        )
-        self.rag_config_path_patch = patch.object(
-            rag_config, "CONFIG_PATH", self.temp_path / "rag_config.json"
-        )
-        self.rag_data_dir_patch = patch.object(
-            rag_config, "DATA_DIR", self.temp_path / "rag-data"
-        )
-        self.database_patch.start()
-        self.scratchpad_path_patch.start()
-        self.scratchpad_dir_patch.start()
-        self.rag_config_path_patch.start()
-        self.rag_data_dir_patch.start()
-        self.addCleanup(self.database_patch.stop)
-        self.addCleanup(self.scratchpad_path_patch.stop)
-        self.addCleanup(self.scratchpad_dir_patch.stop)
-        self.addCleanup(self.rag_config_path_patch.stop)
-        self.addCleanup(self.rag_data_dir_patch.stop)
-        rag_database.initialize()
-        knowledge_folder = self.temp_path / "knowledge"
-        knowledge_folder.mkdir()
-        rag_config._write_config({
-            "knowledge_bases": [{
-                "id": "test",
-                "name": "Test Knowledge",
-                "path": str(knowledge_folder),
-                "active": True,
-                "legacy_index": True,
-            }],
-            "selected_knowledge_base": "test",
-        })
+        for attribute, value in (
+            ("SCRATCHPAD_PATH", self.temp_path / "scratchpad.json"),
+            ("DATA_DIR", self.temp_path),
+        ):
+            patcher = patch.object(scratchpad, attribute, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_scratchpad_stores_latest_read_and_map(self):
         read = scratchpad.store_read("notes.txt", "remember this", "summarize")
@@ -52426,857 +52934,258 @@ class TestAgentMemory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No saved item matches"):
             scratchpad.recall(item="missing.txt")
 
-    def test_document_crud_and_semantic_search(self):
-        rag_database.replace_document(
-            "workspace/Knowledge Base/guide.md",
-            1,
-            12,
-            "2025-01-01T00:00:00+00:00",
-            [
-                ("cats and kittens", [1.0, 0.0]),
-                ("space and planets", [0.0, 1.0]),
-            ],
-        )
-        with patch("ragMemory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.9, 0.1]]}):
-            result = rag_memory.search_knowledge_base("cats", top_k=1)
-
-        self.assertEqual(result["results"][0]["content"], "cats and kittens")
-        self.assertEqual(rag_memory.list_documents()[0]["chunks"], 2)
-        self.assertTrue(rag_memory.delete_document("workspace/Knowledge Base/guide.md")["deleted"])
-        self.assertEqual(rag_memory.list_documents(), [])
-
-    def test_stale_document_cleanup_normalizes_path_separators(self):
-        rag_database.replace_document(
-            "workspace\\Knowledge Base\\keep.md", 1, 1, "now", []
-        )
-        rag_database.replace_document(
-            "workspace/Knowledge Base/remove.md", 1, 1, "now", []
-        )
-
-        removed = rag_database.delete_documents_under(
-            "workspace/Knowledge Base",
-            {"workspace/Knowledge Base/keep.md"},
-        )
-
-        self.assertEqual(removed, ["workspace/Knowledge Base/remove.md"])
-        self.assertEqual(
-            [item["path"] for item in rag_database.list_documents()],
-            ["workspace\\Knowledge Base\\keep.md"],
-        )
-
-    def test_chunking_preserves_text_and_bounds_chunk_size(self):
-        text = ("line of knowledge\n\n" * 120).strip()
-
-        chunks = _chunk_text(text)
-
-        self.assertGreater(len(chunks), 1)
-        self.assertTrue(all(len(chunk) <= 1400 for chunk in chunks))
-        self.assertTrue(all(chunk in text for chunk in chunks))
-
-    def test_configured_folder_is_scanned_and_root_change_purges_old_entries(self):
-
-        first = self.temp_path / "first"
-        second = self.temp_path / "second"
-        first.mkdir()
-        second.mkdir()
-        (first / "a.md").write_text("alpha", encoding="utf-8")
-        (second / "b.md").write_text("beta", encoding="utf-8")
-        embed = {"embeddings": [[0.1, 0.2]]}
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "rag_config.json"), \
-                patch("ragMemory.logic_ragMemory.ollama.embed", return_value=embed):
-            self.assertEqual(
-                rag_memory.set_rag_folder(str(first))["path"], str(first.resolve())
-            )
-            result = indexer.scan_knowledge_base()
-            self.assertEqual(result["indexed"], 1)
-            self.assertEqual(
-                [d["path"] for d in rag_memory.list_documents()],
-                [(first / "a.md").resolve().as_posix()],
-            )
-
-            rag_memory.set_rag_folder(str(second))
-            result = indexer.scan_knowledge_base()
-            self.assertEqual(len(result["removed"]), 1)
-            self.assertEqual(
-                [d["path"] for d in rag_memory.list_documents()],
-                [(second / "b.md").resolve().as_posix()],
-            )
-
-            cleared = rag_memory.clear_rag_index()
-            self.assertEqual(cleared["removed"], 1)
-            self.assertEqual(cleared["documents"], 0)
-
-    def test_manual_text_is_added_listed_and_deleted(self):
-        with patch("ragMemory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.1, 0.2]]}):
-            result = rag_memory.add_text_document("  My   note ", "some knowledge")
-        self.assertEqual(result["path"], "manual:My note")
-        overview = rag_memory.get_rag_overview()
-        self.assertEqual(overview["types"], {"manual": 1})
-        self.assertEqual(overview["files"][0]["chunks"], 1)
-        with self.assertRaises(ValueError):
-            rag_memory.add_text_document("", "text")
-        with self.assertRaises(ValueError):
-            rag_memory.add_text_document("title", "   ")
-        rag_memory.delete_document("manual:My note")
-        self.assertEqual(rag_memory.get_rag_overview()["documents"], 0)
-
-    def test_invalid_rag_folder_is_rejected_without_default_folder(self):
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "rag_config.json"):
-            with self.assertRaises(ValueError):
-                rag_memory.set_rag_folder(str(self.temp_path / "missing"))
-            with self.assertRaises(ValueError):
-                rag_memory.set_rag_folder("relative/path")
-            with self.assertRaisesRegex(ValueError, "required"):
-                rag_memory.set_rag_folder("")
-
-    def test_scanner_warns_and_retries_when_configured_folder_is_missing(self):
-        stop_event = Mock()
-        stop_event.is_set.side_effect = [False, True]
-
-        with patch.object(
-            scanner, "get_scan_job", return_value={"status": "idle"},
-        ), patch.object(
-            scanner, "start_scan_job",
-            side_effect=FileNotFoundError("The RAG folder does not exist: missing"),
-        ), patch.object(indexer, "stop_event", stop_event), \
-                patch.object(logic_ragMemory.LOGGER, "warning") as warning, \
-                patch.object(logic_ragMemory.LOGGER, "exception") as exception:
-            scanner._scanner_loop()
-
-        warning.assert_called_once()
-        self.assertIn("Check the configured path", warning.call_args.args[0])
-        self.assertEqual(
-            str(warning.call_args.args[1]),
-            "The RAG folder does not exist: missing",
-        )
-        stop_event.wait.assert_called_once_with(scanner.SCAN_INTERVAL_SECONDS)
-        exception.assert_not_called()
-
-    def test_named_knowledge_bases_keep_indexes_and_archived_records_separate(self):
-        first_folder = self.temp_path / "first"
-        second_folder = self.temp_path / "second"
-        first_folder.mkdir()
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "rag_config.json"), \
-                patch.object(rag_config, "DATA_DIR", self.temp_path / "rag-data"), \
-                patch.object(scanner, "JOB_PATH", self.temp_path / "missing-folder-job.json"), \
-                patch.object(scanner, "_job", {"status": "idle"}), \
-                patch("ragMemory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.1, 0.2]]}), \
-                patch("ragMemory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.1, 0.2]]}):
-            first = rag_memory.add_rag_base("Business Decisions", str(first_folder))
-            second = rag_memory.add_rag_base("Marketing", str(second_folder))
-            rag_memory.add_text_document("Decision notes", "business knowledge", first["id"])
-            rag_memory.add_text_document("Campaign notes", "marketing knowledge", second["id"])
-
-            self.assertEqual(rag_memory.list_documents(first["id"])[0]["path"], "manual:Decision notes")
-            self.assertEqual(rag_memory.list_documents(second["id"])[0]["path"], "manual:Campaign notes")
-            self.assertEqual(rag_memory.get_rag_status(second["id"])["name"], "Marketing")
-            self.assertFalse(second["exists"])
-            self.assertEqual(
-                rag_memory.search_knowledge_base("marketing", top_k=1)["results"][0]["content"],
-                "marketing knowledge",
-            )
-            first_results = rag_memory.search_knowledge_base(
-                "decision", top_k=1, base_id=first["id"]
-            )["results"]
-            self.assertEqual(first_results[0]["content"], "business knowledge")
-            self.assertEqual(rag_memory.clear_rag_index(second["id"])["removed"], 1)
-            self.assertEqual(len(rag_memory.list_documents(first["id"])), 1)
-            self.assertEqual(rag_memory.list_documents(second["id"]), [])
-            with self.assertRaises(FileNotFoundError):
-                rag_memory.start_rag_scan(second["id"])
-            self.assertEqual(rag_memory.get_rag_scan_job()["status"], "unavailable")
-
-            rag_memory.archive_rag_base(first["id"])
-            archived = next(
-                item for item in rag_memory.list_rag_bases()
-                if item["id"] == first["id"]
-            )
-            self.assertFalse(archived["active"])
-            self.assertEqual(archived["path"], str(first_folder.resolve()))
-            self.assertEqual(archived["documents"], 1)
-            archived_results = rag_memory.search_knowledge_base(
-                "decision", top_k=1, base_id=first["id"]
-            )
-            self.assertEqual(archived_results["knowledge_base_id"], first["id"])
-            self.assertEqual(
-                archived_results["results"][0]["content"],
-                "business knowledge",
-            )
-
-    def test_default_configuration_migrates_to_a_named_legacy_branch(self):
-        folder = self.temp_path / "OLC500"
-        folder.mkdir()
-        rag_config._write_config({
-            "knowledge_base_path": str(folder),
-            "knowledge_bases": [
-                {
-                    "id": "default",
-                    "name": "Default Knowledge Base",
-                    "path": str(folder),
-                    "active": True,
-                    "legacy_index": True,
-                },
-                {
-                    "id": "named",
-                    "name": "OLC500",
-                    "path": str(folder),
-                    "active": True,
-                    "legacy_index": False,
-                },
-            ],
-            "selected_knowledge_base": "named",
-        })
-
-        bases = rag_config.list_knowledge_bases()
-        legacy = next(base for base in bases if base["id"] == "default")
-        self.assertEqual(legacy["name"], "OLC500 (legacy index)")
-        self.assertTrue(legacy["legacy_index"])
-        self.assertNotIn("Default Knowledge Base", [base["name"] for base in bases])
-        renamed = rag_config.rename_knowledge_base("default", "Historical OLC500")
-        self.assertEqual(renamed["name"], "Historical OLC500")
-        self.assertEqual(
-            rag_config.get_knowledge_base("default")["name"],
-            "Historical OLC500",
-        )
-        self.assertNotIn("knowledge_base_path", json.loads(
-            rag_config.CONFIG_PATH.read_text(encoding="utf-8")
-        ))
-
-    def test_empty_configuration_has_no_implicit_default_branch(self):
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "empty_config.json"):
-            rag_config._write_config({"knowledge_bases": []})
-            self.assertEqual(rag_config.list_knowledge_bases(), [])
-            with self.assertRaisesRegex(ValueError, "No knowledge source"):
-                rag_config.selected_knowledge_base_id()
-
-    def test_deleting_legacy_branch_removes_its_index_not_folder(self):
-        folder = self.temp_path / "legacy-branch"
-        folder.mkdir()
-        source_file = folder / "keep.txt"
-        source_file.write_text("Keep this source file.", encoding="utf-8")
-        legacy_database = self.temp_path / "legacy-index.sqlite3"
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "legacy_config.json"), \
-                patch.object(rag_database, "DATABASE_PATH", legacy_database), \
-                patch.object(scanner, "_job", {"status": "idle"}):
-            rag_config._write_config({
-                "knowledge_bases": [{
-                    "id": "legacy",
-                    "name": "Legacy source",
-                    "path": str(folder),
-                    "active": True,
-                    "legacy_index": True,
-                }],
-                "selected_knowledge_base": "legacy",
-            })
-            rag_database.initialize()
-            rag_database.replace_document(
-                "manual:notes", 0, 1, "now", [("saved", [0.1, 0.2])]
-            )
-
-            result = rag_memory.delete_rag_base("legacy")
-
-        self.assertEqual(result["documents_removed"], 1)
-        self.assertFalse(legacy_database.exists())
-        self.assertTrue(source_file.exists())
-
-    def test_named_branch_can_be_renamed_and_deleted_without_deleting_folder(self):
-        folder = self.temp_path / "branch-files"
-        folder.mkdir()
-        source_file = folder / "keep.txt"
-        source_file.write_text("Do not delete this file.", encoding="utf-8")
-        with patch("ragMemory.logic_ragMemory.ollama.embed", return_value={"embeddings": [[0.1, 0.2]]}):
-            base = rag_memory.add_rag_base("Course branch", str(folder))
-            rag_memory.add_text_document("notes", "indexed knowledge", base["id"])
-
-        database_file = rag_config.database_path(base["id"])
-        self.assertTrue(database_file.is_file())
-        renamed = rag_memory.rename_rag_base(base["id"], "Leadership course")
-        self.assertEqual(renamed["name"], "Leadership course")
-        self.assertEqual(renamed["path"], str(folder.resolve()))
-        result = rag_memory.delete_rag_base(base["id"])
-
-        self.assertEqual(result["name"], "Leadership course")
-        self.assertEqual(result["documents_removed"], 1)
-        self.assertFalse(result["folder_deleted"])
-        self.assertEqual(source_file.read_text(encoding="utf-8"), "Do not delete this file.")
-        self.assertFalse(database_file.exists())
-        self.assertNotIn(base["id"], {entry["id"] for entry in rag_memory.list_rag_bases()})
-
-    def test_deleting_paused_branch_cancels_scheduled_resume(self):
-        folder = self.temp_path / "paused-branch"
-        folder.mkdir()
-        base = rag_memory.add_rag_base("Paused source", str(folder))
-        job = {
-            "status": "paused",
-            "base_id": base["id"],
-            "resume_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
-        }
-        with patch.object(scanner, "JOB_PATH", self.temp_path / "paused_job.json"), \
-                patch.object(scanner, "_job", job), \
-                patch.object(scanner, "_job_thread", None), \
-                patch.object(scanner, "_stop_requested", threading.Event()), \
-                patch.object(scanner, "_pause_requested", threading.Event()), \
-                patch.object(scanner, "_resume_event", threading.Event()), \
-                patch.object(scanner, "_error_decision_event", threading.Event()):
-            result = rag_memory.delete_rag_base(base["id"])
-
-            self.assertTrue(result["deleted"])
-            self.assertEqual(scanner.get_scan_job()["status"], "stopped")
-            self.assertIsNone(scanner.get_scan_job()["resume_at"])
-            self.assertNotIn(base["id"], scanner.get_scan_job()["stopped_base_ids"])
-
-    def test_scan_error_choice_can_skip_one_file_or_skip_all(self):
-        folder = self.temp_path / "error-policy"
-        folder.mkdir()
-        (folder / "first.md").write_text("first", encoding="utf-8")
-        (folder / "second.md").write_text("second", encoding="utf-8")
-        decisions = iter(["skip", "skip_all"])
-        with patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(indexer, "index_file", side_effect=ValueError("parse failed")):
-            result = indexer._scan_knowledge_base(
-                False,
-                "test",
-                None,
-                None,
-                lambda path, error: next(decisions),
-            )
-
-        self.assertEqual(result["errors"], [])
-        self.assertEqual(len(result["skipped"]), 2)
-        self.assertTrue(all(item["status"] == "skipped" for item in result["skipped"]))
-
-    def test_scan_error_can_retry_same_file(self):
-        folder = self.temp_path / "retry-error"
-        folder.mkdir()
-        (folder / "retry.md").write_text("retry", encoding="utf-8")
-        decisions = iter(["retry"])
-        with patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(
-                    indexer,
-                    "index_file",
-                    side_effect=[ValueError("temporary failure"), {"status": "indexed"}],
-                ) as index_file:
-            result = indexer._scan_knowledge_base(
-                False,
-                "test",
-                None,
-                None,
-                lambda path, error: next(decisions),
-            )
-
-        self.assertEqual(index_file.call_count, 2)
-        self.assertEqual(result["indexed"], 1)
-        self.assertEqual(result["errors"], [])
-
-    def test_oversized_files_are_skipped_without_asking(self):
-        folder = self.temp_path / "oversized"
-        folder.mkdir()
-        (folder / "big.md").write_text("x" * 20, encoding="utf-8")
-        (folder / "small.md").write_text("small", encoding="utf-8")
-        decider = Mock()
-        with patch.object(indexer, "MAX_DOCUMENT_BYTES", 10), \
-                patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(indexer, "index_file", return_value={"status": "indexed"}) as index_file:
-            result = indexer._scan_knowledge_base(False, "test", None, None, decider)
-
-        decider.assert_not_called()
-        self.assertEqual(index_file.call_count, 1)
-        self.assertEqual(result["discovered"], 1)
-        self.assertEqual([Path(item["path"]).name for item in result["skipped"]], ["big.md"])
-        self.assertIn("indexing limit", result["skipped"][0]["error"])
-
-    def test_google_docs_links_produce_a_warning_not_an_error(self):
-        folder = self.temp_path / "google"
-        folder.mkdir()
-        (folder / "About me.gdoc").write_text('{"doc_id": "abc"}', encoding="utf-8")
-        (folder / "Budget.gsheet").write_text('{"doc_id": "def"}', encoding="utf-8")
-        (folder / "notes.md").write_text("notes", encoding="utf-8")
-        with patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(indexer, "index_file", return_value={"status": "indexed"}) as index_file:
-            result = indexer._scan_knowledge_base(False, "test", None, None, None)
-
-        self.assertEqual(index_file.call_count, 1)
-        self.assertEqual(result["errors"], [])
-        self.assertEqual(result["skipped"], [])
-        [warning] = result["warnings"]
-        self.assertIn("2 Google Docs/Sheets/Slides file(s) cannot be indexed", warning["message"])
-        self.assertIn("File > Download", warning["message"])
-        self.assertEqual(sorted(Path(path).name for path in warning["paths"]), ["About me.gdoc", "Budget.gsheet"])
-        # Saved with the source, so its views show it after other sources are scanned.
-        self.assertEqual(rag_memory.get_rag_status("test")["warnings"], result["warnings"])
-        [base] = rag_memory.list_rag_bases()
-        self.assertEqual(base["warnings"], result["warnings"])
-
-    @unittest.skipUnless(os.name == "nt", "hidden file attributes are Windows-only")
-    def test_hidden_system_files_are_not_indexed(self):
-        import subprocess
-
-        folder = self.temp_path / "hidden"
-        folder.mkdir()
-        (folder / "desktop.ini").write_text("[.ShellClassInfo]", encoding="utf-8")
-        (folder / "notes.md").write_text("notes", encoding="utf-8")
-        subprocess.run(["attrib", "+h", str(folder / "desktop.ini")], check=True)
-        with patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(indexer, "index_file", return_value={"status": "indexed"}) as index_file:
-            result = indexer._scan_knowledge_base(False, "test", None, None, None)
-
-        self.assertEqual(result["discovered"], 1)
-        self.assertEqual(index_file.call_args.args[0].name, "notes.md")
-
-    def test_scan_progress_reports_each_file_phase(self):
-        folder = self.temp_path / "phases"
-        folder.mkdir()
-        (folder / "notes.md").write_text("phase text", encoding="utf-8")
-        updates = []
-        with patch.object(indexer, "knowledge_base_folder", return_value=folder), \
-                patch.object(rag_config, "database_context", return_value=nullcontext()), \
-                patch.object(rag_database, "initialize"), \
-                patch.object(indexer, "_purge_previous_folder", return_value=[]), \
-                patch.object(rag_database, "delete_documents_under", return_value=[]), \
-                patch.object(rag_database, "document_metadata", return_value=None), \
-                patch.object(rag_database, "replace_document"), \
-                patch.object(indexer, "_embed", return_value=[[0.1, 0.2]]):
-            result = indexer._scan_knowledge_base(
-                False, "test", lambda **changes: updates.append(changes), None, None
-            )
-
-        self.assertEqual(result["indexed"], 1)
-        phases = [update["phase"] for update in updates if update.get("phase")]
-        self.assertEqual(phases, ["embedding"])
-        self.assertEqual(updates[-1]["phase"], "")
-
-    def test_scan_error_decision_endpoint_state_can_skip_all(self):
-        decision_event = threading.Event()
-        job = {
-            "status": "awaiting_decision",
-            "error_mode": "ask",
-            "pending_error": {"path": "problem.pdf", "error": "parser failed"},
-        }
-        with patch.object(scanner, "_job", job), \
-                patch.object(scanner, "_error_decision_event", decision_event):
-            updated = scanner.decide_scan_error("skip_all")
-
-        self.assertEqual(updated["status"], "running")
-        self.assertEqual(updated["error_mode"], "skip_all")
-        self.assertTrue(decision_event.is_set())
-        with patch.object(scanner, "_job", {"status": "running"}):
-            with self.assertRaisesRegex(ValueError, "no indexing error"):
-                scanner.decide_scan_error("skip")
-
-    def test_source_names_are_unique_across_archived_branches(self):
-        one = self.temp_path / "one"
-        two = self.temp_path / "two"
-        one.mkdir()
-        two.mkdir()
-        first = rag_config.add_knowledge_base("First", str(one))
-        rag_config.archive_knowledge_base(first["id"])
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            rag_config.add_knowledge_base("First", str(two))
-        with self.assertRaisesRegex(ValueError, "reserved"):
-            rag_config.add_knowledge_base("Default Knowledge Base", str(two))
-
-    def test_scan_job_can_pause_schedule_resume_and_persist_progress(self):
-
-        folder = self.temp_path / "scheduled"
-        folder.mkdir()
-        entered_scan = threading.Event()
-        pause_gate = threading.Event()
-        finished_scan = threading.Event()
-        resume_time = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-
-        def controlled_scan(**kwargs):
-            kwargs["progress"](discovered=2, completed=0, current="first.md")
-            entered_scan.set()
-            pause_gate.wait(2)
-            kwargs["pause_point"]()
-            kwargs["progress"](completed=1, indexed=1, current="")
-            finished_scan.set()
-            return {"errors": [], "removed": []}
-
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "scan_config.json"), \
-                patch.object(scanner, "JOB_PATH", self.temp_path / "rag_scan_job.json"), \
-                patch.object(scanner, "_job", {"status": "idle"}), \
-                patch.object(scanner, "_job_thread", None), \
-                patch.object(indexer, "scan_knowledge_base", side_effect=controlled_scan), \
-                patch.object(rag_config, "DATA_DIR", self.temp_path / "rag-data"):
-            base = rag_config.add_knowledge_base("Scheduled", str(folder))
-            base_id = base["id"]
-            scanner.start_scan_job(base_id)
-            self.assertTrue(entered_scan.wait(2))
-            scanner.pause_scan_job()
-            pause_gate.set()
-            deadline = datetime.now() + timedelta(seconds=2)
-            while scanner.get_scan_job()["status"] != "paused" and datetime.now() < deadline:
-                threading.Event().wait(0.01)
-            self.assertEqual(scanner.get_scan_job()["status"], "paused")
-
-            scanner.schedule_scan_resume(resume_time)
-            saved = json.loads((self.temp_path / "rag_scan_job.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["resume_at"], resume_time)
-            scanner.resume_scan_job()
-            self.assertTrue(finished_scan.wait(2))
-            thread = scanner._job_thread
-            if thread:
-                thread.join(2)
-            self.assertEqual(scanner.get_scan_job()["status"], "completed")
-            self.assertIsNone(scanner.get_scan_job()["resume_at"])
-
-    def test_stopping_scan_wakes_worker_and_blocks_automatic_restarts(self):
-        folder = self.temp_path / "stopping"
-        folder.mkdir()
-        entered_scan = threading.Event()
-        stop_gate = threading.Event()
-
-        def controlled_scan(**kwargs):
-            entered_scan.set()
-            stop_gate.wait(2)
-            kwargs["pause_point"]()
-            self.fail("scan continued after it was stopped")
-
-        with patch.object(rag_config, "CONFIG_PATH", self.temp_path / "stop_config.json"), \
-                patch.object(scanner, "JOB_PATH", self.temp_path / "rag_scan_job.json"), \
-                patch.object(scanner, "_job", {"status": "idle"}), \
-                patch.object(scanner, "_job_thread", None), \
-                patch.object(scanner, "_stop_requested", threading.Event()), \
-                patch.object(scanner, "_pause_requested", threading.Event()), \
-                patch.object(scanner, "_resume_event", threading.Event()), \
-                patch.object(scanner, "_error_decision_event", threading.Event()), \
-                patch.object(indexer, "scan_knowledge_base", side_effect=controlled_scan), \
-                patch.object(rag_config, "DATA_DIR", self.temp_path / "rag-data"), \
-                patch.object(rag_config, "list_knowledge_bases", return_value=[
-                    {"id": "stopping", "active": True}
-                ]):
-            scanner._resume_event.set()
-            base = rag_config.add_knowledge_base("Stopping", str(folder))
-            scanner.start_scan_job(base["id"])
-            self.assertTrue(entered_scan.wait(2))
-            result = scanner.stop_scan_job()
-            stop_gate.set()
-            thread = scanner._job_thread
-            if thread:
-                thread.join(2)
-
-            self.assertEqual(result["status"], "stopping")
-            self.assertEqual(scanner.get_scan_job()["status"], "stopped")
-            self.assertIn(base["id"], scanner.get_scan_job()["stopped_base_ids"])
-            self.assertFalse(thread and thread.is_alive())
-            deleted = rag_memory.delete_rag_base(base["id"])
-            self.assertTrue(deleted["deleted"])
-            self.assertNotIn(base["id"], scanner.get_scan_job()["stopped_base_ids"])
 
 if __name__ == "__main__":
     unittest.main()
 
-# --- Consolidated from test_rag_chroma_store.py ---
+# --- RAG-Memory compatibility layer (ragMemory/interface_ragMemory.py) ---
 
 import json
-import sqlite3
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ragMemory import interface_ragMemory, logic_ragMemory, mcp_ragMemory
+import httpx
+from fastapi.testclient import TestClient
+
+from ragMemory import interface_ragMemory
+from tests import rag_fake_daemon
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def fake_embed(model, input):
-    """Deterministic 3-d vectors: 'alpha' texts point one way, everything else another."""
-    texts = [input] if isinstance(input, str) else input
-    return {"embeddings": [[1.0, 0.0, 0.0] if "alpha" in text else [0.0, 1.0, 0.0] for text in texts]}
-
-
-class TestRagChromaStore(unittest.TestCase):
+class TestRagCompatLayer(unittest.TestCase):
     def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(self.temp_dir.cleanup)
-        self.home = Path(self.temp_dir.name) / "home"
-        self.folder = Path(self.temp_dir.name) / "docs"
-        self.folder.mkdir()
-        embed_patch = patch.object(logic_ragMemory.ollama, "embed", side_effect=fake_embed)
-        embed_patch.start()
-        self.addCleanup(embed_patch.stop)
-        self.service = logic_ragMemory.create_rag_memory(self.home)
+        self.fake = rag_fake_daemon.CURRENT
 
-    def test_index_search_and_delete_round_trip(self):
-        source = self.service.add_rag_base("Docs", str(self.folder))
-        (self.folder / "a.md").write_text("alpha facts", encoding="utf-8")
-        (self.folder / "b.md").write_text("beta facts", encoding="utf-8")
+    def test_functions_keep_their_return_shapes(self):
+        rag = interface_ragMemory
+        source = rag.add_source("Docs", "C:/docs")
+        self.assertEqual(source["name"], "Docs")
+        self.assertEqual(rag.selected_source_id(), source["id"])
+        self.assertEqual([item["id"] for item in rag.list_knowledge_sources()], [source["id"]])
+        self.fake.documents[source["id"]] = [{"path": "a.md", "chunks": 2}]
+        self.assertEqual(rag.list_documents(), [{"path": "a.md", "chunks": 2}])
+        self.assertEqual(rag.add_text("note", "text"), {"path": "manual:note", "status": "indexed", "chunks": 1})
+        self.assertEqual(rag.start_scan(source["id"])["status"], "queued")
+        self.assertEqual(rag.scan_status()["base_id"], source["id"])
 
-        result = self.service.indexer.scan_knowledge_base(base_id=source["id"])
-        self.assertEqual(result["indexed"], 2)
-        self.assertEqual(
-            [item["chunks"] for item in self.service.list_documents(source["id"])], [1, 1]
-        )
+    def test_proxy_forwards_status_body_and_error_type(self):
+        base = self.fake.add_base("Original branch", "C:/branch", base_id="b1")
+        client = TestClient(interface_ragMemory_app())
+        renamed = client.put("/api/rag/bases/b1", json={"name": "Renamed branch"})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["name"], "Renamed branch")
+        missing = client.get("/api/rag/documents/read", params={"path": "nope", "base_id": "b1"})
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.headers["X-Rag-Error"], "FileNotFoundError")
+        deleted = client.delete("/api/rag/bases/b1")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(deleted.json()["folder_deleted"])
+        self.assertEqual(self.fake.bases, [])
+        self.assertEqual(base["name"], "Renamed branch")
 
-        hits = self.service.search_knowledge_base("alpha question", top_k=2, base_id=source["id"])
-        self.assertEqual(Path(hits["results"][0]["path"]).name, "a.md")
-        self.assertAlmostEqual(hits["results"][0]["score"], 1.0, places=5)
-        self.assertEqual(hits["skipped_incompatible_chunks"], 0)
+    def test_proxy_refuses_shutdown(self):
+        client = TestClient(interface_ragMemory_app())
+        self.assertEqual(client.post("/api/rag/shutdown").status_code, 403)
 
-        document = self.service.get_document(hits["results"][0]["path"], source["id"])
-        self.assertEqual(document["chunks_data"][0]["content"], "alpha facts")
-        self.assertEqual(len(document["chunks_data"][0]["embedding"]), 3)
+    def test_unreachable_daemon_gives_clear_errors(self):
+        def refuse(request):
+            raise httpx.ConnectError("connection refused", request=request)
 
-        (self.folder / "a.md").unlink()
-        rescan = self.service.indexer.scan_knowledge_base(base_id=source["id"])
-        self.assertEqual(len(rescan["removed"]), 1)
-        hits = self.service.search_knowledge_base("alpha question", top_k=5, base_id=source["id"])
-        self.assertEqual([Path(hit["path"]).name for hit in hits["results"]], ["b.md"])
+        interface_ragMemory.configure(url="http://rag.down", transport=httpx.MockTransport(refuse))
+        with self.assertRaisesRegex(RuntimeError, "not reachable"):
+            interface_ragMemory.list_knowledge_sources()
+        response = TestClient(interface_ragMemory_app()).get("/api/rag/bases")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("not running", response.json()["detail"])
 
-        cleared = self.service.clear_rag_index(source["id"])
-        self.assertEqual(cleared["removed"], 1)
-        self.assertEqual(cleared["chunks"], 0)
-
-    def test_factory_keeps_all_state_under_its_home(self):
-        source = self.service.add_rag_base("Docs", str(self.folder))
-        self.service.add_text_document("note", "alpha note", source["id"])
-
-        self.assertTrue((self.home / "rag_config.json").is_file())
-        self.assertTrue((self.home / "data" / "rag_indexes" / f"{source['id']}.sqlite3").is_file())
-        self.assertTrue((self.home / "data" / "rag_indexes" / "chroma").is_dir())
-        self.assertNotEqual(self.service.config.CONFIG_PATH, logic_ragMemory.rag_config.CONFIG_PATH)
-
-    def test_deleting_a_source_removes_its_vectors(self):
-        source = self.service.add_rag_base("Docs", str(self.folder))
-        self.service.add_text_document("note", "alpha note", source["id"])
-        self.service.delete_rag_base(source["id"])
-
-        again = self.service.add_rag_base("Docs again", str(self.folder))
-        with self.service.config.database_context(again["id"]):
-            self.assertEqual(self.service.database.list_chunks(), [])
-        self.assertFalse(
-            (self.home / "data" / "rag_indexes" / f"{source['id']}.sqlite3").exists()
-        )
-
-    def test_legacy_json_chunks_migrate_into_chroma_without_embedding(self):
-        source_id = "0123456789abcdef"
-        self.home.mkdir(parents=True)
-        (self.home / "rag_config.json").write_text(json.dumps({
-            "knowledge_bases": [{
-                "id": source_id, "name": "Old", "path": str(self.folder),
-                "active": True, "legacy_index": False,
-            }],
-            "selected_knowledge_base": source_id,
-        }), encoding="utf-8")
-        manifest = self.home / "data" / "rag_indexes" / f"{source_id}.sqlite3"
-        manifest.parent.mkdir(parents=True)
-        connection = sqlite3.connect(manifest)
-        connection.executescript(
-            """
-            CREATE TABLE documents (path TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL,
-                size_bytes INTEGER NOT NULL, indexed_at TEXT NOT NULL);
-            CREATE TABLE chunks (path TEXT NOT NULL REFERENCES documents(path) ON DELETE CASCADE,
-                chunk_index INTEGER NOT NULL, content TEXT NOT NULL, embedding TEXT NOT NULL,
-                PRIMARY KEY (path, chunk_index));
-            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO documents VALUES ('old.md', 1, 10, '2025-01-01T00:00:00+00:00');
-            INSERT INTO chunks VALUES ('old.md', 0, 'alpha legacy', '[1.0,0.0,0.0]');
-            INSERT INTO chunks VALUES ('old.md', 1, 'beta legacy', '[0.0,1.0,0.0]');
-            """
-        )
-        connection.commit()
-        connection.close()
-
-        with patch.object(logic_ragMemory.ollama, "embed", side_effect=fake_embed) as embed:
-            documents = self.service.list_documents(source_id)
-            embed.assert_not_called()
-        self.assertEqual(documents[0]["chunks"], 2)
-        self.assertTrue(manifest.with_name(f"{manifest.name}.pre-chroma.bak").is_file())
-        with sqlite3.connect(manifest) as check:
-            tables = {row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertNotIn("chunks", tables)
-
-        hits = self.service.search_knowledge_base("alpha?", top_k=1)
-        self.assertEqual(hits["results"][0]["content"], "alpha legacy")
-
-    def test_interface_doorway_and_mcp_tools_use_the_configured_home(self):
-        self.addCleanup(interface_ragMemory.configure, None)
-        interface_ragMemory.configure(self.home)
-        source = interface_ragMemory.add_source("Docs", str(self.folder))
-        interface_ragMemory.add_text("note", "alpha note", source["id"])
-
-        self.assertEqual(interface_ragMemory.selected_source_id(), source["id"])
-        hits = interface_ragMemory.search_knowledge("alpha?", 3)
-        self.assertEqual(hits["results"][0]["path"], "manual:note")
-
-        listed = json.loads(mcp_ragMemory.list_knowledge_sources())
-        self.assertEqual([(item["name"], item["chunks"]) for item in listed], [("Docs", 1)])
-        found = json.loads(mcp_ragMemory.search_knowledge("alpha?", 1, source["id"]))
-        self.assertEqual(found["results"][0]["content"], "alpha note")
-        document = json.loads(mcp_ragMemory.read_document("manual:note"))
-        self.assertEqual(document["content"], "alpha note")
-
+    def test_registry_active_implementation_is_used(self):
+        registry = Path(os.environ["RAG_MEMORY_REGISTRY"])
+        registry.write_text(json.dumps({"active": "exp", "implementations": [
+            {"id": "primary", "name": "Primary", "kind": "local", "path": "C:/Rag-memory", "port": 8765},
+            {"id": "exp", "name": "Experimental", "kind": "local", "path": "D:/Exp", "port": 8766},
+        ]}), encoding="utf-8")
         interface_ragMemory.configure(None)
-        self.assertIs(interface_ragMemory.get_service(), logic_ragMemory.rag_memory)
+        target = interface_ragMemory.resolve_target()
+        self.assertEqual((target.id, target.url, target.source), ("exp", "http://127.0.0.1:8766", "registry"))
+        with patch.dict(os.environ, {"NOVOUS_RAG_IMPLEMENTATION": "primary"}):
+            self.assertEqual(interface_ragMemory.resolve_target().port, 8765)
+        with patch.dict(os.environ, {"NOVOUS_RAG_URL": "https://pc.example/", "NOVOUS_RAG_TOKEN": "t"}):
+            target = interface_ragMemory.resolve_target()
+            self.assertEqual((target.kind, target.url, target.token), ("url", "https://pc.example", "t"))
+
+    def test_ensure_running_launches_a_local_daemon_only_once(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "ragmemory.json").write_text('{"default_port": 8790}', encoding="utf-8")
+            interface_ragMemory.configure(home=home)
+            launched = []
+            healthy = {"status": "ok", "instance_id": "i1", "home": home}
+
+            def fake_health(target, timeout=2.0):
+                return healthy if launched else None
+
+            def fake_spawn(target):
+                launched.append(target.port)
+                return 4242
+
+            errors = []
+
+            def connect():
+                try:
+                    interface_ragMemory.ensure_running(timeout=5)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            with patch.dict(os.environ, {"NOVOUS_RAG_AUTOSTART": "1"}), \
+                    patch.object(interface_ragMemory, "_health", side_effect=fake_health), \
+                    patch.object(interface_ragMemory, "_spawn", side_effect=fake_spawn):
+                threads = [threading.Thread(target=connect) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(30)
+            self.assertEqual(errors, [])
+            self.assertEqual(launched, [8790])
+
+    def test_open_manager_route_runs_only_the_installed_manager_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ragmemory.json").write_text('{"manager_script": "rag_manager.pyw"}', encoding="utf-8")
+            interface_ragMemory.configure(home=folder)
+            local = TestClient(interface_ragMemory_app(), client=("127.0.0.1", 50000))
+            self.assertEqual(local.post("/api/rag/manager/open").status_code, 404)  # not installed yet
+
+            (Path(folder) / "rag_manager.pyw").write_text("", encoding="utf-8")
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen:
+                popen.return_value.pid = 4321
+                opened = local.post("/api/rag/manager/open")
+            self.assertEqual(opened.status_code, 200, opened.text)
+            self.assertEqual(opened.json()["pid"], 4321)
+            command = popen.call_args.args[0]
+            self.assertEqual(Path(command[1]), (Path(folder) / "rag_manager.pyw").resolve())
+            self.assertEqual(popen.call_args.kwargs["cwd"], folder)
+
+            remote = TestClient(interface_ragMemory_app(), client=("203.0.113.9", 50000))
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen:
+                self.assertEqual(remote.post("/api/rag/manager/open").status_code, 403)
+            popen.assert_not_called()
+
+    def test_open_manager_refuses_a_script_outside_the_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ragmemory.json").write_text('{"manager_script": "..\\\\evil.pyw"}', encoding="utf-8")
+            interface_ragMemory.configure(home=folder)
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen, \
+                    self.assertRaises(FileNotFoundError):
+                interface_ragMemory.open_manager()
+            popen.assert_not_called()
+
+    def _local_fake(self, folder):
+        interface_ragMemory.configure(home=folder, transport=self.fake.transport)
+        self.fake.chunks = {}
+        return interface_ragMemory
+
+    def test_novous_registers_as_owner_so_rag_stops_with_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.object(rag, "_identity_problem", return_value=""):
+                rag.ensure_running()
+                rag.ensure_running()  # already registered: no second registration
+            self.assertEqual([(owner["pid"], owner["name"]) for owner in self.fake.owners], [(os.getpid(), "Novous")])
+            self.assertEqual(self.fake.owners[0]["grace_seconds"], rag.OWNER_GRACE_SECONDS)
+            self.assertEqual(sum(1 for _m, path, _p, _b in self.fake.calls if path == "/api/rag/owner"), 1)
+
+    def test_owner_registration_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.dict(os.environ, {"NOVOUS_RAG_STOP_WITH_NOVOUS": "0"}), \
+                    patch.object(rag, "_identity_problem", return_value=""):
+                rag.ensure_running()
+            self.assertEqual(self.fake.owners, [])
+
+    def test_stop_keeps_rag_off_until_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.object(rag, "_identity_problem", return_value=""):
+                self.assertTrue(rag.stop_service()["stopping"])
+                self.assertFalse(self.fake.running)
+                with self.assertRaisesRegex(RuntimeError, "stopped from Novous"):
+                    rag.list_knowledge_sources()
+                self.assertTrue(rag.connection_info()["stopped_by_user"])
+
+                self.fake.running = True  # the daemon comes back (Start, or the manager)
+                self.fake.pid += 1
+                health = rag.start_service()
+            self.assertEqual(health["status"], "ok")
+            self.assertFalse(rag.connection_info()["stopped_by_user"])
+            self.assertEqual(rag.list_knowledge_sources(), [])
+
+    def test_service_routes_are_local_only_and_remote_targets_cannot_be_stopped(self):
+        remote = TestClient(interface_ragMemory_app(), client=("203.0.113.9", 50000))
+        self.assertEqual(remote.post("/api/rag/service/stop").status_code, 403)
+        self.assertEqual(remote.post("/api/rag/service/start").status_code, 403)
+        local = TestClient(interface_ragMemory_app(), client=("127.0.0.1", 50000))
+        stopped = local.post("/api/rag/service/stop")  # the default fake target is a URL, not local
+        self.assertEqual(stopped.status_code, 400)
+        self.assertIn("another computer", stopped.json()["detail"])
+        self.assertTrue(self.fake.running)
+
+    def test_a_different_knowledge_base_on_the_port_is_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            interface_ragMemory.configure(home=home)
+            other = {"status": "ok", "instance_id": "x", "home": "D:/somewhere-else"}
+            with patch.object(interface_ragMemory, "_health", return_value=other):
+                with self.assertRaisesRegex(RuntimeError, "D:/somewhere-else"):
+                    interface_ragMemory.ensure_running(timeout=1)
+
+
+def interface_ragMemory_app():
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(interface_ragMemory.router)
+    return app
 
 
 class TestRagComponentBoundaries(unittest.TestCase):
-    def test_package_imports_without_other_novous_components(self):
+    # docling and PyMuPDF stay: Novous's own file tools read PDFs with them.
+    ENGINE_MODULES = ("ragMemory.logic_ragMemory", "ragMemory.mcp_ragMemory", "chromadb")
+
+    def test_ragmemory_holds_only_the_doorway(self):
+        files = {path.name for path in (REPO_ROOT / "ragMemory").glob("*.py")}
+        self.assertEqual(files, {"__init__.py", "interface_ragMemory.py"})
+
+    def test_the_doorway_imports_no_engine_code(self):
         code = (
             "import sys\n"
-            "for name in ('editor', 'core_engine', 'tools', 'orchestration', 'scratchpadMemory'):\n"
-            "    sys.modules[name] = None\n"
-            "import ragMemory, ragMemory.mcp_ragMemory\n"
-            "print(ragMemory.get_service().indexer.embedder.model)\n"
+            "import ragMemory, ragMemory.interface_ragMemory\n"
+            "loaded = [m for m in sys.modules if m.startswith(('chromadb', 'docling', 'fitz', 'ragMemory.logic'))]\n"
+            "print(loaded)\n"
         )
         result = subprocess.run(
             [sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=120
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "[]")
 
-    def test_only_ragmemory_and_tests_import_the_logic_module(self):
+    def test_no_novous_module_imports_the_rag_engine(self):
         offenders = []
         for path in REPO_ROOT.rglob("*.py"):
             relative = path.relative_to(REPO_ROOT)
-            if relative.parts[0] in {"ragMemory", "tests", "venv", ".git"}:
+            if relative.parts[0] in {"ragMemory", "tests", "venv", ".git", "archive", "app_documentation"}:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            if "ragMemory.logic_ragMemory" in text or "from ragMemory import logic_ragMemory" in text:
-                offenders.append(relative.as_posix())
+            for module in self.ENGINE_MODULES:
+                short = module.rsplit(".", 1)[-1]
+                if f"import {module}" in text or f"from {module}" in text or (
+                    "." in module and f"from ragMemory import {short}" in text
+                ):
+                    offenders.append(f"{relative.as_posix()}: {module}")
         self.assertEqual(offenders, [])
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-# --- Consolidated from test_rag_pdf_indexer_fallback.py ---
-
-import os
-import tempfile
-import threading
-import unittest
-from pathlib import Path
-from unittest.mock import Mock, patch
-
-import fitz
-
-from ragMemory import logic_ragMemory
-from ragMemory.logic_ragMemory import document_indexer as indexer
-
-
-class TestPdfIndexerFallback(unittest.TestCase):
-    def test_uses_pymupdf_when_docling_pdf_backend_cannot_load(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pdf_path = Path(directory) / "text.pdf"
-            document = fitz.open()
-            page = document.new_page()
-            page.insert_text((72, 72), "PDF text remains searchable")
-            document.save(pdf_path)
-            document.close()
-
-            converter = Mock()
-            converter.convert.side_effect = ImportError("native parser unavailable")
-            with patch.object(indexer, "_doc_converter", converter):
-                text = indexer._document_text(pdf_path)
-
-        self.assertIn("PDF text remains searchable", text)
-
-    def test_reports_when_fallback_cannot_extract_pdf_text(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pdf_path = Path(directory) / "image-only.pdf"
-            document = fitz.open()
-            document.new_page()
-            document.save(pdf_path)
-            document.close()
-
-            converter = Mock()
-            converter.convert.side_effect = ImportError("native parser unavailable")
-            with patch.object(indexer, "_doc_converter", converter):
-                with self.assertRaisesRegex(RuntimeError, "scanned PDFs require"):
-                    indexer._document_text(pdf_path)
-
-
-class TestCloudPlaceholderSources(unittest.TestCase):
-    def test_failed_cloud_download_reports_how_to_fix_it(self):
-        error = OSError(22, "Invalid argument", "notes.docx", 362)
-        with patch.object(indexer, "cloud_provider", return_value="OneDrive"), \
-                patch.object(indexer, "_is_cloud_placeholder", return_value=True), \
-                patch.object(Path, "read_bytes", side_effect=error):
-            phases = []
-            with self.assertRaisesRegex(
-                RuntimeError, r"File not downloaded: OneDrive.*WinError 362.*Always keep on this device"
-            ):
-                indexer._document_text(Path("C:/OneDrive/notes.docx"), phase=phases.append)
-
-        self.assertEqual(phases, ["downloading from OneDrive"])
-
-    def test_stuck_cloud_download_times_out_with_a_clear_message(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-        with patch.object(indexer, "cloud_provider", return_value="Google Drive"), \
-                patch.object(indexer, "_is_cloud_placeholder", return_value=False), \
-                patch.object(indexer, "CLOUD_DOWNLOAD_TIMEOUT_SECONDS", 0.2), \
-                patch.object(Path, "read_bytes", side_effect=lambda: release.wait(5) and b""):
-            phases = []
-            with self.assertRaisesRegex(
-                RuntimeError, r"File not downloaded: Google Drive did not deliver it within 0.2 seconds.*Available offline"
-            ):
-                indexer._document_text(Path("G:/My Drive/notes.docx"), phase=phases.append)
-
-        self.assertEqual(phases, ["reading from Google Drive"])
-
-    def test_google_drive_volume_and_onedrive_folder_are_recognised(self):
-        with patch.object(logic_ragMemory, "_volume_label", side_effect=lambda anchor: {
-            "G:\\": "Google Drive"
-        }.get(anchor, "Windows")), patch.dict(os.environ, {"OneDrive": r"C:\Users\me\OneDrive"}):
-            self.assertEqual(indexer.cloud_provider(Path(r"G:\My Drive\Resume")), "Google Drive")
-            self.assertEqual(indexer.cloud_provider(Path(r"C:\Users\me\OneDrive\Docs")), "OneDrive")
-            self.assertIsNone(indexer.cloud_provider(Path(r"C:\Users\me\Desktop\missing")))
-
-    def test_docling_receives_a_stream_of_the_downloaded_bytes(self):
-        from docling.datamodel.base_models import DocumentStream
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "notes.docx"
-            path.write_bytes(b"docx bytes")
-            converter = Mock()
-            converter.convert.return_value.document.export_to_markdown.return_value = "# Notes"
-            with patch.object(indexer, "_doc_converter", converter):
-                text = indexer._document_text(path)
-
-        source = converter.convert.call_args.args[0]
-        self.assertIsInstance(source, DocumentStream)
-        self.assertEqual(source.name, "notes.docx")
-        self.assertEqual(source.stream.read(), b"docx bytes")
-        self.assertEqual(text, "# Notes")
-
-    def test_pdf_without_text_is_parsed_again_with_ocr(self):
-        plain = Mock()
-        plain.convert.return_value.document.export_to_markdown.return_value = "<!-- image -->"
-        ocr = Mock()
-        ocr.convert.return_value.document.export_to_markdown.return_value = "Scanned words"
-        phases = []
-        with patch.object(indexer, "PDF_OCR", "auto"), \
-                patch.object(indexer, "_doc_converter", plain), \
-                patch.object(indexer, "_ocr_converter", ocr):
-            text = indexer._document_text(Path("scan.pdf"), b"%PDF", phases.append)
-
-        self.assertEqual(text, "Scanned words")
-        self.assertEqual(phases, ["parsing", "parsing with OCR"])
 
 
 if __name__ == "__main__":
