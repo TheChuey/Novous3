@@ -99,7 +99,8 @@ def test_failures_return_an_error_envelope_and_raise_for_agents(hub):
     explode = hub.tool_function(next(tool for tool in hub.tools() if tool["name"] == "explode"))
     with pytest.raises(RuntimeError, match="boom"):
         explode()
-    assert hub.call_tool("nope", "x") == {**hub.call_tool("nope", "x"), "ok": False, "error": "No MCP server 'nope'."}
+    unknown = hub.call_tool("nope", "x")
+    assert (unknown["ok"], unknown["server"], unknown["error"]) == (False, "nope", "No MCP server 'nope'.")
 
 
 def test_unreachable_server_is_reported_without_blocking(tmp_path):

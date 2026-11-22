@@ -1529,6 +1529,10 @@ class TestRagComponentBoundaries(unittest.TestCase):
     # docling and PyMuPDF stay: Novous's own file tools read PDFs with them.
     ENGINE_MODULES = ("ragMemory.logic_ragMemory", "ragMemory.mcp_ragMemory", "chromadb")
 
+    def test_ragmemory_holds_only_the_doorway(self):
+        files = {path.name for path in (REPO_ROOT / "ragMemory").glob("*.py")}
+        self.assertEqual(files, {"__init__.py", "interface_ragMemory.py"})
+
     def test_the_doorway_imports_no_engine_code(self):
         code = (
             "import sys\n"
