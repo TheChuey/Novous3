@@ -5,6 +5,7 @@
 import { Api } from '../api.js';
 import { iconSvg } from '../icons.js';
 import { esc, navigate, refreshAgents } from '../shell.js';
+import { chooseLibraryFolder } from '../folder_picker.js';
 
 const ENVIRONMENTS = {
   workspace: { label: 'Workspace', open: 'Chat', openTab: 'chat', passId: true },
@@ -223,9 +224,11 @@ export function renderAgentLibrary(host) {
     const errorBox = createForm.querySelector('[data-role="create-error"]');
     errorBox.textContent = '';
     const id = String(data.get('id')).trim();
+    const folder = await chooseLibraryFolder({ what: `${id || 'the new agent'}.md` });
+    if (folder === null) return;
     try {
       await Api.createAgent(id, String(data.get('name')).trim() || id, String(data.get('description')).trim(),
-        data.get('mode'), '', data.get('environment'), String(data.get('environment_name')).trim());
+        data.get('mode'), '', data.get('environment'), String(data.get('environment_name')).trim(), folder);
       createForm.reset();
       createForm.classList.add('hidden');
       filters.text = '';

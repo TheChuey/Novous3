@@ -111,8 +111,9 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
             raise ValueError(f"Unknown agent environment: {environment}")
         return agent_id
 
-    def _agent_library_path(self, agent_id: str) -> Path:
-        return agent_library.LIBRARY_ROOT / f"{agent_id}.md"
+    def _agent_library_path(self, agent_id: str, folder: str | None = None) -> Path:
+        """Where a new agent is written: library/<folder>/<id>.md (default folder 'uncategorized')."""
+        return agent_library.folder_path(folder) / f"{agent_id}.md"
 
     def _render_frontmatter(self, meta: dict) -> str:
         lines = ["---"]
@@ -176,18 +177,22 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
         squad: str = "",
         environment: str = "workspace",
         environment_name: str = "",
+        folder: str | None = None,
     ) -> dict:
-        """Create a single-file agent definition in library/{agent_id}.md."""
+        """Create a single-file agent definition in library/<folder>/<agent_id>.md
+        (default folder 'uncategorized')."""
         agent_id = self._validate_id(agent_id, environment)
         environment_name = " ".join(str(environment_name or "").split())[:64]
         if not name.strip():
             raise ValueError("Agent name must not be empty.")
 
-        library_path = self._agent_library_path(agent_id)
-        if library_path.exists():
-            raise ValueError(f"Agent already exists in library: {agent_id}")
+        library_path = self._agent_library_path(agent_id, folder)
+        existing = agent_library.find_library_file(agent_id)
+        if library_path.exists() or existing is not None:
+            where = agent_library.display_path(existing if existing else library_path)
+            raise ValueError(f"Agent already exists in library: {agent_id} ({where})")
 
-        agent_library.LIBRARY_ROOT.mkdir(parents=True, exist_ok=True)
+        library_path.parent.mkdir(parents=True, exist_ok=True)
 
         meta = {
             "id": agent_id,
@@ -214,7 +219,8 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
         return {
             "created": True,
             "agent_id": agent_id,
-            "path": f"library/{agent_id}.md",
+            "path": agent_library.display_path(library_path),
+            "folder": agent_library.definition_folder(library_path),
             "environment": environment,
             "environment_name": environment_name,
             "agent": meta,
@@ -222,8 +228,13 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
 
     def delete_agent(self, agent_id: str, environment: str = "workspace") -> dict:
         agent_id = self._validate_id(agent_id, environment)
-        library_path = self._agent_library_path(agent_id)
-        if library_path.is_file():
+        library_path = agent_library.find_library_file(agent_id)
+        if library_path is not None and not agent_library.is_builtin(library_path):
+            raise ValueError(
+                f"Agent '{agent_id}' lives in an extra library folder ({agent_library.display_path(library_path)}). "
+                "Delete the file there, or remove its folder from library/library_paths.json."
+            )
+        if library_path is not None and library_path.is_file():
             metadata, _ = self._read_agent_file(library_path)
             if metadata.get("environment", "workspace") != environment:
                 raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
@@ -232,15 +243,15 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
                 "deleted": True,
                 "agent_id": agent_id,
                 "environment": environment,
-                "path": f"library/{agent_id}.md",
+                "path": agent_library.display_path(library_path),
             }
         raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
 
     def save_agent_meta(self, agent_id: str, meta: dict) -> dict:
         """Persist edited agent metadata while preserving the markdown body."""
         agent_id = self._validate_id(agent_id)
-        library_path = self._agent_library_path(agent_id)
-        if not library_path.is_file():
+        library_path = agent_library.find_library_file(agent_id)
+        if library_path is None:
             raise FileNotFoundError(f"Agent not found: {agent_id}")
 
         existing_data, body = self._read_agent_file(library_path)
@@ -253,23 +264,18 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
             self._render_frontmatter(merged) + "\n" + body.strip("\n") + "\n",
             encoding="utf-8",
         )
-        return {"saved": True, "agent": merged, "path": f"library/{agent_id}.md"}
+        return {"saved": True, "agent": merged, "path": agent_library.display_path(library_path)}
 
     def agents_for_squad(self, squad: str) -> list[dict]:
         """Return primary workspace agents assigned to one squad."""
         agents = []
-        library_root = agent_library.LIBRARY_ROOT
-        if library_root.is_dir():
-            for file in sorted(library_root.glob("*.md")):
-                frontmatter, _ = self._read_agent_file(file)
-                if (
-                    frontmatter.get("environment", "workspace") == "workspace"
-                    and frontmatter.get("squad", "") == squad
-                ):
-                    agents.append({
-                        **frontmatter,
-                        "path": file.relative_to(Path(__file__).resolve().parent.parent).as_posix(),
-                    })
+        for file in agent_library.library_files().values():
+            frontmatter, _ = self._read_agent_file(file)
+            if (
+                frontmatter.get("environment", "workspace") == "workspace"
+                and frontmatter.get("squad", "") == squad
+            ):
+                agents.append({**frontmatter, "path": agent_library.display_path(file)})
         return agents
 
 

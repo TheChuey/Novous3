@@ -45,6 +45,7 @@ class MemberCreateRequest(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class ToolAssignmentRequest(BaseModel):

@@ -8,6 +8,17 @@ from pydantic import BaseModel, Field
 AgentEnvironment = Literal["workspace", "codebuilder", "prompt-creation"]
 
 
+class LibrarySourceEntry(BaseModel):
+    """One extra library source with an optional display name."""
+    path: str
+    name: str = ""
+
+
+class LibraryPathsRequest(BaseModel):
+    """Extra folders or files to scan for agent definitions (absolute or repo-relative)."""
+    paths: List[str | LibrarySourceEntry] = Field(default_factory=list)
+
+
 @dataclass
 class AgentProfile:
     id: str = ""
@@ -31,6 +42,7 @@ class CreateAgentRequest(BaseModel):
     squad: str = ""
     environment: AgentEnvironment = "workspace"
     environment_name: str = Field("", max_length=64)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class ProjectStateRequest(BaseModel):

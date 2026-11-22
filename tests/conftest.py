@@ -51,3 +51,26 @@ def isolated_test_suites(tmp_path, monkeypatch):
     from test_environment import logic_test_suites
 
     monkeypatch.setattr(logic_test_suites, "SUITES_ROOT", tmp_path / "saved_test_suites")
+
+
+@pytest.fixture(autouse=True)
+def fake_rag(tmp_path, monkeypatch):
+    """Point Novous's RAG doorway at an in-memory fake daemon: no test touches the real
+    RAG-Memory application, its knowledge data, or starts a daemon."""
+    from tests import rag_fake_daemon
+
+    monkeypatch.setenv("NOVOUS_RAG_AUTOSTART", "0")
+    monkeypatch.setenv("RAG_MEMORY_REGISTRY", str(tmp_path / "rag_registry.json"))
+    fake = rag_fake_daemon.install()
+    yield fake
+    rag_fake_daemon.uninstall()
+
+
+@pytest.fixture(autouse=True)
+def isolated_mcp_servers(tmp_path, monkeypatch):
+    """Keep tests off the real MCP server list and away from live MCP connections."""
+    from mcpServers.logic_mcpServers import McpConfigStore, mcp_hub
+
+    monkeypatch.setattr(mcp_hub, "store", McpConfigStore(tmp_path / "mcp_servers.json", tmp_path / "none.json"))
+    monkeypatch.setattr(mcp_hub, "start", lambda: None)
+    monkeypatch.setattr(mcp_hub, "connections", {})

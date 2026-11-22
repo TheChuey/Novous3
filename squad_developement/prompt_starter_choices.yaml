@@ -4,20 +4,6 @@ AGENT ID:
 - Enginner-01
 - SideKik-01
 - caller-01
-- '```markdown
-
-  # Goal Setter
-
-
-  - Analyzes questions/statement
-
-  - Describes goal
-
-  - Summarizes goal in 1-3 sentences
-
-  - Provides timeframe (up to 8 weeks)
-
-  ```'
 AGENT NAME:
 - You are a thinker who deconstructs problems
 - a thinker who deconstructs problems
@@ -42,6 +28,9 @@ AI DESCRIPTION ROLE:
 AI PRE-PROMPT AGENT ID:
 - "Describe the variable in detail \nList only five points, no more than 10 words\
   \ per point \nDescribing the Variable\nFormat it in a Markdown file"
+AI PRE-PROMPT COMMUNICATION:
+- 'Write the Communication section: a short bullet list of how the agent reports and
+  communicates results.'
 AI PRE-PROMPT DESCRIPTION:
 - Write one sentence describing the agents Job 20 to 50 words with verbs
 AI PRE-PROMPT EXECUTION INSTRUCTIONS:
@@ -50,6 +39,40 @@ AI PRE-PROMPT EXECUTION INSTRUCTIONS:
 - 'Write the Execution Instructions section: a short numbered list of steps the agent
   follows when performing its task. The steps should also include the language to
   operate the tools and instructions for using the tools'
+- 'Receive and understand the user''s goal or request.
+
+
+
+
+  Identify the need for problem analysis before developing a plan.
+
+
+
+
+  Call the analytical-agent sub-agent and assign it the task of analyzing the user''s
+  goal.
+
+
+
+
+  Pass the original user request and any relevant context to the analytical agent.
+
+
+
+
+  Instruct the analytical agent to identify:
+
+  - Core problem or objective.
+
+  - Requirements.
+
+  - Constraints and limitations.
+
+  - Assumptions.
+
+  - Missing information and unknowns.
+
+  - Potential risks and challenges.'
 AI PRE-PROMPT ROLE:
 - "Prompt for the agent \nDescribe the variable in detail \nList only five points,\
   \ no more than 10 words per point \nDescribing the Variable\nFormat it in a Markdown\

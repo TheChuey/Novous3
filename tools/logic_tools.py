@@ -16,6 +16,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
 
+from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import (
     agent_library, current_agent_id, current_session_id, tool, tool_catalog,
 )
@@ -618,6 +619,7 @@ class ToolRegistryService:
             "path": source["path"],
             "source": source["source"],
             "docstring": docstring,
+            "title": tool_catalog.title_text(name) or "",
             "prompt_description": tool_catalog.prompt_overrides().get(name, ""),
             "prompt_preview": tool_catalog.prompt_text(name) or docstring,
             "parameters": tool_catalog.tool_parameters(name),
@@ -634,6 +636,16 @@ class ToolRegistryService:
             "prompt_preview": tool_catalog.prompt_text(name) or "",
             "refreshed_agents": agent_library.refresh_tool_sections(name),
         }
+
+    def set_tool_title(self, name: str, text: str) -> dict:
+        """Save (or clear) the human-readable display title for a tool."""
+        if len(text) > 200:
+            raise ValueError("The title is longer than 200 characters.")
+        tool_catalog.load_tools()
+        if name not in tool_catalog.registry:
+            raise ToolNotFoundError(f"Tool '{name}' not found.")
+        tool_catalog.set_tool_title(name, text)
+        return {"name": name, "title": tool_catalog.title_text(name) or ""}
 
     def list_tools(self) -> list[dict]:
         """Return tool metadata with custom-tool flags."""
@@ -860,7 +872,27 @@ def clear_squad_scratchpad(kind: str = "", author: str = "") -> str:
     return json.dumps({"cleared": True, "removed": removed}, ensure_ascii=False)
 
 
+def _caller_folder(caller_id: str) -> Path | None:
+    """The folder of the calling agent's definition, so its own copy of a sub-agent runs."""
+    if not caller_id:
+        return None
+    try:
+        kind = agent_library.definition_kind(caller_id)
+        return agent_library._definition_file(kind, caller_id).parent if kind else None
+    except (OSError, ValueError):
+        return None
+
+
 def _run_subagent(subagent_id: str, task_prompt: str, parameters: str) -> str:
+    # Nearest copy wins: a sub-agent copied into the caller's folder is the one that runs.
+    folder = _caller_folder(current_agent_id())
+    if folder is None:
+        return _run_subagent_resolved(subagent_id, task_prompt, parameters)
+    with library_sources.prefer_folder(folder):
+        return _run_subagent_resolved(subagent_id, task_prompt, parameters)
+
+
+def _run_subagent_resolved(subagent_id: str, task_prompt: str, parameters: str) -> str:
     from orchestration.logic_orchestration import RAG_RETRIEVER_ID, rag_retriever, subagent_runner
 
     # A caller whose prompt lists '## Sub-agents' may only reach those; no list means unrestricted.
@@ -899,7 +931,7 @@ def _run_subagent(subagent_id: str, task_prompt: str, parameters: str) -> str:
 
 @tool(provider="orchestration")
 def call_subagent(subagent_id: str, task_prompt: str, parameters: str = "{}") -> str:
-    """Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result."""
+    """Dynamically invoke a background sub-agent from the agent library with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result."""
     before = scratchpad.read_memory("latest_subagent_result").get("latest_subagent_result")
     output = _run_subagent(subagent_id, task_prompt, parameters)
     session_id = current_session_id()

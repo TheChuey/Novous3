@@ -3,6 +3,10 @@ import { attachCodeBuilderEditor } from './codebuilder/codebuilder_editor.js';
 import { renderTree } from './tree.js';
 import { groupTools } from './tool_categories.js';
 import { createPromptStarter } from './prompt_starter.js';
+import {
+  addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceSummary,
+} from './library_sources.js';
+import { chooseLibraryFolder } from './folder_picker.js';
 
 const fileSelectionListeners = new WeakMap();
 
@@ -10,6 +14,9 @@ const panelWidthStorageKey = 'novous2.editor.panel-widths';
 const RESIZER_WIDTH = 12;
 const MIN_EDITOR_WIDTH = 240;
 const COLLAPSE_THRESHOLD = 120;
+
+// Absolute Windows or POSIX path (agent files from an extra library source).
+const isAbsolutePath = path => /^([A-Za-z]:[\\/]|\/)/.test(String(path || ''));
 
 const slugify = text => String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
@@ -71,10 +78,17 @@ export function renderEditorView(container, initialPath = null) {
            title="Drag to resize · double-click to hide or show"></div>
 
       <aside class="editor-library">
-        <section class="editor-library-section" aria-labelledby="editor-library-title">
+        <section class="editor-library-section" aria-labelledby="editor-sources-title">
           <div class="editor-library-head">
-            <h3 id="editor-library-title" class="sidebar-title">Prompt Library</h3>
-            <button type="button" class="btn btn-sm btn-primary" id="editor-new-prompt">+ New</button>
+            <h3 id="editor-sources-title" class="sidebar-title">Library Sources</h3>
+            <span class="toolbar-row editor-library-head-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-prompt"
+                      title="Create an agent prompt (.md) in library/">+ Prompt</button>
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-subagent"
+                      title="Create a sub-agent (.yaml) in library/">+ Sub-agent</button>
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-source"
+                      title="Load agents from another folder or file">+ Source</button>
+            </span>
           </div>
           <form id="editor-new-prompt-form" class="prompt-library-create hidden">
             <label class="small" for="editor-new-prompt-name">Prompt name</label>
@@ -82,27 +96,31 @@ export function renderEditorView(container, initialPath = null) {
                    placeholder="Prompt name">
             <label class="small" for="editor-new-prompt-id">File name</label>
             <input class="form-input" id="editor-new-prompt-id" maxlength="64" required
-                   pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="prompt-file-name">
+                   pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" placeholder="prompt-file-name">
             <div class="toolbar-row">
               <button type="submit" class="btn btn-sm btn-primary">Create prompt</button>
               <button type="button" class="btn btn-sm" id="editor-cancel-new-prompt">Cancel</button>
             </div>
           </form>
-          <p id="editor-library-status" class="small text-muted" role="status" aria-live="polite">Loading prompts…</p>
-          <div id="editor-library-list" class="prompt-library-list"></div>
-        </section>
-        <section class="editor-library-section" aria-labelledby="editor-subagent-title">
-          <div class="editor-library-head">
-            <h3 id="editor-subagent-title" class="sidebar-title">Sub-agent Library</h3>
-            <button type="button" class="btn btn-sm btn-primary" id="editor-new-subagent">+ New</button>
-          </div>
+          <form id="editor-new-source-form" class="prompt-library-create hidden">
+            <label class="small" for="editor-new-source-name">Source name (optional)</label>
+            <input class="form-input" id="editor-new-source-name" maxlength="100" placeholder="Shared agents">
+            <label class="small" for="editor-new-source-path">Folder or .md/.yaml file</label>
+            <textarea class="form-input" id="editor-new-source-path" rows="2" required
+                      placeholder="E:\\Agents"></textarea>
+            <p class="small text-muted">Subfolders are included: .md files become agents, .yaml files sub-agents.</p>
+            <div class="toolbar-row">
+              <button type="submit" class="btn btn-sm btn-primary">Save source</button>
+              <button type="button" class="btn btn-sm" id="editor-cancel-new-source">Cancel</button>
+            </div>
+          </form>
           <form id="editor-new-subagent-form" class="prompt-library-create hidden">
             <label class="small" for="editor-new-subagent-name">Sub-agent name</label>
             <input class="form-input" id="editor-new-subagent-name" maxlength="100" required
                    placeholder="Sub-agent name">
             <label class="small" for="editor-new-subagent-id">File name</label>
             <input class="form-input" id="editor-new-subagent-id" maxlength="64" required
-                   pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="sub-agent-file-name">
+                   pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" placeholder="sub-agent-file-name">
             <label class="small" for="editor-new-subagent-description">What it does (optional)</label>
             <textarea class="form-input" id="editor-new-subagent-description" rows="2" maxlength="500"
                       placeholder="Background worker that…"></textarea>
@@ -111,8 +129,8 @@ export function renderEditorView(container, initialPath = null) {
               <button type="button" class="btn btn-sm" id="editor-cancel-new-subagent">Cancel</button>
             </div>
           </form>
-          <p id="editor-subagent-status" class="small text-muted" role="status" aria-live="polite">Loading sub-agents…</p>
-          <div id="editor-subagent-list" class="prompt-library-list"></div>
+          <p id="editor-sources-status" class="small text-muted" role="status" aria-live="polite">Loading sources…</p>
+          <div id="editor-sources-list" class="prompt-library-list library-source-list"></div>
         </section>
       </aside>
     </div>`;
@@ -174,10 +192,9 @@ export function renderEditorView(container, initialPath = null) {
   const bytesLabel = container.querySelector('#editor-bytes');
   const toolFitLabel = container.querySelector('#editor-tool-fit');
   const posLabel = container.querySelector('#editor-pos');
-  const libraryList = container.querySelector('#editor-library-list');
-  const libraryStatus = container.querySelector('#editor-library-status');
-  const subagentList = container.querySelector('#editor-subagent-list');
-  const subagentStatus = container.querySelector('#editor-subagent-status');
+  const sourcesList = container.querySelector('#editor-sources-list');
+  const sourcesStatus = container.querySelector('#editor-sources-status');
+  const createSourceForm = container.querySelector('#editor-new-source-form');
   const createPromptForm = container.querySelector('#editor-new-prompt-form');
   const createPromptName = container.querySelector('#editor-new-prompt-name');
   const createPromptId = container.querySelector('#editor-new-prompt-id');
@@ -250,80 +267,145 @@ export function renderEditorView(container, initialPath = null) {
     return button;
   }
 
-  async function loadPromptLibrary() {
-    libraryList.replaceChildren();
-    setStatus(libraryStatus, 'Loading prompts…');
+  // --- Library sources --------------------------------------------------------
+  // Folders and files the agent libraries load from. Each source expands to the agent and
+  // sub-agent files it supplies; extra sources can be removed (the files stay on disk).
+  // The built-in library/ group starts open so prompts are one click away.
+  const openSources = new Set(['library:library']);
+
+  function sourceFileRow(entry, kind) {
+    const name = entry.name || entry.id;
+    const tools = libraryButton('Tools', `Choose tools for ${name}`,
+      () => openToolsDialog(kind === 'agent' ? 'prompt' : 'subagent', entry.id, name));
+    const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(entry.path, false));
+    const actions = [tools, edit];
+    // Files in library/ can be deleted here; extra sources and extra copies cannot.
+    if (!entry.external && !entry.copy) {
+      const noun = kind === 'agent' ? 'prompt' : 'sub-agent';
+      actions.push(libraryButton('Delete', `Delete ${name}`, async button => {
+        if (!confirm(`Delete ${noun} "${name}" (${entry.path})? This cannot be undone.`)) return;
+        button.disabled = true;
+        try {
+          if (kind === 'agent') await Api.deleteAgent(entry.id, entry.environment || 'workspace');
+          else await Api.deleteSubagent(entry.id);
+          if (state.path === entry.path) clearEditor();
+          await loadSourcesPanel();
+          setStatus(sourcesStatus, `Deleted ${name}.`, 'success');
+        } catch (err) {
+          setStatus(sourcesStatus, `Could not delete ${noun}: ${err.message}`, 'danger');
+          button.disabled = false;
+        }
+      }, 'btn btn-sm btn-danger'));
+    }
+    const row = libraryRow(`${name} · ${kind}`, entry.path, actions);
+    if (entry.error) row.title = `Failed to load: ${entry.error}`;
+    return row;
+  }
+
+  async function loadSourcesPanel() {
+    sourcesList.replaceChildren();
+    setStatus(sourcesStatus, 'Loading sources…');
     try {
-      const environments = ['workspace', 'codebuilder', 'prompt-creation'];
-      const results = await Promise.all(environments.map(environment => Api.getAgents(environment)));
-      const prompts = results
-        .flatMap((data, index) => (data.agents || []).map(agent => ({ ...agent, environment: environments[index] })))
-        .sort((left, right) => String(left.name || left.id).localeCompare(String(right.name || right.id)));
-      if (!prompts.length) {
-        setStatus(libraryStatus, 'No prompts found in the app library.');
-        return;
-      }
-      setStatus(libraryStatus, `${prompts.length} prompt${prompts.length === 1 ? '' : 's'} in library/`);
-      for (const prompt of prompts) {
-        const name = prompt.name || prompt.id;
-        const path = prompt.path || `library/${prompt.id}.md`;
-        const tools = libraryButton('Tools', `Choose tools for ${name}`,
-          () => openToolsDialog('prompt', prompt.id, name));
-        const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(path, false));
-        const remove = libraryButton('Delete', `Delete ${name}`, async button => {
-          if (!confirm(`Delete prompt "${name}" from the app library?`)) return;
-          button.disabled = true;
-          try {
-            await Api.deleteAgent(prompt.id, prompt.environment);
-            if (state.path === path) clearEditor();
-            await loadPromptLibrary();
-          } catch (err) {
-            setStatus(libraryStatus, `Could not delete prompt: ${err.message}`, 'danger');
-            button.disabled = false;
+      const { sources, errors } = await loadLibrarySources();
+      const extras = sources.filter(source => !source.builtin);
+      const total = sources.reduce((sum, source) => sum + (source.definitions || 0), 0);
+      setStatus(sourcesStatus, errors.length ? errors.join(' ')
+        : `${extras.length} extra source${extras.length === 1 ? '' : 's'} · ${total} definitions in all`,
+      errors.length ? 'danger' : 'muted');
+      for (const source of sources) {
+        const details = document.createElement('details');
+        const key = `${source.config}:${source.path}`;
+        details.className = `library-source${source.builtin ? ' library-source-builtin' : ''}`;
+        details.open = openSources.has(key);
+        details.addEventListener('toggle', () => {
+          if (details.open) openSources.add(key);
+          else openSources.delete(key);
+        });
+        const summary = document.createElement('summary');
+        const title = document.createElement('strong');
+        title.textContent = source.builtin ? `${source.path}/ (built-in)` : (source.name || source.path);
+        const location = document.createElement('span');
+        location.className = 'text-muted small library-source-path';
+        location.textContent = source.builtin ? source.resolved : source.path;
+        location.title = source.resolved || source.path;
+        const counts = document.createElement('span');
+        const missing = source.type === 'missing' || source.type === 'wrong-type';
+        counts.className = `small ${missing ? 'text-danger' : 'text-muted'}`;
+        counts.textContent = sourceSummary(source);
+        summary.append(title, location, counts);
+        details.appendChild(summary);
+
+        const files = document.createElement('div');
+        files.className = 'prompt-library-list library-source-files';
+        if (source.builtin) {
+          // One collapsible group per library subfolder (squads/…, agents/…, uncategorized).
+          for (const { folder, files: rows } of folderGroups(source)) {
+            const group = document.createElement('details');
+            const groupKey = `folder:${folder}`;
+            group.className = 'library-folder';
+            group.open = openSources.has(groupKey);
+            group.addEventListener('toggle', () => {
+              if (group.open) openSources.add(groupKey);
+              else openSources.delete(groupKey);
+            });
+            const head = document.createElement('summary');
+            const label = document.createElement('code');
+            label.textContent = `${folder || '(top level)'}/`;
+            const count = document.createElement('span');
+            count.className = 'small text-muted';
+            count.textContent = folderSummary(rows);
+            head.append(label, count);
+            group.appendChild(head);
+            for (const { entry, kind, path, copy } of rows) {
+              group.appendChild(sourceFileRow({ ...entry, path, copy }, kind));
+            }
+            if (!rows.length) {
+              const empty = document.createElement('p');
+              empty.className = 'small text-muted';
+              empty.textContent = 'Empty — new prompts can be saved here.';
+              group.appendChild(empty);
+            }
+            files.appendChild(group);
           }
-        }, 'btn btn-sm btn-danger');
-        libraryList.appendChild(libraryRow(name, path, [tools, edit, remove]));
+        } else {
+          source.agentFiles.forEach(entry => files.appendChild(sourceFileRow(entry, 'agent')));
+          source.subagentFiles.forEach(entry => files.appendChild(sourceFileRow(entry, 'sub-agent')));
+        }
+        if (!files.children.length) {
+          const empty = document.createElement('p');
+          empty.className = 'small text-muted';
+          empty.textContent = 'No agent definitions here yet.';
+          files.appendChild(empty);
+        }
+        details.appendChild(files);
+
+        if (!source.builtin) {
+          const remove = libraryButton('Remove source', `Remove source ${source.name || source.path}`, async button => {
+            if (!confirm(`Stop loading agents from "${source.name || source.path}"? The files stay where they are.`)) return;
+            button.disabled = true;
+            try {
+              await removeLibrarySource(source);
+              await reloadLibraries();
+              setStatus(sourcesStatus, `Removed ${source.name || source.path}.`, 'success');
+            } catch (err) {
+              setStatus(sourcesStatus, `Could not remove source: ${err.message}`, 'danger');
+              button.disabled = false;
+            }
+          }, 'btn btn-sm btn-danger');
+          const actions = document.createElement('div');
+          actions.className = 'prompt-library-actions';
+          actions.appendChild(remove);
+          details.appendChild(actions);
+        }
+        sourcesList.appendChild(details);
       }
     } catch (err) {
-      setStatus(libraryStatus, `Could not load app library: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not load library sources: ${err.message}`, 'danger');
     }
   }
 
-  async function loadSubagentLibrary() {
-    subagentList.replaceChildren();
-    setStatus(subagentStatus, 'Loading sub-agents…');
-    try {
-      const catalog = await Api.getOrchestrationCatalog();
-      const subagents = [...(catalog.subagents || [])]
-        .sort((left, right) => String(left.name || left.id).localeCompare(String(right.name || right.id)));
-      if (!subagents.length) {
-        setStatus(subagentStatus, 'No sub-agent definitions were found.');
-        return;
-      }
-      setStatus(subagentStatus, `${subagents.length} sub-agent${subagents.length === 1 ? '' : 's'} in subAgentLibrary/`);
-      for (const agent of subagents) {
-        const name = agent.name || agent.id;
-        const path = `subAgentLibrary/${agent.id}.yaml`;
-        const tools = libraryButton('Tools', `Choose tools for ${name}`,
-          () => openToolsDialog('subagent', agent.id, name));
-        const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(path, false));
-        const remove = libraryButton('Delete', `Delete ${name}`, async button => {
-          if (!confirm(`Delete sub-agent "${name}" (${path})? This cannot be undone.`)) return;
-          button.disabled = true;
-          try {
-            await Api.deleteSubagent(agent.id);
-            if (state.path === path) clearEditor();
-            await loadSubagentLibrary();
-          } catch (err) {
-            setStatus(subagentStatus, `Could not delete sub-agent: ${err.message}`, 'danger');
-            button.disabled = false;
-          }
-        }, 'btn btn-sm btn-danger');
-        subagentList.appendChild(libraryRow(name, path, [tools, edit, remove]));
-      }
-    } catch (err) {
-      setStatus(subagentStatus, `Could not load sub-agents: ${err.message}`, 'danger');
-    }
+  function reloadLibraries() {
+    return loadSourcesPanel();
   }
 
   // --- Tools dialog ---------------------------------------------------------
@@ -365,7 +447,7 @@ export function renderEditorView(container, initialPath = null) {
     if (!available.length && !gone.length) {
       const empty = document.createElement('p');
       empty.className = 'small text-muted';
-      empty.textContent = 'No sub-agents in subAgentLibrary/ yet. Create one with + New in the Sub-agent Library.';
+      empty.textContent = 'No sub-agents in library/ yet. Create one with + Sub-agent under Library Sources.';
       panel.appendChild(empty);
     }
     for (const agent of [...gone, ...available]) {
@@ -384,7 +466,7 @@ export function renderEditorView(container, initialPath = null) {
       const detail = document.createElement('span');
       detail.className = agent.gone ? 'text-danger small' : 'text-muted small';
       detail.textContent = agent.gone
-        ? `${agent.id}: no longer in subAgentLibrary/, so it will be removed when you save`
+        ? `${agent.id}: no longer in the agent library, so it will be removed when you save`
         : [agent.id, agent.description].filter(Boolean).join(' · ');
       copy.append(title, detail);
       label.append(checkbox, copy);
@@ -597,8 +679,7 @@ export function renderEditorView(container, initialPath = null) {
         : [];
       const saved = await Api.setAgentTools(toolsTarget.kind, toolsTarget.agentId, tools, mode, subagents);
       toolsDialog.close();
-      if (toolsTarget.kind === 'prompt') await loadPromptLibrary();
-      else await loadSubagentLibrary();
+      await (toolsTarget.kind === 'prompt' ? loadSourcesPanel() : reloadLibraries());
       if (state.path === saved.path) {
         if (state.dirty) alert(`Tools were saved to ${saved.path}, but your unsaved edits in the editor are older than that change. Reload before saving to avoid overwriting the tools.`);
         else await openFile(saved.path, false);
@@ -611,7 +692,40 @@ export function renderEditorView(container, initialPath = null) {
     }
   });
 
+  container.querySelector('#editor-new-source').addEventListener('click', () => {
+    container.querySelector('#editor-new-subagent-form').classList.add('hidden');
+    createPromptForm.classList.add('hidden');
+    createSourceForm.classList.toggle('hidden');
+    if (!createSourceForm.classList.contains('hidden')) container.querySelector('#editor-new-source-path').focus();
+  });
+  container.querySelector('#editor-cancel-new-source').addEventListener('click', () => {
+    createSourceForm.reset();
+    createSourceForm.classList.add('hidden');
+  });
+  createSourceForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const path = container.querySelector('#editor-new-source-path').value.trim();
+    const name = container.querySelector('#editor-new-source-name').value.trim();
+    if (!path) return;
+    const submit = createSourceForm.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      const scan = await addLibrarySource(path, name);
+      createSourceForm.reset();
+      createSourceForm.classList.add('hidden');
+      openSources.add(`library:${path}`);
+      await reloadLibraries();
+      setStatus(sourcesStatus, `Saved ${name || path}.${scan.new?.length ? ` New agents: ${scan.new.join(', ')}.` : ''}`, 'success');
+    } catch (err) {
+      setStatus(sourcesStatus, `Could not save source: ${err.message}`, 'danger');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
   container.querySelector('#editor-new-prompt').addEventListener('click', () => {
+    container.querySelector('#editor-new-subagent-form').classList.add('hidden');
+    createSourceForm.classList.add('hidden');
     createPromptForm.classList.toggle('hidden');
     if (!createPromptForm.classList.contains('hidden')) createPromptName.focus();
   });
@@ -631,17 +745,19 @@ export function renderEditorView(container, initialPath = null) {
     const name = createPromptName.value.trim();
     const id = createPromptId.value.trim().toLowerCase();
     if (!name || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
-      setStatus(libraryStatus, 'Enter a prompt name and a valid file name.', 'danger');
+      setStatus(sourcesStatus, 'Enter a prompt name and a valid file name.', 'danger');
       return;
     }
+    const folder = await chooseLibraryFolder({ what: `${id}.md` });
+    if (folder === null) return;
     const submit = createPromptForm.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
-      const created = await Api.createAgent(id, name, '', 'chat', '', 'prompt-creation');
+      const created = await Api.createAgent(id, name, '', 'chat', '', 'prompt-creation', '', folder);
       createPromptForm.reset();
       delete createPromptId.dataset.edited;
       createPromptForm.classList.add('hidden');
-      await loadPromptLibrary();
+      await loadSourcesPanel();
       const filePath = created.path || `library/${id}.md`;
       await openFile(filePath, false);
       state.promptStarter.open({
@@ -654,7 +770,7 @@ export function renderEditorView(container, initialPath = null) {
         }
       });
     } catch (err) {
-      setStatus(libraryStatus, `Could not create prompt: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not create prompt: ${err.message}`, 'danger');
     } finally {
       submit.disabled = false;
     }
@@ -664,6 +780,8 @@ export function renderEditorView(container, initialPath = null) {
   const createSubagentName = container.querySelector('#editor-new-subagent-name');
   const createSubagentId = container.querySelector('#editor-new-subagent-id');
   container.querySelector('#editor-new-subagent').addEventListener('click', () => {
+    container.querySelector('#editor-new-prompt-form').classList.add('hidden');
+    container.querySelector('#editor-new-source-form').classList.add('hidden');
     createSubagentForm.classList.toggle('hidden');
     if (!createSubagentForm.classList.contains('hidden')) createSubagentName.focus();
   });
@@ -683,21 +801,23 @@ export function renderEditorView(container, initialPath = null) {
     const name = createSubagentName.value.trim();
     const id = createSubagentId.value.trim().toLowerCase();
     if (!name || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
-      setStatus(subagentStatus, 'Enter a sub-agent name and a valid file name.', 'danger');
+      setStatus(sourcesStatus, 'Enter a sub-agent name and a valid file name.', 'danger');
       return;
     }
     const description = container.querySelector('#editor-new-subagent-description').value.trim();
+    const folder = await chooseLibraryFolder({ what: `${id}.yaml` });
+    if (folder === null) return;
     const submit = createSubagentForm.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
-      const created = await Api.createSubagent(id, name, description);
+      const created = await Api.createSubagent(id, name, description, folder);
       createSubagentForm.reset();
       delete createSubagentId.dataset.edited;
       createSubagentForm.classList.add('hidden');
-      await loadSubagentLibrary();
+      await loadSourcesPanel();
       await openFile(created.path, false);
     } catch (err) {
-      setStatus(subagentStatus, `Could not create sub-agent: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not create sub-agent: ${err.message}`, 'danger');
     } finally {
       submit.disabled = false;
     }
@@ -856,8 +976,8 @@ export function renderEditorView(container, initialPath = null) {
       updateBytes();
       saveDialog.close();
       workspaceTree.reload();
-      if (!managedSave && targetPath.startsWith('library/')) loadPromptLibrary();
-      if (!managedSave && targetPath.startsWith('subAgentLibrary/')) loadSubagentLibrary();
+      if (!managedSave && targetPath.startsWith('library/')) reloadLibraries();
+      if (!managedSave && isAbsolutePath(targetPath) && /\.(md|ya?ml)$/i.test(targetPath)) reloadLibraries();
       if (!managedSave && targetPath.startsWith('library/') && targetPath.endsWith('.md')) {
         await showToolFit(targetPath);
       }
@@ -990,8 +1110,7 @@ export function renderEditorView(container, initialPath = null) {
   setPanelWidth('left', panels.left.width);
   setPanelWidth('right', panels.right.width);
 
-  loadPromptLibrary();
-  loadSubagentLibrary();
+  reloadLibraries();
 
   if (initialFile?.path) openFile(initialFile.path, initialFile.managedFile === true);
 }

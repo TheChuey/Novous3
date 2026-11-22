@@ -74,7 +74,9 @@ def delete_registered_squad(squad_id: str):
 @router.post("/subagents", status_code=201)
 def create_subagent_definition(request: SubagentCreateRequest):
     try:
-        return squad_registry.create_subagent(request.subagent_id, request.name, request.description)
+        return squad_registry.create_subagent(
+            request.subagent_id, request.name, request.description, folder=request.folder or None
+        )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

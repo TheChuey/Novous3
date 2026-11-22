@@ -7,6 +7,7 @@ import { esc, navigate, openInEditor } from '../shell.js';
 import { renderAgentLibrary } from '../views/agent_library.js';
 import { openSquadMap } from './squad_map.js';
 import { toolOptionGroups } from '../tool_categories.js';
+import { chooseLibraryFolder } from '../folder_picker.js';
 
 let kindFilter = 'all';
 let search = '';
@@ -33,7 +34,7 @@ export function renderAgentsView(container) {
       <form class="card sq-create-card hidden" data-role="create">
         <div class="sq-segmented" role="radiogroup" aria-label="Agent kind">
           <label><input type="radio" name="kind" value="agent" checked> Primary agent <span class="text-muted small">library/*.md</span></label>
-          <label><input type="radio" name="kind" value="subagent"> Sub-agent <span class="text-muted small">subAgentLibrary/*.yaml</span></label>
+          <label><input type="radio" name="kind" value="subagent"> Sub-agent <span class="text-muted small">library/**/*.yaml</span></label>
         </div>
         <div class="form-row mt-2">
           <input class="form-input" name="agent_id" placeholder="id (e.g. reviewer)" maxlength="64" required>
@@ -251,7 +252,10 @@ export function renderAgentsView(container) {
     createError.classList.add('hidden');
     try {
       const id = String(data.get('agent_id')).trim();
-      await Api.createSquadMember(data.get('kind'), id, String(data.get('name')).trim() || id, String(data.get('description')).trim());
+      const folder = await chooseLibraryFolder({ what: `${id}${data.get('kind') === 'subagent' ? '.yaml' : '.md'}` });
+      if (folder === null) return;
+      await Api.createSquadMember(data.get('kind'), id, String(data.get('name')).trim() || id,
+        String(data.get('description')).trim(), folder);
       createForm.reset();
       createForm.classList.add('hidden');
       await load();

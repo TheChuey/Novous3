@@ -182,7 +182,7 @@ class TestChatHealth(unittest.TestCase):
         service = ChatService()
         try:
             with patch("core_engine.logic_core_engine.ollama.chat", side_effect=ConnectionError("down")):
-                result = service.run_single_agent("chat-assitant", "hello", "test-model", session, "workspace")
+                result = service.run_single_agent("knowledge", "hello", "test-model", session, "workspace")
         finally:
             service.reset_session(session)
 
@@ -232,15 +232,15 @@ prompt: |
 
 @pytest.fixture
 def libraries(tmp_path, monkeypatch):
+    # One library: sub-agents sit in a subfolder of it, like library/squads/<squad>/.
     library = tmp_path / "library"
-    subagents = tmp_path / "subAgentLibrary"
-    library.mkdir()
-    subagents.mkdir()
+    subagents = library / "squads" / "team"
+    subagents.mkdir(parents=True)
     (library / "helper.md").write_text(PROMPT, encoding="utf-8")
     (subagents / "worker.yaml").write_text(SUBAGENT, encoding="utf-8")
     monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
-    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", subagents)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
     return library, subagents
 
 
@@ -381,7 +381,7 @@ def test_create_subagent_scaffolds_a_loadable_definition(libraries):
 
     result = squad_registry.create_subagent("doc-writer", 'Doc "Writer": v2', "Writes   docs.\nFast.")
 
-    assert result["path"] == "subAgentLibrary/doc-writer.yaml"
+    assert result["path"] == "library/uncategorized/doc-writer.yaml"
     data, body = agent_library.parse_subagent_yaml("doc-writer")
     assert data["name"] == 'Doc "Writer": v2'
     assert data["description"] == "Writes docs. Fast."
@@ -791,7 +791,7 @@ class TestChatServiceModelLimits(unittest.TestCase):
         from fastapi.testclient import TestClient
         from server import app
 
-        agent_id = "chat-assitant"
+        agent_id = "knowledge"
         session = f"test-context-{agent_id}"
         try:
             response = TestClient(app).get("/api/chat/context",
@@ -815,29 +815,30 @@ from editor.logic_editor import editor_files
 
 
 def test_subagent_yaml_definition_can_be_opened_in_editor():
-    result = editor_files.read_file_content("subAgentLibrary/code-builder.yaml")
+    result = editor_files.read_file_content("library/squads/code-squad/code-builder.yaml")
 
-    assert result["path"] == "subAgentLibrary/code-builder.yaml"
+    assert result["path"] == "library/squads/code-squad/code-builder.yaml"
     assert "id: code-builder" in result["content"]
 
 
-def test_editor_rejects_subagent_paths_outside_yaml_library():
-    with pytest.raises(ValueError, match="Only YAML files directly"):
-        editor_files.resolve_project_path("subAgentLibrary/../library/rag-presenter.md")
-
-    with pytest.raises(ValueError, match="Only YAML files directly"):
-        editor_files.resolve_project_path("subAgentLibrary/nested/worker.yaml")
+def test_editor_rejects_paths_that_leave_the_library():
+    with pytest.raises(ValueError, match="outside agent library"):
+        editor_files.resolve_project_path("library/../server.py")
 
 
-def test_editor_cannot_create_or_delete_subagent_definitions():
-    with pytest.raises(ValueError, match="cannot be created"):
-        editor_files.create_path("subAgentLibrary/new-worker.yaml")
+def test_editor_creates_saves_and_deletes_nested_library_prompts(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    library.mkdir()
+    monkeypatch.setattr(editor_files, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(editor_files, "LIBRARY_ROOT", library)
 
-    with pytest.raises(ValueError, match="cannot be deleted"):
-        editor_files.delete_path("subAgentLibrary/code-builder.yaml")
-
-    with pytest.raises(FileNotFoundError, match="cannot be created"):
-        editor_files.write_file_content("subAgentLibrary/new-worker.yaml", "id: new-worker\n")
+    editor_files.create_path("library/squads/demo/new-worker.yaml")
+    editor_files.write_file_content("library/squads/demo/new-worker.yaml", "id: new-worker\nprompt: hi\n")
+    assert (library / "squads" / "demo" / "new-worker.yaml").read_text(encoding="utf-8").startswith("id: new-worker")
+    tree = editor_files.get_directory_tree("library")
+    assert tree["children"][0]["path"] == "library/squads"
+    editor_files.delete_path("library/squads/demo/new-worker.yaml")
+    assert not (library / "squads" / "demo" / "new-worker.yaml").exists()
 
 # --- Consolidated from test_orchestration.py ---
 
@@ -850,17 +851,17 @@ import yaml
 
 from orchestration.logic_orchestration import pipeline_registry, subagent_runner
 from orchestration.schemas_orchestration import OrchestrationRequest
-from ragMemory.logic_ragMemory import rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_subagent_yaml_loading():
-    yaml_path = REPO_ROOT / "subAgentLibrary" / "code-analyzer.yaml"
+    yaml_path = REPO_ROOT / "library" / "squads" / "rag-squad" / "rag-retriever.yaml"
     assert yaml_path.is_file()
     content = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    assert content["id"] == "code-analyzer"
+    assert content["id"] == "rag-retriever"
     assert content["type"] == "subagent"
 
 
@@ -918,7 +919,7 @@ def test_scratchpad_subagent_result_round_trip(tmp_path, monkeypatch):
 
 
 def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, monkeypatch):
-    prompt = (REPO_ROOT / "library" / "rag-presenter.md").read_text(
+    prompt = (REPO_ROOT / "library" / "squads" / "rag-squad" / "rag-presenter.md").read_text(
         encoding="utf-8"
     )
     assert "Novous chat runtime calls call_subagent" in prompt
@@ -959,17 +960,14 @@ def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, mon
 
     fake_chat.calls = 0
 
-    with patch.object(
-        rag_memory, "search_knowledge_base",
-        return_value={
-            "knowledge_base_id": "branch-1",
-            "knowledge_base": "Test branch",
-            "results": retrieval_payload["results"],
-        },
-    ) as search, patch.object(
-        rag_config, "selected_knowledge_base_id",
-        return_value="branch-1",
-    ), patch(
+    fake_rag = rag_fake_daemon.CURRENT
+    fake_rag.add_base("Test branch", "C:/test-branch", base_id="branch-1")
+    fake_rag.search_result = {
+        "knowledge_base_id": "branch-1",
+        "knowledge_base": "Test branch",
+        "results": retrieval_payload["results"],
+    }
+    with patch(
         "core_engine.logic_core_engine.ollama.chat",
         side_effect=fake_chat,
     ) as chat:
@@ -985,7 +983,9 @@ def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, mon
             chat_service.reset_session("test-rag-presenter-delegation")
 
     assert answer["reply"] == "The source says relevant evidence."
-    search.assert_called_once_with("What does the source say?", 5, "", "branch-1")
+    assert fake_rag.search_calls == [
+        {"query": "What does the source say?", "top_k": 5, "document_path": "", "base_id": "branch-1"}
+    ]
     assert chat.call_count == 2
     assert [event["tool"] for event in answer["tool_events"]] == [
         "call_subagent",
@@ -1238,7 +1238,7 @@ from orchestration.logic_orchestration import (
     telemetry_bus,
 )
 from orchestration.schemas_orchestration import OrchestrationRequest
-from ragMemory.logic_ragMemory import rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 
 
@@ -1331,7 +1331,7 @@ def test_squad_catalog_includes_new_code_subagents():
     agent_ids = {agent["id"] for agent in catalog["agents"]}
     subagent_ids = {agent["id"] for agent in catalog["subagents"]}
     assert "code-planer" in agent_ids
-    assert {"code-builder", "tester", "code-troubleshooter", "problem-statement-builder"} <= subagent_ids
+    assert {"code-builder", "tester", "code-troubleshooter"} <= subagent_ids
 
 
 def test_code_subagents_are_text_only_and_return_one_python_block():
@@ -1544,9 +1544,10 @@ def test_rag_worker_reports_safe_scratchpad_handoff(tmp_path, monkeypatch):
         "results": [{"path": "notes.md", "content": "private evidence", "score": 0.9}],
     }
 
-    with patch.object(rag_memory, "search_knowledge_base", return_value=result_payload), \
-            patch.object(rag_config, "selected_knowledge_base_id", return_value="branch-1"), \
-            telemetry_bus.agent_context(trace_id, "rag-retriever"):
+    fake_rag = rag_fake_daemon.CURRENT
+    fake_rag.add_base("Test branch", "C:/test-branch", base_id="branch-1")
+    fake_rag.search_result = result_payload
+    with telemetry_bus.agent_context(trace_id, "rag-retriever"):
         rag_retriever.run("private query", {})
 
     handoff = next(
@@ -1607,7 +1608,7 @@ def test_text_tool_calls_accept_function_wrapped_objects():
 def test_max_tool_rounds_comes_from_the_agent_definition():
     from core_engine.logic_core_engine import agent_library
 
-    profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / "codingagent.md")
+    profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / "agents" / "codingagent" / "codingagent.md")
     assert Agent(model=None, tools=[], profile=profile).max_tool_rounds == 12
     assert Agent(model=None, tools=[], profile=AgentProfile(id="x")).max_tool_rounds == Agent.MAX_TOOL_ROUNDS
 

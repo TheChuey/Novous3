@@ -69,11 +69,14 @@ def test_prompt_starter_defaults_match_agent_and_subagent_scaffolds(client):
     assert subagent_yaml["type"] == "subagent"
     assert subagent_yaml["name"] == "[SUB-AGENT NAME]"
     assert subagent_yaml["tools"] == ["read_squad_scratchpad", "write_squad_scratchpad"]
-    assert defaults["subagent"]["prompt"] == subagent_yaml["prompt"].replace(
-        'agent: "novous-subagent"', 'agent: "[SUB-AGENT ID]"'
-    )
-    assert 'agent: "[SUB-AGENT ID]"' in defaults["subagent"]["prompt"]
-    assert "You are the [SUB-AGENT NAME]." in defaults["subagent"]["prompt"]
+    # The yaml scaffold (used outside the wizard) keeps fully-written text, but the
+    # wizard's editable prompt body is placeholder-based, same pattern as the agent
+    # template, so Prompt Starter's chain-fill can write each section.
+    assert "You are the [SUB-AGENT NAME]." in subagent_yaml["prompt"]
+    assert "## Role\n[ROLE]" in defaults["subagent"]["prompt"]
+    assert "## Purpose\n[PURPOSE]" in defaults["subagent"]["prompt"]
+    assert "## Boundaries\n[BOUNDARIES]" in defaults["subagent"]["prompt"]
+    assert "## Output Format\n[OUTPUT FORMAT]" in defaults["subagent"]["prompt"]
 
 
 def test_prompt_starter_agent_definition_parses_and_validates_tool_choices(client):

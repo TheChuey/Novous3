@@ -1,3 +1,7 @@
+# Copy of sub-agent 'rag-retriever'.
+# Used by: the knowledge agent (library/agents/knowledge/knowledge.md) via call_subagent.
+# Other copies: library/squads/rag-squad/rag-retriever.yaml (used by rag-squad and rag-presenter).
+# Copies are independent files: a change here does not change the other copy.
 id: rag-retriever
 name: RAG Retrieval Sub-Agent
 description: Background worker that searches knowledge branches and writes retrieved passages to the shared scratchpad.

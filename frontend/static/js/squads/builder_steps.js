@@ -6,6 +6,7 @@ import { Api } from '../api.js';
 import { esc, navigate } from '../shell.js';
 import { renderArchitectCanvas } from './architect_canvas.js';
 import { toolOptionGroups } from '../tool_categories.js';
+import { chooseLibraryFolder, folderSegment } from '../folder_picker.js';
 
 const STEPS = ['Basics', 'Lead agent', 'Members', 'Tools', 'Review'];
 const LEAD_HANDOFF = 'read_squad_scratchpad';
@@ -21,8 +22,53 @@ function sameList(a = [], b = []) {
  */
 export function renderBuilder(host, { overview, initial = null, onSaved, onCancel }) {
   let agents = overview.agents || [];
+  let sources = overview.sources || [];
+  let sourceFilter = 'all';
   const toolCatalog = overview.tools || [];
   const byId = () => Object.fromEntries(agents.map(agent => [agent.id, agent]));
+
+  // --- Library sources: agents grouped by the folder they load from -------------------
+  const sourceOf = agent => agent.source || 'library';
+  const sourceName = path => sources.find(source => source.path === path)?.name || path;
+
+  function sourceBadge(agent) {
+    return agent.external ? `<span class="badge badge-accent sq-source-badge">${esc(sourceName(sourceOf(agent)))}</span>` : '';
+  }
+
+  /** Filter + "manage" controls for the agents a step offers. */
+  function sourceToolbar(list) {
+    const present = sources.filter(source => list.some(agent => sourceOf(agent) === source.path));
+    return `
+      <div class="sq-source-toolbar">
+        <label class="small">Library source
+          <select class="form-select" name="source-filter" aria-label="Filter by library source">
+            <option value="all">All sources (${list.length})</option>
+            ${present.map(source => {
+              const count = list.filter(agent => sourceOf(agent) === source.path).length;
+              return `<option value="${esc(source.path)}" ${sourceFilter === source.path ? 'selected' : ''}>${esc(source.name)} (${count})</option>`;
+            }).join('')}
+          </select>
+        </label>
+        <a class="btn btn-sm" href="/inventory?section=sources" target="_blank" rel="noopener"
+           title="Add or remove library sources in a new tab">Manage library sources</a>
+        <button type="button" class="btn btn-sm" data-act="refresh-agents"
+                title="Reload agents after adding a source">Refresh</button>
+      </div>`;
+  }
+
+  /** Choice cards grouped under each source heading (built-in folders first). */
+  function groupedChoices(list, card) {
+    const shown = sourceFilter === 'all' ? list : list.filter(agent => sourceOf(agent) === sourceFilter);
+    const order = [...sources.map(source => source.path)];
+    shown.forEach(agent => { if (!order.includes(sourceOf(agent))) order.push(sourceOf(agent)); });
+    const groups = order
+      .map(path => [path, shown.filter(agent => sourceOf(agent) === path)])
+      .filter(([, items]) => items.length);
+    if (!groups.length) return '<p class="text-muted small">None available from this source.</p>';
+    return groups.map(([path, items]) => `
+      <h4 class="sq-group-title">${esc(sourceName(path))} <span class="text-muted small">(${items.length})</span></h4>
+      <div class="sq-choice-grid">${items.map(card).join('')}</div>`).join('');
+  }
 
   const draft = {
     squad_id: initial?.squad_id || null,
@@ -105,34 +151,35 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
       return `
         <p class="text-muted small">The lead produces the final answer after sub-agents complete.
           <strong>Optional:</strong> skip if the last member already produces the final output.</p>
+        ${sourceToolbar(primaries)}
         <div class="sq-choice-grid">
           <label class="sq-choice ${!draft.lead ? 'is-selected' : ''}">
             <input type="radio" name="lead" value="" ${!draft.lead ? 'checked' : ''}>
             <strong>No lead</strong>
             <span class="text-muted small">The last member's output becomes the final answer (no synthesis step).</span>
           </label>
-          ${primaries.map(agent => `
+        </div>
+        ${groupedChoices(primaries, agent => `
             <label class="sq-choice ${draft.lead === agent.id ? 'is-selected' : ''}">
               <input type="radio" name="lead" value="${esc(agent.id)}" ${draft.lead === agent.id ? 'checked' : ''}>
               <strong>${esc(agent.name)}</strong>
               <span class="text-muted small">${esc(agent.description || agent.id)}</span>
-              <span class="sq-chip-row">${(agent.tools || []).slice(0, 4).map(t => `<span class="sq-chip">${esc(t)}</span>`).join('')}</span>
-            </label>`).join('')}
-        </div>
+              <span class="sq-chip-row">${sourceBadge(agent)}${(agent.tools || []).slice(0, 4).map(t => `<span class="sq-chip">${esc(t)}</span>`).join('')}</span>
+            </label>`)}
         ${createMemberForm('agent', true)}`;
     }
     if (step === 2) {
       const candidates = agents.filter(agent => (!draft.lead || agent.id !== draft.lead) && agent.kind === 'subagent');
       const group = `
-        <h4 class="sq-group-title">Sub-agents <span class="text-muted small">run one at a time and hand their result to the next step</span></h4>
-        <div class="sq-choice-grid">
-          ${candidates.map(agent => `
+        <p class="text-muted small"><strong>Sub-agents</strong> run one at a time and hand their result to the next step.</p>
+        ${sourceToolbar(candidates)}
+        ${candidates.length ? groupedChoices(candidates, agent => `
             <label class="sq-choice ${draft.members.includes(agent.id) ? 'is-selected' : ''}">
               <input type="checkbox" name="member" value="${esc(agent.id)}" ${draft.members.includes(agent.id) ? 'checked' : ''}>
               <strong>${esc(agent.name)}</strong>
               <span class="text-muted small">${esc(agent.description || agent.id)}</span>
-            </label>`).join('') || '<p class="text-muted small">None available.</p>'}
-        </div>`;
+              ${agent.external ? `<span class="sq-chip-row">${sourceBadge(agent)}</span>` : ''}
+            </label>`) : '<p class="text-muted small">None available.</p>'}`;
       return `
         <div class="sq-two-col">
           <div>
@@ -203,7 +250,7 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
         <summary>Create a new ${allowPrimary ? 'lead agent or sub-agent' : 'sub-agent'}</summary>
         <div class="form-row mt-2">
           <select class="form-select" data-new="kind" aria-label="Kind">
-            <option value="subagent" ${defaultKind === 'subagent' ? 'selected' : ''}>Sub-agent (subAgentLibrary/*.yaml)</option>
+            <option value="subagent" ${defaultKind === 'subagent' ? 'selected' : ''}>Sub-agent (.yaml)</option>
             ${allowPrimary ? `<option value="agent" ${defaultKind === 'agent' ? 'selected' : ''}>Primary agent (library/*.md)</option>` : ''}
           </select>
           <input class="form-input" data-new="id" placeholder="id (e.g. summarizer)" maxlength="64">
@@ -270,6 +317,9 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
         ? [...draft.members, target.value]
         : draft.members.filter(id => id !== target.value);
       render();
+    } else if (target.name === 'source-filter') {
+      sourceFilter = target.value;
+      render();
     } else if (target.dataset.addTool && target.value) {
       setTools(target.dataset.addTool, [...toolsFor(target.dataset.addTool), target.value]);
     }
@@ -303,13 +353,36 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
     else if (act === 'back') { step -= 1; render(); }
     else if (act === 'next' && canAdvance()) { step += 1; render(); }
     else if (act === 'build-tool') navigate('tools');
+    else if (act === 'refresh-agents') {
+      button.disabled = true;
+      try {
+        const fresh = await Api.getSquadsOverview();
+        agents = fresh.agents || agents;
+        sources = fresh.sources || sources;
+        if (sourceFilter !== 'all' && !sources.some(source => source.path === sourceFilter)) sourceFilter = 'all';
+        render();
+      } catch (err) {
+        showError(err.message);
+        button.disabled = false;
+      }
+    }
     else if (act === 'create-member') {
       const form = button.closest('.sq-create');
       const value = key => form.querySelector(`[data-new="${key}"]`).value.trim();
+      // New members are suggested into this squad's own folder: library/squads/<squad>/.
+      const squadFolder = folderSegment(draft.squad_id || draft.name);
+      const folder = await chooseLibraryFolder({
+        suggested: squadFolder ? `squads/${squadFolder}` : '',
+        what: `${value('id') || 'the new member'}${value('kind') === 'subagent' ? '.yaml' : '.md'}`,
+      });
+      if (folder === null) return;
       button.disabled = true;
       try {
-        const created = await Api.createSquadMember(value('kind'), value('id'), value('name') || value('id'), value('description'));
-        agents = (await Api.getSquadsOverview()).agents || agents;
+        const created = await Api.createSquadMember(value('kind'), value('id'), value('name') || value('id'),
+          value('description'), folder);
+        const fresh = await Api.getSquadsOverview();
+        agents = fresh.agents || agents;
+        sources = fresh.sources || sources;
         if (step === 1 && created.kind === 'agent') draft.lead = created.id;
         else if (created.kind === 'subagent' && created.id !== draft.lead && !draft.members.includes(created.id)) {
           draft.members.push(created.id);

@@ -27,15 +27,15 @@ with module-level singletons).
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
 - orchestration/: sequential squad execution, deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
 - squads/: squad definitions and squad-folder management
-- subAgentLibrary/: pure-YAML definitions for background sub-agents
+- library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
-- ragMemory/: named knowledge sources, isolated SQLite indexes, document indexer, background scanner, semantic search
+- ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon
+- mcpServers/: MCP client; discovers tools on independent MCP servers and registers them in the ToolCatalog
 - scratchpadMemory/: shared agent scratchpad (latest reads, workspace maps, sub-agent results) and the separate code scratchpad for the coding agents
 - codebuilder/: code execution pillar (isolated child-process engine in execution.py), sandbox terminal and script files
 - file_manager/: sandboxed file CRUD service and REST/elFinder API
 - tools/: unified workspace file tools, custom-tool promotion, and the agent-facing tool functions
 - frontend/: static assets and HTML pages
-- library/: centralized primary-agent definitions, including rag-presenter
 - test_environment/: sandbox virtualenv, folder allow-list and the Tool Workbench
 - tests/: the full pytest suite for every component
 - about/: app identity source synced to the index page and app documentation

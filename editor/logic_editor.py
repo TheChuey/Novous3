@@ -7,18 +7,21 @@ import time
 import uuid
 from pathlib import Path
 
+from core_engine import logic_library_sources as library_sources
 from editor.schemas_editor import EditorEvent as Event, EditorEventType, EditorSessionInfo
 
 
 class EditorFileOperations:
-    """Workspace-relative file CRUD confined to the project root, the agent library,
-    existing sub-agent YAML files and any absolute folders listed in
-    ``tools/allowed_paths.json``."""
+    """Workspace-relative file CRUD confined to the project root, the agent library
+    (``library/`` and its subfolders), any absolute folders listed in
+    ``tools/allowed_paths.json`` and the agent definitions contributed by the extra
+    sources in ``library/library_paths.json``."""
 
     REPO_ROOT = Path(__file__).resolve().parent.parent
     PROJECT_ROOT = REPO_ROOT / "workspace"
     LIBRARY_ROOT = REPO_ROOT / "library"
-    SUBAGENT_LIBRARY_ROOT = REPO_ROOT / "subAgentLibrary"
+    # Sub-agents live in library/ too; the old name is kept for callers that still use it.
+    SUBAGENT_LIBRARY_ROOT = LIBRARY_ROOT
     ALLOWED_PATHS_CONFIG = REPO_ROOT / "tools" / "allowed_paths.json"
 
     def _configured_write_roots(self) -> list[Path]:
@@ -47,19 +50,16 @@ class EditorFileOperations:
                 candidate.relative_to(allowed_root)
             except ValueError:
                 raise ValueError(f"Access outside agent library '{allowed_root}' is forbidden.") from None
-            return candidate
-
-        if clean_rel == "subAgentLibrary" or clean_rel.startswith("subAgentLibrary/"):
-            allowed_root = self.SUBAGENT_LIBRARY_ROOT.resolve()
-            candidate = (self.REPO_ROOT / clean_rel).resolve()
-            if candidate.parent != allowed_root or candidate.suffix.lower() != ".yaml":
-                raise ValueError(
-                    f"Only YAML files directly inside sub-agent library '{allowed_root}' can be edited."
-                )
+            if candidate.suffix.lower() == ".py" or any(
+                part.startswith(".") or part == "__pycache__" for part in candidate.relative_to(allowed_root).parts
+            ):
+                raise ValueError("Code, cache and hidden index files in the agent library cannot be edited here.")
             return candidate
 
         if root is None and Path(relative_path).is_absolute():
             absolute = Path(os.path.expandvars(relative_path)).expanduser().resolve()
+            if self._is_extra_definition(absolute):
+                return absolute
             allowed_roots = self._configured_write_roots()
             for allowed in allowed_roots:
                 try:
@@ -80,6 +80,14 @@ class EditorFileOperations:
 
         return candidate
 
+    def _is_extra_definition(self, path: Path) -> bool:
+        """An agent file contributed by a folder or file listed in a library sources JSON."""
+        configs = [self.LIBRARY_ROOT / library_sources.LIBRARY_PATHS_FILE]
+        return any(
+            library_sources.is_inside_sources(path, self.LIBRARY_ROOT, configs, suffix)
+            for suffix in library_sources.DEFINITION_SUFFIXES
+        )
+
     def read_file_content(self, relative_path: str) -> dict:
         abs_path = self.resolve_project_path(relative_path)
         if not abs_path.is_file():
@@ -87,23 +95,13 @@ class EditorFileOperations:
         content = abs_path.read_text(encoding="utf-8")
         return {"path": relative_path, "content": content}
 
-    @staticmethod
-    def _is_subagent_path(relative_path: str) -> bool:
-        return relative_path.replace("\\", "/").startswith("subAgentLibrary/")
-
     def write_file_content(self, relative_path: str, content: str) -> dict:
         abs_path = self.resolve_project_path(relative_path)
-        if self._is_subagent_path(relative_path) and not abs_path.is_file():
-            raise FileNotFoundError(
-                f"Sub-agent definition does not exist and cannot be created here: {relative_path}"
-            )
         abs_path.parent.mkdir(parents=True, exist_ok=True)
         abs_path.write_text(content, encoding="utf-8")
         return {"path": relative_path, "bytes_written": len(content.encode('utf-8'))}
 
     def delete_path(self, relative_path: str) -> dict:
-        if self._is_subagent_path(relative_path):
-            raise ValueError("Sub-agent definition files cannot be deleted from the editor.")
         abs_path = self.resolve_project_path(relative_path)
         if abs_path.is_dir():
             if any(abs_path.iterdir()):
@@ -116,8 +114,6 @@ class EditorFileOperations:
         return {"path": relative_path, "deleted": True}
 
     def create_path(self, relative_path: str, kind: str = "file") -> dict:
-        if self._is_subagent_path(relative_path):
-            raise ValueError("New sub-agent definition files cannot be created from the editor.")
         abs_path = self.resolve_project_path(relative_path)
         if abs_path.exists():
             raise FileExistsError(f"Path already exists: {relative_path}")
@@ -139,7 +135,7 @@ class EditorFileOperations:
             tree_root = self.PROJECT_ROOT
             path_prefix = ""
 
-        def _build_tree(p: Path):
+        def _build_tree(p: Path, tree_root: Path = tree_root, path_prefix: str = path_prefix):
             rel = str(p.relative_to(tree_root)).replace("\\", "/")
             if path_prefix:
                 rel = path_prefix if rel == "." else f"{path_prefix}/{rel}"
@@ -152,27 +148,15 @@ class EditorFileOperations:
                     child.is_file() and child.suffix.lower() == ".py"
                 ):
                     continue
-                children.append(_build_tree(child))
+                children.append(_build_tree(child, tree_root, path_prefix))
             return {"name": p.name, "type": "directory", "path": rel, "children": children}
 
         if not target_dir.exists():
             raise FileNotFoundError(f"Directory not found: {relative_path}")
         result = _build_tree(target_dir)
         if not relative_path and self.LIBRARY_ROOT.is_dir():
-            result["children"].append({
-                "name": "library",
-                "type": "directory",
-                "path": "library",
-                "children": [
-                    {
-                        "name": file.name,
-                        "type": "file",
-                        "path": f"library/{file.name}",
-                    }
-                    for file in sorted(self.LIBRARY_ROOT.iterdir(), key=lambda item: item.name.lower())
-                    if file.is_file()
-                ],
-            })
+            # The agent library with its subfolders (squads/, agents/, uncategorized/ ...).
+            result["children"].append(_build_tree(self.LIBRARY_ROOT, self.LIBRARY_ROOT, "library"))
         return result
 
 

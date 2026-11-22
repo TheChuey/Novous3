@@ -26,6 +26,7 @@ import ollama
 import yaml
 
 from core_engine import logic_context_window as context_window
+from core_engine import logic_library_sources as library_sources
 from core_engine.schemas_core_engine import AgentProfile
 from editor.logic_editor import editor_files, session_manager
 from editor.schemas_editor import EditorEventType
@@ -264,11 +265,16 @@ def parse_yaml_frontmatter(raw_text: str) -> dict:
 
 
 class AgentLibrary:
-    """Loads primary agents from ``library/*.md`` and sub-agents from ``subAgentLibrary/*.yaml``."""
+    """Loads primary agents (``*.md``) and sub-agents (``*.yaml``) from the one built-in
+    ``library/`` folder and its subfolders (``squads/<squad>/``, ``agents/<name>/``,
+    ``uncategorized/`` ...), plus any extra folders or files listed in
+    ``library/library_paths.json`` (see ``logic_library_sources``)."""
 
     REPO_ROOT = Path(__file__).resolve().parent.parent
     LIBRARY_ROOT = REPO_ROOT / "library"
-    SUBAGENT_LIBRARY_ROOT = REPO_ROOT / "subAgentLibrary"
+    # Legacy name: sub-agents now live in library/ too. Code should use LIBRARY_ROOT.
+    SUBAGENT_LIBRARY_ROOT = LIBRARY_ROOT
+    LEGACY_SUBAGENT_PATHS_FILE = REPO_ROOT / "subAgentLibrary" / library_sources.SUBAGENT_PATHS_FILE
     AGENT_ENVIRONMENTS = {
         "workspace": LIBRARY_ROOT,
         "codebuilder": LIBRARY_ROOT,
@@ -290,23 +296,97 @@ class AgentLibrary:
         except KeyError as exc:
             raise ValueError(f"Unknown agent environment: {environment}") from exc
 
-    def find_agent_file(self, agent_id: str, environment: str = "workspace") -> Path | None:
-        clean = self.normalize_agent_id(agent_id)
-        candidate = self._get_agents_root(environment) / f"{clean}.md"
-        if candidate.is_file():
-            return candidate
-        return None
+    # --- Definition sources (built-in folder + paths from the sources JSON) ----------
 
-    def _library_file_for(self, agent_id: str) -> Path:
+    @property
+    def library_paths_file(self) -> Path:
+        return self.LIBRARY_ROOT / library_sources.LIBRARY_PATHS_FILE
+
+    @property
+    def subagent_paths_file(self) -> Path:
+        """Sources now live in one file; kept so older callers get the same JSON."""
+        return self.library_paths_file
+
+    @property
+    def source_config_files(self) -> list[Path]:
+        """The sources JSON: each source supplies .md agents and .yaml sub-agents."""
+        return [self.library_paths_file]
+
+    def library_files(self) -> dict[str, Path]:
+        """Every primary-agent Markdown file by id, built-in library/ first."""
+        return library_sources.definition_files(self.LIBRARY_ROOT, self.source_config_files, ".md")[0]
+
+    def subagent_files(self) -> dict[str, Path]:
+        """Every sub-agent YAML file by id, built-in library/ first."""
+        return library_sources.definition_files(self.LIBRARY_ROOT, self.source_config_files, ".yaml")[0]
+
+    def definition_copies(self, suffix: str) -> dict[str, list[Path]]:
+        """Ids with more than one copy inside library/ (``suffix`` '.md' or '.yaml')."""
+        return library_sources.definition_copies(self.LIBRARY_ROOT, suffix)
+
+    def is_builtin(self, path: Path) -> bool:
+        """True for a file anywhere inside library/ (False for extra library sources)."""
+        return library_sources.is_inside_builtin(path, self.LIBRARY_ROOT)
+
+    def definition_folder(self, path: Path) -> str:
+        """The library/ subfolder a built-in definition sits in ('' at the top level or outside)."""
+        return library_sources.builtin_folder(path, self.LIBRARY_ROOT)
+
+    def folder_path(self, folder: str | None) -> Path:
+        """Absolute path of a validated library/ subfolder (default 'uncategorized')."""
+        return self.LIBRARY_ROOT / library_sources.validate_folder(folder)
+
+    def migrate_legacy_sources(self) -> list[str]:
+        """Move entries from the retired subAgentLibrary/subagent_paths.json into
+        library_paths.json (once), then delete the old file. Returns the moved entries."""
+        legacy = self.LEGACY_SUBAGENT_PATHS_FILE
+        if not legacy.is_file():
+            return []
+        records, error = library_sources.load_source_records(legacy)
+        if error:
+            return []
+        current, _ = library_sources.load_source_records(self.library_paths_file)
+        known = {record["path"] for record in current}
+        moved = [record for record in records if record["path"] not in known]
+        if moved:
+            entries = [
+                {"path": record["path"], "name": record["name"]} if record["name"] else record["path"]
+                for record in current + moved
+            ]
+            self.library_paths_file.parent.mkdir(parents=True, exist_ok=True)
+            self.library_paths_file.write_text(json.dumps({"paths": entries}, indent=2) + "\n", encoding="utf-8")
+        legacy.unlink()
+        return [record["path"] for record in moved]
+
+    def find_library_file(self, agent_id: str) -> Path | None:
         clean = self.normalize_agent_id(agent_id)
-        return self.LIBRARY_ROOT / f"{clean}.md"
+        return library_sources.find_definition(self.LIBRARY_ROOT, self.source_config_files, ".md", clean)
+
+    def find_subagent_file(self, subagent_id: str) -> Path | None:
+        clean = self.normalize_agent_id(subagent_id)
+        return library_sources.find_definition(
+            self.LIBRARY_ROOT, self.source_config_files, ".yaml", clean
+        )
+
+    def definition_source(self, path: Path) -> str:
+        """Which source a definition file came from ('library' or the raw sources entry)."""
+        return library_sources.source_for(path, self.LIBRARY_ROOT, self.source_config_files)
+
+    def display_path(self, path: Path) -> str:
+        return library_sources.display_path(path, self.REPO_ROOT)
+
+    def find_agent_file(self, agent_id: str, environment: str = "workspace") -> Path | None:
+        self._get_agents_root(environment)
+        return self.find_library_file(agent_id)
 
     def parse_subagent_yaml(self, subagent_id: str) -> tuple[dict, str]:
-        """Load a pure-YAML sub-agent definition from subAgentLibrary/."""
+        """Load a pure-YAML sub-agent definition from library/ or an extra source."""
         clean = self.normalize_agent_id(subagent_id)
-        subagent_file = self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if not subagent_file.is_file():
-            raise FileNotFoundError(f"Sub-agent definition not found: {subagent_file}")
+        subagent_file = self.find_subagent_file(clean)
+        if subagent_file is None:
+            raise FileNotFoundError(
+                f"Sub-agent definition not found: {clean}.yaml (searched library/ and library sources)"
+            )
         data = yaml.safe_load(subagent_file.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise ValueError(f"Sub-agent definition must be a YAML mapping: {subagent_file}")
@@ -401,45 +481,37 @@ class AgentLibrary:
         raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
 
     def list_agents(self, environment: str | None = None) -> list[dict]:
-        seen: set[str] = set()
         agents: list[dict] = []
-        roots: list[Path] = [self.LIBRARY_ROOT]
         load_errors: dict[str, str] = {}
 
         if environment is not None:
-            roots = [self._get_agents_root(environment)]
+            self._get_agents_root(environment)
 
-        for root in roots:
-            if not root.is_dir():
+        for agent_id, child in sorted(self.library_files().items(), key=lambda item: item[1].name.lower()):
+            try:
+                profile = self.load_agent_definition_from_md(child)
+                metadata = parse_yaml_frontmatter(child.read_text(encoding="utf-8"))
+            except Exception as exc:
+                load_errors[agent_id] = str(exc)
                 continue
-            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                if child.suffix.lower() != ".md":
-                    continue
-                agent_id = child.stem
-                if agent_id in seen:
-                    continue
-                try:
-                    profile = self.load_agent_definition_from_md(child)
-                    metadata = parse_yaml_frontmatter(child.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    load_errors[agent_id] = str(exc)
-                    continue
-                agent_environment = metadata.get("environment", "workspace")
-                if environment is not None and agent_environment != environment:
-                    continue
-                seen.add(agent_id)
-                agents.append({
-                    "id": profile.id,
-                    "name": profile.name,
-                    "description": profile.description,
-                    "mode": profile.mode,
-                    "model": profile.model,
-                    "squad": "",
-                    "tools": profile.tools,
-                    "has_markdown": True,
-                    "environment": agent_environment,
-                    "path": child.relative_to(self.REPO_ROOT).as_posix(),
-                })
+            agent_environment = metadata.get("environment", "workspace")
+            if environment is not None and agent_environment != environment:
+                continue
+            agents.append({
+                "id": profile.id,
+                "name": profile.name,
+                "description": profile.description,
+                "mode": profile.mode,
+                "model": profile.model,
+                "squad": "",
+                "tools": profile.tools,
+                "has_markdown": True,
+                "environment": agent_environment,
+                "path": self.display_path(child),
+                "external": not self.is_builtin(child),
+                "folder": self.definition_folder(child),
+                "source": self.definition_source(child),
+            })
 
         self.load_errors = load_errors
         return agents
@@ -451,21 +523,21 @@ class AgentLibrary:
     def _definition_file(self, kind: str, agent_id: str) -> Path:
         clean = self.normalize_agent_id(agent_id)
         if kind == "prompt":
-            path = self.LIBRARY_ROOT / f"{clean}.md"
+            path, expected = self.find_library_file(clean), f"{clean}.md in library/"
         elif kind == "subagent":
-            path = self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
+            path, expected = self.find_subagent_file(clean), f"{clean}.yaml in library/"
         else:
             raise ValueError(f"Unknown definition kind: {kind}")
-        if not path.is_file():
-            raise FileNotFoundError(f"Definition not found: {path.relative_to(self.REPO_ROOT).as_posix()}")
+        if path is None:
+            raise FileNotFoundError(f"Definition not found: {expected}")
         return path
 
     def definition_kind(self, agent_id: str) -> str | None:
-        """'prompt' for a library/ agent, 'subagent' for a subAgentLibrary/ worker, else None."""
+        """'prompt' for an agent (.md), 'subagent' for a sub-agent worker (.yaml), else None."""
         clean = self.normalize_agent_id(agent_id)
-        if (self.LIBRARY_ROOT / f"{clean}.md").is_file():
+        if self.find_library_file(clean) is not None:
             return "prompt"
-        if (self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml").is_file():
+        if self.find_subagent_file(clean) is not None:
             return "subagent"
         return None
 
@@ -526,7 +598,7 @@ class AgentLibrary:
         return {
             "kind": kind,
             "agent_id": path.stem,
-            "path": path.relative_to(self.REPO_ROOT).as_posix(),
+            "path": self.display_path(path),
             "mode": str(data.get("mode") or "agent"),
             "tools": [str(tool) for tool in (data.get("tools") or [])],
             "subagents": self._parse_subagents_section(body or []),
@@ -666,8 +738,8 @@ class AgentLibrary:
                 continue
             if kind == "subagent" and subagent_id == agent_id:
                 raise ValueError("A sub-agent cannot list itself as a sub-agent.")
-            if not (self.SUBAGENT_LIBRARY_ROOT / f"{subagent_id}.yaml").is_file():
-                raise ValueError(f"Sub-agent not found in subAgentLibrary/: {subagent_id}")
+            if self.find_subagent_file(subagent_id) is None:
+                raise ValueError(f"Sub-agent not found in library/: {subagent_id}")
             usage = str(entry.get("usage") or "").strip()
             if len(usage) > self.MAX_USAGE_LENGTH:
                 raise ValueError(f"Usage note for {subagent_id} is longer than {self.MAX_USAGE_LENGTH} characters.")
@@ -681,9 +753,8 @@ class AgentLibrary:
         """Re-render only the '## Available Tools' section of every prompt and sub-agent that
         uses ``tool_name``, so a saved prompt description reaches them. The tools list, mode
         and sub-agent section are left as they are."""
-        targets = [("prompt", path.stem) for path in sorted(self.LIBRARY_ROOT.glob("*.md"))]
-        if self.SUBAGENT_LIBRARY_ROOT.is_dir():
-            targets += [("subagent", path.stem) for path in sorted(self.SUBAGENT_LIBRARY_ROOT.glob("*.yaml"))]
+        targets = [("prompt", agent_id) for agent_id in sorted(self.library_files())]
+        targets += [("subagent", agent_id) for agent_id in sorted(self.subagent_files())]
         refreshed = []
         for kind, agent_id in targets:
             try:
@@ -706,9 +777,8 @@ class AgentLibrary:
 
     def refresh_all_tool_sections(self) -> list[str]:
         """Re-render the '## Available Tools' section in every agent and sub-agent."""
-        targets = [("prompt", path.stem) for path in sorted(self.LIBRARY_ROOT.glob("*.md"))]
-        if self.SUBAGENT_LIBRARY_ROOT.is_dir():
-            targets += [("subagent", path.stem) for path in sorted(self.SUBAGENT_LIBRARY_ROOT.glob("*.yaml"))]
+        targets = [("prompt", agent_id) for agent_id in sorted(self.library_files())]
+        targets += [("subagent", agent_id) for agent_id in sorted(self.subagent_files())]
         refreshed = []
         for kind, agent_id in targets:
             try:
@@ -1300,11 +1370,18 @@ class Agent:
             param_name: param.default == inspect.Parameter.empty
             for param_name, param in sig.parameters.items()
         }
-        return self.tool_schema(
+        schema = self.tool_schema(
             name,
             tool_catalog.prompt_text(name) or (doc.splitlines()[0] if doc else ""),
             parameters,
         )
+        # Tools from MCP servers carry their own parameter descriptions.
+        own = getattr(func, "parameter_descriptions", None) or {}
+        properties = schema["function"]["parameters"]["properties"]
+        for param_name, description in own.items():
+            if description and param_name in properties:
+                properties[param_name]["description"] = description
+        return schema
 
 
 # --- Tool catalog --------------------------------------------------------------------
@@ -1320,6 +1397,8 @@ class ToolCatalog:
     REPO_ROOT = Path(__file__).resolve().parent.parent
     TOOLS_DIR = REPO_ROOT / "tools"
     FIRST_PARTY_MODULES = ("tools.logic_tools",)
+    # Modules exposing ``catalog_tools() -> [(name, provider, function)]``, synced on every load.
+    DYNAMIC_TOOL_SOURCES = ("mcpServers.interface_mcpServers",)
     NON_PLUGIN_FILES = {"__init__.py", "interface_tools.py", "schemas_tools.py", "logic_tools.py"}
     PROMPT_DESCRIPTIONS_PATH = TOOLS_DIR / "data" / "tool_prompts.json"
     _prompt_lock = threading.Lock()
@@ -1360,13 +1439,31 @@ class ToolCatalog:
         "max_bytes": "Maximum number of bytes to read.",
     }
 
-    def prompt_overrides(self) -> dict[str, str]:
-        """Return the saved prompt descriptions, keyed by tool name (empty when none saved)."""
+    def _prompt_entries(self) -> dict[str, dict]:
+        """Raw tool_prompts.json entries, normalized to {"title": str, "prompt": str} each.
+        A legacy bare-string entry (the only shape this file used before titles existed) is
+        read as prompt-only with no title, so old data keeps working unchanged."""
         try:
             data = json.loads(self.PROMPT_DESCRIPTIONS_PATH.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return {str(name): str(text) for name, text in data.items() if str(text).strip()} if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        entries = {}
+        for name, value in data.items():
+            if isinstance(value, dict):
+                prompt = str(value.get("prompt", "")).strip()
+                title = str(value.get("title", "")).strip()
+            else:
+                prompt = str(value).strip()
+                title = ""
+            if prompt or title:
+                entries[str(name)] = {"title": title, "prompt": prompt}
+        return entries
+
+    def prompt_overrides(self) -> dict[str, str]:
+        """Return the saved prompt descriptions, keyed by tool name (empty when none saved)."""
+        return {name: entry["prompt"] for name, entry in self._prompt_entries().items() if entry["prompt"]}
 
     def prompt_text(self, name: str) -> str | None:
         """Prompt wording for a tool as the LLM sees it (one line), or None to use the docstring."""
@@ -1374,21 +1471,46 @@ class ToolCatalog:
         cleaned = " ".join(text.split())
         return cleaned or None
 
+    def title_text(self, name: str) -> str | None:
+        """Saved display title for a tool, or None if it has none."""
+        title = self._prompt_entries().get(name, {}).get("title", "")
+        return title or None
+
+    def _write_prompt_entries(self, entries: dict[str, dict]) -> None:
+        self.PROMPT_DESCRIPTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.PROMPT_DESCRIPTIONS_PATH.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temp_path.replace(self.PROMPT_DESCRIPTIONS_PATH)
+
     def set_prompt_description(self, name: str, text: str) -> None:
         """Save (or, when blank, clear) the prompt wording for a registered tool."""
         self.load_tools()
         if name not in self.registry:
             raise ValueError(f"Tool '{name}' is not registered.")
         with self._prompt_lock:
-            data = self.prompt_overrides()
-            if text.strip():
-                data[name] = text.strip()
+            entries = self._prompt_entries()
+            current = entries.get(name, {"title": "", "prompt": ""})
+            current["prompt"] = text.strip()
+            if current["title"] or current["prompt"]:
+                entries[name] = current
             else:
-                data.pop(name, None)
-            self.PROMPT_DESCRIPTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = self.PROMPT_DESCRIPTIONS_PATH.with_suffix(".tmp")
-            temp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            temp_path.replace(self.PROMPT_DESCRIPTIONS_PATH)
+                entries.pop(name, None)
+            self._write_prompt_entries(entries)
+
+    def set_tool_title(self, name: str, text: str) -> None:
+        """Save (or, when blank, clear) the display title for a registered tool."""
+        self.load_tools()
+        if name not in self.registry:
+            raise ValueError(f"Tool '{name}' is not registered.")
+        with self._prompt_lock:
+            entries = self._prompt_entries()
+            current = entries.get(name, {"title": "", "prompt": ""})
+            current["title"] = text.strip()
+            if current["title"] or current["prompt"]:
+                entries[name] = current
+            else:
+                entries.pop(name, None)
+            self._write_prompt_entries(entries)
 
     def tool_parameters(self, name: str) -> list[dict]:
         """Return parameter details for a registered tool: name, required, description, default."""
@@ -1396,10 +1518,11 @@ class ToolCatalog:
         if not meta or "function" not in meta:
             return []
         sig = inspect.signature(meta["function"])
+        own_descriptions = getattr(meta["function"], "parameter_descriptions", None) or {}
         params = []
         for pname, param in sig.parameters.items():
             required = param.default == inspect.Parameter.empty
-            desc = self.PARAMETER_DESCRIPTIONS.get(pname, "")
+            desc = own_descriptions.get(pname) or self.PARAMETER_DESCRIPTIONS.get(pname, "")
             entry: dict = {"name": pname, "required": required, "description": desc}
             if not required and param.default is not None and str(param.default) != "":
                 entry["default"] = str(param.default)
@@ -1416,6 +1539,7 @@ class ToolCatalog:
         "orchestration": "orchestration.interface_orchestration",
         "scratchpadMemory": "scratchpadMemory.interface_scratchpadMemory",
         "ragMemory": "ragMemory.interface_ragMemory",
+        "mcpServers": "mcpServers.interface_mcpServers",
         "tools": "tools.interface_tools",
         "tools.logic_tools": "tools.logic_tools",
         "tools.promoted_tools": "tools.promoted_tools",
@@ -1498,6 +1622,38 @@ class ToolCatalog:
                 self.load_errors.pop(f"builtin:{name}", None)
             except ValueError as exc:
                 self.load_errors[f"builtin:{name}"] = str(exc)
+
+        for module_name in self.DYNAMIC_TOOL_SOURCES:
+            self._load_dynamic(module_name)
+
+    def _load_dynamic(self, module_name: str) -> None:
+        """Sync tools from a dynamic source (MCP servers): add new ones, drop ones that are gone.
+
+        Never clears the registry, so agents using other tools are unaffected. Built-in and
+        first-party tools win a name clash; the clash is reported in ``load_errors``.
+        """
+        key = f"dynamic:{module_name}"
+        try:
+            entries = importlib.import_module(module_name).catalog_tools()
+        except Exception as exc:
+            self.load_errors[key] = str(exc)
+            return
+        self.load_errors.pop(key, None)
+        current = {name for name, _provider, _func in entries}
+        for name, meta in list(self.registry.items()):
+            if meta.get("dynamic_source") == module_name and name not in current:
+                self.registry.pop(name, None)
+                self.load_errors.pop(f"{key}:{name}", None)
+        for name, provider, func in entries:
+            existing = self.registry.get(name)
+            if existing and existing.get("dynamic_source") == module_name and existing["function"] is not func:
+                self.registry.pop(name, None)  # The server changed this tool's schema.
+            try:
+                self._register(func, name, provider)
+                self.registry[name]["dynamic_source"] = module_name
+                self.load_errors.pop(f"{key}:{name}", None)
+            except ValueError as exc:
+                self.load_errors[f"{key}:{name}"] = str(exc)
 
     def _load_first_party(self, module_name: str, reload: bool) -> None:
         """Import a first-party tool module once; on reload re-register its tools."""
@@ -1610,7 +1766,7 @@ class ToolCatalog:
         for agents_dir in agent_dirs:
             try:
                 if agents_dir.is_dir():
-                    for agent_file in sorted(agents_dir.glob("*.md")):
+                    for agent_file in agent_library.library_files().values():
                         try:
                             raw = agent_file.read_text(encoding="utf-8")
                             meta = parse_yaml_frontmatter(raw)

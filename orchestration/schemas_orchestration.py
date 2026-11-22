@@ -37,7 +37,7 @@ class OrchestrationRequest(BaseModel):
     )
     subagents: List[str] = Field(
         default_factory=list,
-        description="Ordered sub-agent IDs from subAgentLibrary/.",
+        description="Ordered sub-agent IDs from library/.",
     )
     workflow_action: Literal["all", "plan", "build", "test", "fix", "troubleshoot"] = Field(
         default="all",
@@ -83,6 +83,7 @@ class SubagentCreateRequest(BaseModel):
     subagent_id: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class OrchestrationResponse(BaseModel):

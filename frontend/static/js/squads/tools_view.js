@@ -1,11 +1,12 @@
 /**
- * Tools section: the tool catalog with who uses each tool, attaching tools to agents, and
- * the Tool Workbench (generate → test → promote) for building new ones.
+ * Tools section: build new tools (guided wizard, drafts, Tool Workbench: generate → test →
+ * promote). The tool catalog and registered tool library live in the Inventory.
+ * payload.tool (a tool name) loads that registered tool into the Workbench for testing.
  */
 import { Api } from '../api.js';
-import { esc } from '../shell.js';
+import { esc, navigate } from '../shell.js';
 import { renderTestingView } from '../testing.js';
-import { groupTools, toolCategory } from '../tool_categories.js';
+import { renderToolWizard } from '../tool_wizard.js';
 
 export function renderToolsView(container, payload = null) {
   let attachTo = payload?.attachTo || '';
@@ -13,68 +14,39 @@ export function renderToolsView(container, payload = null) {
     <div class="sq-page">
       <header class="sq-page-head">
         <div>
-          <h2>Tools</h2>
-          <p class="text-muted">Give agents the abilities they need. Build a new tool below, test it, promote it, then attach it.</p>
+          <h2>Tool Builder</h2>
+          <p class="text-muted">Give agents the abilities they need. Start the guided wizard to build a new tool, or work directly in the Workbench below.
+            Browse, edit and attach existing tools in the <a href="#" data-act="open-inventory">Inventory</a>.</p>
         </div>
+        <button type="button" class="btn" data-act="open-inventory">Tool catalog &amp; library</button>
       </header>
       <div class="sq-msg sq-msg-ok hidden" data-role="promoted" role="status"></div>
-      <section class="card">
+      <p class="small text-danger hidden" data-role="error" role="alert"></p>
+      <section class="card" data-role="drafts-card">
         <div class="card-head">
-          <h3>Tool catalog</h3>
-          <input class="form-input sq-search" type="search" placeholder="Filter tools" aria-label="Filter tools">
+          <h3>Unpromoted drafts</h3>
+          <button type="button" class="btn btn-primary" data-act="new-tool">+ New Tool</button>
         </div>
-        <p class="small text-danger hidden" data-role="error" role="alert"></p>
-        <div class="sq-tool-catalog" data-role="catalog"><p class="text-muted small">Loading tools…</p></div>
+        <div class="tw-drafts-list" data-role="drafts"><p class="text-muted small">Loading drafts…</p></div>
       </section>
+      <div data-role="wizard-host"></div>
       <div data-role="workbench"></div>
     </div>`;
 
-  const catalog = container.querySelector('[data-role="catalog"]');
   const errorBox = container.querySelector('[data-role="error"]');
   const promoted = container.querySelector('[data-role="promoted"]');
+  const draftsBox = container.querySelector('[data-role="drafts"]');
+  const wizardHost = container.querySelector('[data-role="wizard-host"]');
+  const sections = [...container.querySelectorAll('.sq-page > section'), container.querySelector('[data-role="workbench"]')];
   let overview = { agents: [], tools: [] };
-  let filter = '';
 
   const agentOptions = (exclude = []) => overview.agents
     .filter(agent => !exclude.includes(agent.id))
     .map(agent => `<option value="${esc(agent.id)}" ${agent.id === attachTo ? 'selected' : ''}>${esc(agent.name)} (${agent.kind === 'agent' ? 'primary' : 'sub-agent'})</option>`)
     .join('');
 
-  function render() {
-    const term = filter.toLowerCase();
-    const tools = overview.tools.filter(tool =>
-      !term || `${tool.name} ${tool.provider} ${tool.description} ${toolCategory(tool)}`.toLowerCase().includes(term));
-    catalog.innerHTML = groupTools(tools).map(([category, items]) => `
-      <section class="sq-tool-category" aria-label="${esc(category)}">
-      <h4>${esc(category)} <span class="text-muted small">(${items.length})</span></h4>
-      ${items.map(tool => {
-      const users = overview.agents.filter(agent => agent.tools.includes(tool.name));
-      const description = Array.isArray(tool.description) ? tool.description.join(' ') : (tool.description || '');
-      return `
-        <div class="sq-tool-item" data-tool="${esc(tool.name)}">
-          <div>
-            <strong>${esc(tool.name)}</strong> <span class="badge">${esc(tool.provider)}</span>
-            ${tool.custom ? '<span class="badge badge-accent">custom</span>' : ''}
-            <p class="text-muted small">${esc(description.split('\n')[0] || 'No description.')}</p>
-            <code class="small">${esc(tool.signature)}</code>
-          </div>
-          <div class="sq-tool-users">
-            <span class="small text-muted">${users.length ? `Used by ${users.map(u => esc(u.name)).join(', ')}` : 'Not used by any agent'}</span>
-            <span class="sq-tool-add">
-              <select class="form-select" aria-label="Agent to attach ${esc(tool.name)} to">
-                <option value="">Attach to…</option>${agentOptions(users.map(u => u.id))}
-              </select>
-              <button type="button" class="btn btn-sm" data-attach>Attach</button>
-            </span>
-          </div>
-        </div>`;
-      }).join('')}
-      </section>`).join('') || '<p class="text-muted small">No tools match.</p>';
-  }
-
   async function load() {
     overview = await Api.getSquadsOverview();
-    render();
   }
 
   async function attach(agentId, tool) {
@@ -91,18 +63,55 @@ export function renderToolsView(container, payload = null) {
     }
   }
 
-  container.querySelector('.sq-search').addEventListener('input', event => {
-    filter = event.target.value;
-    render();
-  });
-  catalog.addEventListener('click', async event => {
-    const button = event.target.closest('[data-attach]');
-    if (!button) return;
-    const row = button.closest('[data-tool]');
-    const agentId = row.querySelector('select').value;
-    if (agentId) await attach(agentId, row.dataset.tool);
-  });
+  async function loadDrafts() {
+    try {
+      const { drafts } = await Api.listToolDrafts();
+      draftsBox.innerHTML = drafts.length ? `
+        <div class="tw-drafts-list">${drafts.map(draft => `
+          <div class="tw-draft-item" data-draft="${esc(draft.draft_id)}">
+            <span><strong>${esc(draft.title || draft.name || 'Untitled tool')}</strong>
+              <span class="text-muted small">Step ${draft.step + 1} of 6 · updated ${esc(new Date(draft.updated_at).toLocaleString())}</span></span>
+            <span class="tw-draft-item-actions">
+              <button type="button" class="btn btn-sm" data-act="resume-draft">Resume</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-act="discard-draft">Discard</button>
+            </span>
+          </div>`).join('')}</div>`
+        : '<p class="text-muted small">No drafts in progress.</p>';
+    } catch (err) {
+      draftsBox.innerHTML = `<p class="text-danger small">Could not load drafts: ${esc(err.message)}</p>`;
+    }
+  }
 
+  function setSectionsHidden(hidden) {
+    sections.forEach(section => section.hidden = hidden);
+  }
+
+  function openWizard(draftId = null) {
+    setSectionsHidden(true);
+    const host = document.createElement('div');
+    wizardHost.replaceChildren(host);
+    renderToolWizard(host, {
+      draftId,
+      onCancel: () => { wizardHost.replaceChildren(); setSectionsHidden(false); loadDrafts(); },
+      onPromoted: async () => { await load(); await loadDrafts(); },
+    });
+  }
+
+  container.querySelectorAll('[data-act="open-inventory"]').forEach(control =>
+    control.addEventListener('click', event => {
+      event.preventDefault();
+      navigate('inventory', { section: 'tools' });
+    }));
+  container.querySelector('[data-act="new-tool"]').addEventListener('click', () => openWizard());
+  draftsBox.addEventListener('click', async event => {
+    const row = event.target.closest('[data-draft]');
+    if (!row) return;
+    if (event.target.closest('[data-act="resume-draft"]')) { openWizard(row.dataset.draft); return; }
+    if (event.target.closest('[data-act="discard-draft"]') && confirm('Discard this draft? This cannot be undone.')) {
+      await Api.deleteToolDraft(row.dataset.draft);
+      await loadDrafts();
+    }
+  });
   // A tool promoted in the workbench can be attached straight away.
   container.addEventListener('novous:tool-promoted', async event => {
     const name = event.detail.name;
@@ -120,8 +129,25 @@ export function renderToolsView(container, payload = null) {
     });
   });
 
-  renderTestingView(container.querySelector('[data-role="workbench"]'));
+  const workbench = renderTestingView(container.querySelector('[data-role="workbench"]'));
+  const url = new URL(window.location.href);
+  const testTool = payload?.tool || url.searchParams.get('tool');
+  if (url.searchParams.has('tool')) {
+    // Consume the hand-off from the standalone Inventory page so a later visit starts clean.
+    url.searchParams.delete('tool');
+    history.replaceState(null, '', url);
+  }
+  if (testTool) {
+    Api.getWorkbenchTool(testTool)
+      .then(tool => workbench.loadTool(tool))
+      .catch(err => {
+        errorBox.textContent = `Could not load ${testTool}: ${err.message}`;
+        errorBox.classList.remove('hidden');
+      });
+  }
   load().catch(err => {
-    catalog.innerHTML = `<p class="text-danger small">Could not load tools: ${esc(err.message)}</p>`;
+    errorBox.textContent = `Could not load agents: ${err.message}`;
+    errorBox.classList.remove('hidden');
   });
+  loadDrafts();
 }

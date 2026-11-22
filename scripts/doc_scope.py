@@ -29,6 +29,7 @@ EXCLUDE_DIRS = {
     "test_agents",
     "test_reports",
     "model_logs",
+    "archive",  # retired prompts and loose copies, not application source
 }
 
 INCLUDE_EXT = {
@@ -56,6 +57,8 @@ PRIVATE_DIRS = ("ragMemory/data", "scratchpadMemory/data", "modelProfiles/data")
 PRIVATE_CONTENT_FILES = (
     "ragMemory/rag_config.json",
     "tools/allowed_paths.json",
+    "mcpServers/mcp_servers.json",
+    "library/library_paths.json",
 )
 
 # The workspace package holds the canonical project state next to locally
@@ -69,6 +72,9 @@ SKIP_FILES = {
     "novous2-ai-builder-prompt-v2.md",
     "rag_config.json",
     "SubAgentOrchastrationPlan.md",
+    # Library sync indexes: local runtime state that records where definitions were found.
+    ".library_index.json",
+    ".subagent_index.json",
 }
 SKIP_PREFIXES = ("NOVOUS_APP_SNAPSHOT", "NOVOUS2_APP_SNAPSHOT", "MASTER_COPY")
 

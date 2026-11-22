@@ -10,11 +10,13 @@ from test_environment.logic_test_environment import (
     tool_workbench,
 )
 from test_environment.logic_test_suites import test_suite_store
+from test_environment.logic_tool_drafts import tool_drafts
 from test_environment.schemas_test_environment import (
     SandboxCheckRequest,
     SandboxInstallRequest,
     SuiteRunRequest,
     SuiteSaveRequest,
+    ToolDraftPayload,
     ToolWorkbenchGenerateRequest,
     ToolWorkbenchLLMRequest,
     ToolWorkbenchRequest,
@@ -26,7 +28,10 @@ router = APIRouter()
 
 @router.post("/api/testing/tool-workbench/execute")
 def api_execute_tool_test(req: ToolWorkbenchRequest):
-    return tool_workbench.run_python_tool(req.tool_code, req.function_input, timeout=req.timeout_seconds)
+    return tool_workbench.run_python_tool(
+        req.tool_code, req.function_input, timeout=req.timeout_seconds,
+        allow_internal_imports=bool(req.internal_modules),
+    )
 
 
 @router.post("/api/testing/tool-workbench/test-harness")
@@ -43,6 +48,7 @@ def api_test_tool_with_llm(req: ToolWorkbenchLLMRequest):
         return tool_workbench.test_with_llm(
             req.tool_code, req.model, req.user_prompt, req.timeout_seconds,
             execute=req.execute, description=req.description,
+            allow_internal_imports=bool(req.internal_modules),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -53,7 +59,9 @@ def api_test_tool_with_llm(req: ToolWorkbenchLLMRequest):
 @router.post("/api/testing/tool-workbench/generate-function")
 def api_generate_tool_function(req: ToolWorkbenchGenerateRequest):
     try:
-        generated = tool_workbench.generate_python_function(req.description, req.model)
+        generated = tool_workbench.generate_python_function(
+            req.description, req.model, expected_parameters=req.expected_parameters,
+        )
     except ValueError as exc:
         return {"status": "ERROR", "error_code": "ERR_INVALID_GENERATED_FUNCTION",
                 "message": str(exc), "code": None, "function_name": None}
@@ -65,7 +73,10 @@ def api_generate_tool_function(req: ToolWorkbenchGenerateRequest):
 @router.post("/api/testing/tool-workbench/promote")
 def api_promote_tool(req: ToolWorkbenchRequest):
     try:
-        return tool_workbench.promote(req.tool_code, req.function_input, req.timeout_seconds)
+        return tool_workbench.promote(
+            req.tool_code, req.function_input, req.timeout_seconds,
+            allow_internal_imports=bool(req.internal_modules),
+        )
     except PromotionTestFailed as exc:
         raise HTTPException(
             status_code=400,
@@ -80,6 +91,11 @@ def api_promote_tool(req: ToolWorkbenchRequest):
 @router.get("/api/sandbox/packages")
 def api_sandbox_packages():
     return {"exists": sandbox_env.exists(), "packages": sandbox_env.list_packages()}
+
+
+@router.get("/api/testing/tool-workbench/internal-modules")
+def api_list_internal_modules():
+    return {"modules": sandbox_env.list_internal_modules()}
 
 
 @router.post("/api/sandbox/check")
@@ -120,6 +136,34 @@ def api_delete_workbench_tool(tool_name: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not delete tool: {exc}") from exc
+
+
+# --- Tool Creation Wizard drafts --------------------------------------------------
+
+@router.get("/api/testing/tool-workbench/drafts")
+def api_list_tool_drafts():
+    return {"drafts": tool_drafts.list_drafts()}
+
+
+@router.get("/api/testing/tool-workbench/drafts/{draft_id}")
+def api_get_tool_draft(draft_id: str):
+    try:
+        return tool_drafts.get_draft(draft_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.put("/api/testing/tool-workbench/drafts/{draft_id}")
+def api_save_tool_draft(draft_id: str, req: ToolDraftPayload):
+    try:
+        return tool_drafts.save_draft(draft_id, req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/api/testing/tool-workbench/drafts/{draft_id}")
+def api_delete_tool_draft(draft_id: str):
+    return tool_drafts.delete_draft(draft_id)
 
 
 # --- Saved test suites -----------------------------------------------------------

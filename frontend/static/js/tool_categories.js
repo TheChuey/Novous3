@@ -20,13 +20,17 @@ const CATEGORIES = [
     'run_code_in_editor', 'preview_editor_code', 'inspect_http_routes', 'preview_code_change',
   ] },
   { label: 'User interaction & utilities', names: ['ask_user_window', 'ask_user_questions', 'calculator'] },
+  { label: 'MCP server tools', names: [] },
   { label: 'Other tools', names: [] },
 ];
 
 const byName = new Map(CATEGORIES.flatMap(category => category.names.map(name => [name, category.label])));
 
 export function toolCategory(tool) {
-  return byName.get(tool.name) || 'Other tools';
+  if (byName.has(tool.name)) return byName.get(tool.name);
+  // Tools discovered on MCP servers (provider "mcp:<server id>") group together.
+  if (String(tool.provider || '').startsWith('mcp:')) return 'MCP server tools';
+  return 'Other tools';
 }
 
 export function groupTools(tools) {

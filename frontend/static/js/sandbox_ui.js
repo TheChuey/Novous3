@@ -56,7 +56,8 @@ export function promptInstall(missing) {
       const input = document.createElement('input');
       input.className = 'form-input question-dialog-input';
       input.value = missing.map(item => item.package).join(' ');
-      input.setAttribute('aria-label', 'Packages to install (space separated)');
+      input.placeholder = 'package names only, e.g. requests pandas';
+      input.setAttribute('aria-label', 'Packages to install (space separated, no "pip install" prefix)');
       const log = document.createElement('pre');
       log.className = 'tool-workbench-output';
       log.hidden = true;
@@ -76,7 +77,9 @@ export function promptInstall(missing) {
 
       cancel.addEventListener('click', () => { close(); resolve(false); });
       install.addEventListener('click', async () => {
-        const packages = input.value.split(/\s+/).filter(Boolean);
+        // A natural typo: typing the shell command instead of just the package name(s).
+        const cleaned = input.value.replace(/^\s*(?:python\s*-m\s*)?pip\s+install\s+/i, '');
+        const packages = cleaned.split(/\s+/).filter(Boolean);
         if (!packages.length) return;
         install.disabled = cancel.disabled = input.disabled = true;
         install.textContent = 'Installing…';

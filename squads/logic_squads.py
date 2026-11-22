@@ -14,6 +14,7 @@ from typing import Any
 
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
+from core_engine.logic_library_catalog import all_sources
 from orchestration.logic_orchestration import CODE_SQUAD_ID, squad_registry
 from squads.schemas_squads import BlueprintValidation, SquadBlueprint, SquadMember
 
@@ -36,8 +37,8 @@ class SquadArchitect:
         if definition is None:
             return None
         if definition == "prompt":
-            md_path = agent_library.LIBRARY_ROOT / f"{clean}.md"
-            if not md_path.is_file():
+            md_path = agent_library.find_library_file(clean)
+            if md_path is None:
                 return None
             _, body = agent_library._read_agent_markdown(md_path)
             return body
@@ -69,8 +70,9 @@ class SquadArchitect:
         if definition is None:
             return None
         assigned = agent_library.get_agent_tools(definition, agent_id)
+        path = agent_library._definition_file(definition, agent_id)
         if definition == "prompt":
-            profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / f"{agent_id}.md")
+            profile = agent_library.load_agent_definition_from_md(agent_library.find_library_file(agent_id))
             name, description = profile.name, profile.description
         else:
             meta, _ = agent_library.parse_subagent_yaml(agent_id)
@@ -84,6 +86,9 @@ class SquadArchitect:
             "tools": assigned["tools"],
             "allowed_subagents": [entry["id"] for entry in assigned["subagents"]],
             "path": assigned["path"],
+            "source": agent_library.definition_source(path),
+            "external": not agent_library.is_builtin(path),
+            "folder": agent_library.definition_folder(path),
         }
 
     def list_agents(self) -> list[dict[str, Any]]:
@@ -98,6 +103,21 @@ class SquadArchitect:
                 nodes.append(node)
         return nodes
 
+    @staticmethod
+    def library_sources() -> list[dict[str, Any]]:
+        """Where agents come from (built-in folders, then extra library sources), for grouping."""
+        sources, seen = [], set()
+        for source in all_sources()["sources"]:
+            if source["path"] in seen:
+                continue
+            seen.add(source["path"])
+            sources.append({
+                "path": source["path"],
+                "name": f"{source['path']}/ (built-in)" if source["builtin"] else (source["name"] or source["path"]),
+                "builtin": source["builtin"],
+            })
+        return sources
+
     def overview(self) -> dict[str, Any]:
         """Everything the Squads home screen needs in one call."""
         return {
@@ -105,6 +125,7 @@ class SquadArchitect:
             "agents": self.list_agents(),
             "tools": tool_catalog.list_tools(),
             "patterns": list(squad_registry.SQUAD_PATTERNS),
+            "sources": self.library_sources(),
         }
 
     def get_blueprint(self, squad_id: str) -> dict[str, Any] | None:
@@ -264,13 +285,15 @@ class SquadArchitect:
             raise FileNotFoundError(f"Agent not found: {agent_id}")
         return self._write_tools(agent_id, [name for name in node["tools"] if name != tool])
 
-    def create_member(self, kind: str, agent_id: str, name: str, description: str = "") -> dict[str, Any]:
-        """Scaffold a new primary agent (library/*.md) or sub-agent (subAgentLibrary/*.yaml)."""
+    def create_member(self, kind: str, agent_id: str, name: str, description: str = "",
+                      folder: str | None = None) -> dict[str, Any]:
+        """Scaffold a new primary agent (.md) or sub-agent (.yaml) in library/<folder>/
+        (default folder 'uncategorized')."""
         if kind == "agent":
-            created = agent_management.scaffold_agent(agent_id, name, description, mode="agent")
+            created = agent_management.scaffold_agent(agent_id, name, description, mode="agent", folder=folder)
             return self.describe_agent(created["agent_id"])
         if kind == "subagent":
-            created = squad_registry.create_subagent(agent_id, name, description)
+            created = squad_registry.create_subagent(agent_id, name, description, folder=folder)
             return self.describe_agent(created.get("subagent_id") or agent_id)
         raise ValueError(f"Unknown member kind: {kind}")
 

@@ -65,6 +65,7 @@ def api_create_agent(req: CreateAgentRequest):
             squad=req.squad.strip(),
             environment=getattr(req, "environment", "workspace"),
             environment_name=req.environment_name,
+            folder=req.folder or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -86,6 +87,7 @@ def api_scaffold_workspace_agent(req: CreateAgentRequest):
     try:
         return agent_management.scaffold_agent(
             req.agent_id, req.name, req.description, req.mode, req.squad, "workspace",
+            folder=req.folder or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

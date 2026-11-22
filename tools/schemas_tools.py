@@ -27,6 +27,10 @@ class ToolPromptRequest(BaseModel):
     prompt_description: str = Field("", max_length=2000)
 
 
+class ToolTitleRequest(BaseModel):
+    title: str = Field("", max_length=200)
+
+
 class MapPageRequest(BaseModel):
     path: str
     max_depth: int = 3

@@ -9,6 +9,8 @@ from codebuilder.interface_codebuilder import router as codebuilder_router
 from core_engine.interface_core_engine import router as core_router
 from editor.interface_editor import router as editor_router
 from file_manager.interface_file_manager import router as file_manager_router
+from library.interface_library import router as library_router, subagent_router as subagent_library_router
+from mcpServers.interface_mcpServers import router as mcp_router
 from modelProfiles.interface_modelProfiles import router as model_profiles_router
 from orchestration.interface_orchestration import router as orchestration_router
 from ragMemory.interface_ragMemory import router as rag_router
@@ -27,6 +29,8 @@ def migrate_sandbox_environment():
     """Move legacy state into place, then start the background workers."""
     import threading
 
+    from core_engine.logic_library_catalog import sync_libraries_on_startup
+    from mcpServers.interface_mcpServers import start as start_mcp_clients
     from orchestration.logic_orchestration import squad_registry
     from ragMemory.interface_ragMemory import start_document_scanner
     from scratchpadMemory.logic_scratchpadMemory import code_scratchpad, scratchpad
@@ -35,8 +39,13 @@ def migrate_sandbox_environment():
     scratchpad.migrate_legacy()
     code_scratchpad.migrate_legacy()
     squad_registry.migrate_legacy()
+    # Register library/ agents and sub-agents (all subfolders) plus the extra paths in library_paths.json.
+    sync_libraries_on_startup()
     threading.Thread(target=sandbox_env.migrate_legacy, daemon=True).start()
+    # RAG runs as its own application (C:\Rag-memory); connect to it, starting it once if needed.
     start_document_scanner()
+    # Connect to the MCP servers in mcpServers/mcp_servers.json; their tools join the catalog.
+    start_mcp_clients()
 
 
 # Mount Component Backend Routers
@@ -50,9 +59,12 @@ app.include_router(file_manager_router)
 app.include_router(model_profiles_router)
 app.include_router(orchestration_router)
 app.include_router(rag_router)
+app.include_router(mcp_router)
 app.include_router(scratchpad_router)
 app.include_router(squads_router)
 app.include_router(agent_studio_router)
+app.include_router(library_router)
+app.include_router(subagent_library_router)
 
 class RevalidateFrontendAssets:
     """Make browsers re-check pages, scripts and styles on every load, so UI updates show
@@ -98,6 +110,10 @@ def codebuilder_page():
 @app.get("/chat")
 def chat_page():
     return FileResponse("frontend/pages/chat.html")
+
+@app.get("/inventory")
+def inventory_page():
+    return FileResponse("frontend/pages/inventory.html")
 
 @app.get("/terminal")
 def terminal_page():

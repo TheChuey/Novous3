@@ -48,8 +48,9 @@ do not coordinate with other Novous processes or external Ollama clients.
 | `orchestration/` | Ordered squad execution, CodeBuilder pipeline, and run telemetry |
 | `squads/` | Squad definitions and squad-folder management |
 | `squad_developement/` | Squad Development API, design modules, and local squad files |
-| `library/`, `subAgentLibrary/` | Primary-agent and sub-agent definitions |
-| `ragMemory/` | Knowledge-source indexing and retrieval |
+| `library/` | Agent (`.md`) and sub-agent (`.yaml`) definitions in `squads/`, `agents/` and `uncategorized/` subfolders |
+| `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): same knowledge functions and `/api/rag/*` routes, served by its daemon |
+| `mcpServers/` | MCP client: connects to independent MCP servers and adds their tools to the tool library |
 | `scratchpadMemory/` | Agent, coding, and squad-run scratchpads |
 | `codebuilder/` | Code execution and sandbox terminal |
 | `test_environment/` | Test environment and tool workbench |

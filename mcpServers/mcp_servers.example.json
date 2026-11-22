@@ -1,0 +1,13 @@
+{
+  "servers": [
+    {
+      "id": "rag-memory",
+      "name": "RAG-Memory",
+      "enabled": true,
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "tool_prefix": "ragmem",
+      "timeout_seconds": 180
+    }
+  ]
+}

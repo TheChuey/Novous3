@@ -20,6 +20,10 @@ function send(method, url, body) {
   }).then(jsonOrThrow);
 }
 
+function libraryBase(kind) {
+  return kind === 'subagent' ? '/api/subagent-library' : '/api/library';
+}
+
 const SAVE_TYPES = {
   md: { description: 'Markdown file', mime: 'text/markdown' },
   html: { description: 'Web page', mime: 'text/html' },
@@ -65,9 +69,10 @@ export const Api = {
     return get(`/api/agents?environment=${encodeURIComponent(environment)}`);
   },
 
-  async createAgent(agentId, name, description, mode = 'chat', squad = '', environment = 'workspace', environmentName = '') {
+  // `folder` is a library/ subfolder (e.g. 'squads/planning'); empty saves to 'uncategorized'.
+  async createAgent(agentId, name, description, mode = 'chat', squad = '', environment = 'workspace', environmentName = '', folder = '') {
     return send('POST', '/api/agents/create', {
-      agent_id: agentId, name, description, mode, squad, environment, environment_name: environmentName
+      agent_id: agentId, name, description, mode, squad, environment, environment_name: environmentName, folder
     });
   },
 
@@ -357,6 +362,34 @@ export const Api = {
     return get('/api/tools/library');
   },
 
+  // --- Agent library (kind: 'library' = agents *.md, 'subagent' = sub-agents *.yaml, both in library/) ---
+  async getLibraryScan(kind) {
+    return get(libraryBase(kind));
+  },
+
+  async syncLibrary(kind) {
+    return send('POST', `${libraryBase(kind)}/sync`);
+  },
+
+  /** Built-in folders plus the extra sources from both JSON files. */
+  async getLibrarySources() {
+    return get('/api/library/sources');
+  },
+
+  /** library/ subfolders ({path, agents, subagents}) a new prompt can be saved in. */
+  async getLibraryFolders() {
+    return get('/api/library/folders');
+  },
+
+  async getLibraryPaths(kind) {
+    return get(`${libraryBase(kind)}/paths`);
+  },
+
+  /** Replace the extra source list; entries are path strings or { path, name }. */
+  async setLibraryPaths(kind, paths) {
+    return send('PUT', `${libraryBase(kind)}/paths`, { paths });
+  },
+
   async getToolDetails(toolName) {
     return get(`/api/tools/${encodeURIComponent(toolName)}/details`);
   },
@@ -492,8 +525,8 @@ export const Api = {
     return get('/api/orchestration/catalog');
   },
 
-  async createSubagent(subagentId, name, description = '') {
-    return send('POST', '/api/orchestration/subagents', { subagent_id: subagentId, name, description });
+  async createSubagent(subagentId, name, description = '', folder = '') {
+    return send('POST', '/api/orchestration/subagents', { subagent_id: subagentId, name, description, folder });
   },
 
   async deleteSubagent(subagentId) {
@@ -551,8 +584,8 @@ export const Api = {
     return send('POST', '/api/squads-architect/blueprints', blueprint);
   },
 
-  async createSquadMember(kind, agentId, name, description = '') {
-    return send('POST', '/api/squads-architect/members', { kind, agent_id: agentId, name, description });
+  async createSquadMember(kind, agentId, name, description = '', folder = '') {
+    return send('POST', '/api/squads-architect/members', { kind, agent_id: agentId, name, description, folder });
   },
 
   async attachAgentTool(agentId, tool) {
@@ -585,14 +618,17 @@ export const Api = {
 
   // --- Testing & Prompt Builder ---
 
-  async executeToolTest(toolCode, functionInput = {}, timeoutSeconds = 5) {
+  async executeToolTest(toolCode, functionInput = {}, timeoutSeconds = 5, internalModules = []) {
     return send('POST', '/api/testing/tool-workbench/execute', {
-      tool_code: toolCode, function_input: functionInput, timeout_seconds: timeoutSeconds
+      tool_code: toolCode, function_input: functionInput, timeout_seconds: timeoutSeconds,
+      internal_modules: internalModules,
     });
   },
 
-  async generateToolFunction(model, description) {
-    return send('POST', '/api/testing/tool-workbench/generate-function', { model, description });
+  async generateToolFunction(model, description, expectedParameters = []) {
+    return send('POST', '/api/testing/tool-workbench/generate-function', {
+      model, description, expected_parameters: expectedParameters,
+    });
   },
 
   async getToolTestHarness(toolCode) {
@@ -602,14 +638,39 @@ export const Api = {
   async testToolWithLlm(model, toolCode, userPrompt, timeoutSeconds = 5, options = {}) {
     return send('POST', '/api/testing/tool-workbench/test-with-llm', {
       model, tool_code: toolCode, user_prompt: userPrompt, timeout_seconds: timeoutSeconds,
-      execute: options.execute ?? true, description: options.description ?? null
+      execute: options.execute ?? true, description: options.description ?? null,
+      internal_modules: options.internalModules ?? [],
     });
   },
 
-  async promoteTestedTool(toolCode, functionInput = {}, timeoutSeconds = 5) {
+  async promoteTestedTool(toolCode, functionInput = {}, timeoutSeconds = 5, internalModules = []) {
     return send('POST', '/api/testing/tool-workbench/promote', {
-      tool_code: toolCode, function_input: functionInput, timeout_seconds: timeoutSeconds
+      tool_code: toolCode, function_input: functionInput, timeout_seconds: timeoutSeconds,
+      internal_modules: internalModules,
     });
+  },
+
+  async listInternalModules() {
+    return get('/api/testing/tool-workbench/internal-modules');
+  },
+
+  async setToolTitle(name, title) {
+    return send('PUT', `/api/tools/${encodeURIComponent(name)}/title`, { title });
+  },
+
+  // --- Tool Creation Wizard drafts ---
+
+  async listToolDrafts() {
+    return get('/api/testing/tool-workbench/drafts');
+  },
+  async getToolDraft(draftId) {
+    return get(`/api/testing/tool-workbench/drafts/${encodeURIComponent(draftId)}`);
+  },
+  async saveToolDraft(draftId, data) {
+    return send('PUT', `/api/testing/tool-workbench/drafts/${encodeURIComponent(draftId)}`, data);
+  },
+  async deleteToolDraft(draftId) {
+    return send('DELETE', `/api/testing/tool-workbench/drafts/${encodeURIComponent(draftId)}`);
   },
 
   // --- Prompt Starter Templates ---
@@ -636,6 +697,36 @@ export const Api = {
   },
   async generateStarterText(model, prompt) {
     return send('POST', '/api/squad-development/prompt-starter/generate', { model, prompt });
+  },
+
+  // --- MCP servers (mcpServers component) ---
+  async getMcpServers() {
+    return get('/api/mcp/servers');
+  },
+  async addMcpServer(server) {
+    return send('POST', '/api/mcp/servers', server);
+  },
+  async updateMcpServer(id, changes) {
+    return send('PUT', `/api/mcp/servers/${encodeURIComponent(id)}`, changes);
+  },
+  async removeMcpServer(id) {
+    return send('DELETE', `/api/mcp/servers/${encodeURIComponent(id)}`);
+  },
+  async setMcpServerEnabled(id, enabled) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`);
+  },
+  async refreshMcpServer(id) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(id)}/refresh`);
+  },
+  async getMcpTools(serverId) {
+    return get(`/api/mcp/tools${serverId ? `?server_id=${encodeURIComponent(serverId)}` : ''}`);
+  },
+  async callMcpTool(serverId, tool, args) {
+    return send('POST', `/api/mcp/servers/${encodeURIComponent(serverId)}/tools/${encodeURIComponent(tool)}/call`,
+      { arguments: args });
+  },
+  async getRagConnection() {
+    return get('/api/rag/connection');
   },
 
 };

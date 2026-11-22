@@ -32,9 +32,13 @@ Tool Library and the Tool Workbench, where tools are edited, tested and added.
   with the same agent and title to confirm the content was saved correctly before reporting
   success. Returns a JSON object with saved, store, agent, title, and id."
 
-## Tool Library (Tools tab → Tool Workbench → Registered Tool Library)
+## Tool Library (Inventory → Tool library → Registered Tool Library)
 
-- **Edit** opens a tool.
+The tool catalog (Inventory → Tools) and the Registered Tool Library (Inventory → Tool
+library, or `/inventory?section=toollib`) are in the Inventory, not on the Tools page. In
+the catalog each tool shows who uses it and has an **Attach to…** picker.
+
+- **Edit** (custom tools) or **View** (built-in) opens a tool.
   - Custom tools: change the code and click **Save code**. The function must keep its name.
     Syntax errors, a missing function, or code that fails to load are refused, and the file
     is restored.
@@ -45,6 +49,8 @@ Tool Library and the Tool Workbench, where tools are edited, tested and added.
   - Wording is one default per tool. Different wording per model is not built yet.
   - Do not hand-edit the `## Available Tools` section of an agent. It is generated, and
     saving the tool's wording replaces it.
+- **Test in Workbench** (in the row or the dialog) opens the Tools page with the tool's code
+  loaded into the Tool Workbench.
 - **Remove** deletes a custom tool from `promoted_tools.py`.
 
 ## Tool Workbench test (Stage 2: Ask LLM to Use Function)

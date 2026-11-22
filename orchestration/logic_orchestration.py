@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Iterator, Tuple, Type
 
 import yaml
 
+from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
     Agent,
@@ -835,28 +836,40 @@ class SquadRegistry:
             }
             for agent in agent_library.list_agents()
         ]
-        root = agent_library.SUBAGENT_LIBRARY_ROOT
+        root = agent_library.LIBRARY_ROOT
         if not root.is_dir():
-            raise RuntimeError(f"Sub-agent library folder does not exist: {root}")
+            raise RuntimeError(f"Agent library folder does not exist: {root}")
         subagents = []
-        for path in sorted(root.glob("*.yaml")):
+        for path in sorted(agent_library.subagent_files().values(), key=lambda item: item.name.lower()):
+            # A bad file in the built-in library is a hard error; one in an extra source folder is
+            # skipped so a stray file elsewhere cannot take the whole catalog down.
+            external = not agent_library.is_builtin(path)
             try:
-                definition = yaml.safe_load(path.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError) as exc:
-                raise RuntimeError(f"Could not load sub-agent definition '{path}': {exc}") from exc
-            if not isinstance(definition, dict):
-                raise RuntimeError(f"Sub-agent definition must be a YAML object: {path}")
-            agent_id = path.stem
-            declared_id = str(definition.get("id") or agent_id)
-            if declared_id != agent_id:
-                raise RuntimeError(
-                    f"Sub-agent id '{declared_id}' does not match definition filename '{path.name}'."
-                )
+                try:
+                    definition = yaml.safe_load(path.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError) as exc:
+                    raise RuntimeError(f"Could not load sub-agent definition '{path}': {exc}") from exc
+                if not isinstance(definition, dict):
+                    raise RuntimeError(f"Sub-agent definition must be a YAML object: {path}")
+                agent_id = path.stem
+                declared_id = str(definition.get("id") or agent_id)
+                if declared_id != agent_id:
+                    raise RuntimeError(
+                        f"Sub-agent id '{declared_id}' does not match definition filename '{path.name}'."
+                    )
+            except RuntimeError:
+                if external:
+                    continue
+                raise
             subagents.append(
                 {
                     "id": agent_id,
                     "name": str(definition.get("name") or agent_id),
                     "description": str(definition.get("description") or ""),
+                    "path": agent_library.display_path(path),
+                    "external": external,
+                    "folder": agent_library.definition_folder(path),
+                    "source": agent_library.definition_source(path),
                 }
             )
         return {"agents": agents, "subagents": subagents}
@@ -1060,34 +1073,62 @@ class SquadRegistry:
         return text
 
     def default_subagent_template(self) -> dict[str, str]:
-        """Return the generated YAML scaffold and its editable prompt body."""
+        """Return the generated YAML scaffold, plus an editable prompt body whose sections are
+        all [VARIABLE] placeholders — same pattern as the agent template — for the Prompt
+        Starter wizard's chain-fill to write. ``render_subagent_definition`` itself is
+        untouched, so sub-agents created outside the wizard still get fully-written text."""
         definition = self.render_subagent_definition(
             "novous-subagent", "[SUB-AGENT NAME]"
         )
-        prompt = yaml.safe_load(definition)["prompt"]
+        placeholder_prompt = "\n".join([
+            "# [SUB-AGENT NAME] Prompt",
+            "",
+            "## Role",
+            "[ROLE]",
+            "",
+            "## Purpose",
+            "[PURPOSE]",
+            "",
+            "## Boundaries",
+            "[BOUNDARIES]",
+            "",
+            "## Output Format",
+            "[OUTPUT FORMAT]",
+        ])
         return {
             "yaml": definition,
-            "prompt": prompt.replace('agent: "novous-subagent"', 'agent: "[SUB-AGENT ID]"'),
+            "prompt": placeholder_prompt,
         }
 
-    def create_subagent(self, subagent_id: str, name: str, description: str = "") -> dict[str, Any]:
-        """Scaffold ``subAgentLibrary/<id>.yaml`` with the standard role/purpose/handoff prompt."""
+    def create_subagent(self, subagent_id: str, name: str, description: str = "",
+                        folder: str | None = None) -> dict[str, Any]:
+        """Scaffold ``library/<folder>/<id>.yaml`` (default folder ``uncategorized``) with the
+        standard role/purpose/handoff prompt."""
         clean = str(subagent_id or "").strip().lower()
         text = self.render_subagent_definition(clean, name, description)
-        path = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if path.exists():
-            raise FileExistsError(f"Sub-agent already exists: subAgentLibrary/{clean}.yaml")
-        agent_library.SUBAGENT_LIBRARY_ROOT.mkdir(parents=True, exist_ok=True)
+        target = agent_library.folder_path(folder)
+        path = target / f"{clean}.yaml"
+        existing = agent_library.find_subagent_file(clean) if clean else None
+        if path.exists() or existing is not None:
+            where = agent_library.display_path(existing if existing else path)
+            raise FileExistsError(f"Sub-agent already exists: {where}")
+        target.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as handle:
             handle.write(text)
-        return {"created": True, "subagent_id": clean, "path": f"subAgentLibrary/{clean}.yaml"}
+        return {"created": True, "subagent_id": clean, "path": agent_library.display_path(path),
+                "folder": agent_library.definition_folder(path)}
 
     def delete_subagent(self, subagent_id: str) -> dict[str, Any]:
         """Delete a sub-agent YAML definition unless a registered squad still uses it."""
         clean = agent_library.normalize_agent_id(subagent_id)
-        path = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if not path.is_file():
-            raise FileNotFoundError(f"Sub-agent definition not found: subAgentLibrary/{clean}.yaml")
+        path = agent_library.find_subagent_file(clean)
+        if path is None:
+            raise FileNotFoundError(f"Sub-agent definition not found: {clean}.yaml in library/")
+        if not agent_library.is_builtin(path):
+            raise ValueError(
+                f"Sub-agent '{clean}' lives in an extra folder ({agent_library.display_path(path)}). "
+                "Delete the file there, or remove its folder from library/library_paths.json."
+            )
         with self._lock:
             users = [squad["name"] for squad in self.list_squads() if clean in squad.get("subagents", [])]
             if users:
@@ -1096,7 +1137,7 @@ class SquadRegistry:
                     "Remove it from those squads first."
                 )
             path.unlink()
-        return {"deleted": True, "subagent_id": clean, "path": f"subAgentLibrary/{clean}.yaml"}
+        return {"deleted": True, "subagent_id": clean, "path": agent_library.display_path(path)}
 
     def record_squad_run(self, squad_id: str, success: bool, duration_ms: int) -> None:
         if self.get_squad(squad_id) is None:
@@ -1342,10 +1383,10 @@ class SubAgentRunner:
     TOKEN_FLUSH_SECONDS = 0.15
 
     def load_agent(self, agent_id: str) -> Tuple[dict[str, Any], str]:
-        """Resolve Markdown agent from library/ or YAML sub-agent from subAgentLibrary/."""
+        """Resolve a Markdown agent or a YAML sub-agent from library/ (nearest copy first)."""
         clean = agent_library.normalize_agent_id(agent_id)
-        primary_file = agent_library.LIBRARY_ROOT / f"{clean}.md"
-        if primary_file.is_file():
+        primary_file = agent_library.find_library_file(clean)
+        if primary_file is not None:
             profile = agent_library.load_agent_definition_from_md(primary_file)
             meta = {
                 "id": profile.id,
@@ -1361,12 +1402,11 @@ class SubAgentRunner:
             }
             return meta, profile.system_prompt
 
-        subagent_yaml = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if subagent_yaml.is_file():
+        if agent_library.find_subagent_file(clean) is not None:
             return agent_library.parse_subagent_yaml(clean)
 
         raise FileNotFoundError(
-            f"Agent definition '{agent_id}' not found in library/ or subAgentLibrary/."
+            f"Agent definition '{agent_id}' not found in library/ or its sources."
         )
 
     def read_latest_subagent_scratchpad(self) -> dict[str, Any]:
@@ -2544,10 +2584,36 @@ class PipelineRegistry:
         return squad_registry.normalize_pattern(str((squad or {}).get("default_pattern") or "sequential"))
 
     def run_orchestration(self, request: OrchestrationRequest) -> OrchestrationResponse:
-        if request.squad_id == CODE_SQUAD_ID:
-            return code_squad_pipeline.run(request)
-        request.pattern = self.resolve_pattern(request)
-        return self.get_pattern(request.pattern).execute(request)
+        # Nearest copy wins: the squad's own copies of its prompts are the ones that run.
+        with library_sources.prefer_folder(squad_library_folder(request.squad_id)):
+            if request.squad_id == CODE_SQUAD_ID:
+                return code_squad_pipeline.run(request)
+            request.pattern = self.resolve_pattern(request)
+            return self.get_pattern(request.pattern).execute(request)
+
+
+def squad_library_folder(squad_id: str | None) -> Path | None:
+    """Where a squad's prompts live: ``library/squads/<id>/`` when it exists, else the folder of
+    the squad's lead (or first member) definition. None when nothing is found."""
+    if not squad_id:
+        return None
+    try:
+        folder = agent_library.LIBRARY_ROOT / "squads" / agent_library.normalize_agent_id(squad_id)
+    except ValueError:
+        return None
+    if folder.is_dir():
+        return folder
+    squad = squad_registry.get_squad(squad_id) or {}
+    for member_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+        if not member_id:
+            continue
+        try:
+            kind = agent_library.definition_kind(member_id)
+            if kind:
+                return agent_library._definition_file(kind, member_id).parent
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 class OrchestrationRunService:
@@ -2573,6 +2639,11 @@ class OrchestrationRunService:
 
     def _run_rule_flow(self, trace_id: str, squad_id: str, query: str, flow: dict,
                        profiles: dict[str, AgentProfile], max_steps: int) -> None:
+        with library_sources.prefer_folder(squad_library_folder(squad_id)):
+            self._run_rule_flow_in_folder(trace_id, squad_id, query, flow, profiles, max_steps)
+
+    def _run_rule_flow_in_folder(self, trace_id: str, squad_id: str, query: str, flow: dict,
+                                 profiles: dict[str, AgentProfile], max_steps: int) -> None:
         steps = []
         current = flow["start"]
         handoff = ""

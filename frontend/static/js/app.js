@@ -7,11 +7,13 @@ import { AppState, esc, refreshAgents, refreshSquads, updateHealthBadge } from '
 import { renderWorkspaceView } from './views/workspace_view.js';
 import { renderFileManagerView } from './views/file_manager_view.js';
 import { renderKnowledgeView } from './views/knowledge_view.js';
+import { renderMcpServersView } from './views/mcp_servers_view.js';
 import { renderSquadsView } from './squads/squads_view.js';
 import { renderAgentsView } from './squads/agents_view.js';
 import { renderToolsView } from './squads/tools_view.js';
 import { renderRunsView, stopRunStream } from './squads/runs_view.js';
 import { renderModelsView } from './views/models_view.js';
+import { renderInventoryView } from './views/inventory_view.js';
 import { leaveSquadDevelopment, renderSquadDevelopment } from './squad_development.js';
 
 export { AppState };
@@ -20,11 +22,13 @@ const views = {
   squads: renderSquadsView,
   agents: renderAgentsView,
   tools: renderToolsView,
+  inventory: renderInventoryView,
   models: renderModelsView,
   runs: renderRunsView,
   dashboard: renderWorkspaceView,
   files: renderFileManagerView,
   knowledge: renderKnowledgeView,
+  mcp: renderMcpServersView,
   editor: renderEditorView,
   codebuilder: renderCodeBuilderView,
   chat: renderChatView,

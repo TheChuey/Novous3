@@ -1,5 +1,6 @@
 import { Api } from './api.js';
 import { offerInstallForRun, offerInstallBeforeRun, confirmReset } from './sandbox_ui.js';
+import { copyText, enableTabIndent, renderCodeLines } from './code_view.js';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -9,10 +10,16 @@ function esc(value) {
 
 export function renderTestingView(container, payload = null) {
   container.replaceChildren();
-  renderToolWorkbench(container, payload?.type === 'tool' ? payload : null);
+  return renderToolWorkbench(container, { toolPayload: payload?.type === 'tool' ? payload : null });
 }
 
-function renderToolWorkbench(container, toolPayload = null) {
+// `internalModules`/`expectedParameters` come from the Tool Creation Wizard's Step 3/Step 2
+// selections (empty for the standalone Workbench); `initialDescription`/`initialModel` let
+// the wizard pre-seed Stage 1 from its own structured fields instead of a blank textarea.
+export function renderToolWorkbench(container, {
+  toolPayload = null, initialDescription = '', initialModel = '', initialCode = '',
+  internalModules = [], expectedParameters = [],
+} = {}) {
   container.insertAdjacentHTML('beforeend', `
     <section class="card tool-workbench mt-3" aria-labelledby="tool-workbench-title">
       <div class="card-head">
@@ -103,48 +110,7 @@ function renderToolWorkbench(container, toolPayload = null) {
         <span>Execution Output &amp; Result</span>
         <pre id="tw-output" class="tool-workbench-output" aria-live="polite">Run a test to see its result.</pre>
       </label>
-      <div class="tool-workbench-library">
-        <h4>Registered Tool Library</h4>
-        <p class="text-muted small">Tools listed here are registered from the five file-tool modules and <code>promoted_tools.py</code> in <code>tools/</code>.</p>
-        <div id="tw-library" class="text-muted small">Loading tools…</div>
-      </div>
       <p class="text-muted small">Promoted code is trusted application code and will run in the Novous backend when an agent invokes it.</p>
-      <dialog id="tw-tool-dialog" class="scratchpad-dialog tool-workbench-dialog" aria-labelledby="tw-tool-dialog-title">
-        <div class="scratchpad-dialog-head">
-          <div>
-            <h2 id="tw-tool-dialog-title">Tool</h2>
-            <p id="tw-tool-dialog-meta" class="text-muted small"></p>
-          </div>
-          <div class="root-management-actions">
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-copy">Copy</button>
-            <button type="button" class="btn btn-sm btn-primary" id="tw-tool-dialog-use">Add to Python Function Code</button>
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-close" aria-label="Close">Close</button>
-          </div>
-        </div>
-        <div class="code-editor">
-          <div class="code-editor-bar">
-            <span class="code-editor-file" id="tw-tool-dialog-file"></span>
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-edit">Edit code</button>
-            <button type="button" class="btn btn-sm btn-primary hidden" id="tw-tool-dialog-save-code">Save code</button>
-            <button type="button" class="btn btn-sm hidden" id="tw-tool-dialog-cancel-code">Cancel</button>
-          </div>
-          <div class="code-view" id="tw-tool-dialog-code" tabindex="0" aria-label="Tool function source"></div>
-          <textarea id="tw-tool-dialog-editor" class="tool-workbench-editor tool-dialog-editor hidden" spellcheck="false" aria-label="Edit tool function source"></textarea>
-        </div>
-        <p class="text-muted small">Built-in tools that rely on module-level imports or objects may fail on Direct Python Test, but Stage 2 (asking the LLM to use the tool) works for every tool. Built-in code is read-only; only the prompt description below can be changed for them.</p>
-        <section class="tool-prompt-pane" aria-labelledby="tw-tool-prompt-title">
-          <h3 id="tw-tool-prompt-title">Prompt description</h3>
-          <p class="text-muted small">This wording is added to agent prompts and to the function schema the LLM sees when the tool is attached. Keep the docstring in the code describing how the tool works; use this to say when and how an agent should call it. Leave it empty to use the docstring. If this tool is one half of a write/read pair, name the paired tool and require a read-back to verify the write before relying on it.</p>
-          <textarea id="tw-tool-prompt" class="form-input tool-prompt-input" rows="3" maxlength="2000" aria-label="Prompt description"></textarea>
-          <div class="text-muted small">Text injected into prompts</div>
-          <pre id="tw-tool-prompt-preview" class="tool-workbench-output"></pre>
-          <div class="tool-prompt-actions">
-            <button type="button" class="btn btn-sm" id="tw-tool-prompt-reset">Reset to docstring</button>
-            <button type="button" class="btn btn-sm btn-primary" id="tw-tool-prompt-save">Save prompt description</button>
-            <span id="tw-tool-dialog-msg" class="small" aria-live="polite"></span>
-          </div>
-        </section>
-      </dialog>
     </section>`);
 
   const codeField = container.querySelector('#tw-code');
@@ -169,54 +135,15 @@ function renderToolWorkbench(container, toolPayload = null) {
   const status = container.querySelector('#tw-status');
   const timeoutSelect = container.querySelector('#tw-timeout');
   const timeoutSeconds = () => Number(timeoutSelect.value) || 5;
-  const library = container.querySelector('#tw-library');
 
   let lastPassed = null;
   let lastTestReport = null;
-  let libraryTools = [];
   let busy = false;
   const codeView = container.querySelector('#tw-code-view');
   const editButton = container.querySelector('#tw-edit-code');
 
-  const PY_KEYWORDS = new Set(['and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield', 'None', 'True', 'False']);
-  const PY_BUILTINS = new Set(['str', 'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'bytes', 'len', 'range', 'print', 'round', 'sum', 'min', 'max', 'abs', 'sorted', 'enumerate', 'zip', 'map', 'filter', 'isinstance', 'any', 'all', 'self', 'Any', 'Optional', 'List', 'Dict']);
-  const PY_TOKEN = /("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$))|(#[^\n]*)|((?:[rbfRBF]{1,2})?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?))|(@[A-Za-z_][\w.]*)|(\b\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?\b)|([A-Za-z_]\w*)/g;
-
-  function escapeHtml(text) {
-    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-  function highlightPython(source) {
-    let html = '';
-    let last = 0;
-    let previousWord = '';
-    for (const match of source.matchAll(PY_TOKEN)) {
-      html += escapeHtml(source.slice(last, match.index));
-      const [text, triple, comment, string, decorator, number, word] = match;
-      // Close and reopen the span at each newline so every line is self-contained.
-      const wrap = (cls) => text.split('\n')
-        .map(part => part ? `<span class="${cls}">${escapeHtml(part)}</span>` : '')
-        .join('\n');
-      if (triple || string) html += wrap('tok-str');
-      else if (comment) html += wrap('tok-com');
-      else if (decorator) html += wrap('tok-dec');
-      else if (number) html += wrap('tok-num');
-      else if (word && PY_KEYWORDS.has(word)) html += wrap('tok-kw');
-      else if (word && (previousWord === 'def' || previousWord === 'class')) html += wrap('tok-fn');
-      else if (word && PY_BUILTINS.has(word)) html += wrap('tok-bi');
-      else html += escapeHtml(text);
-      if (word) previousWord = word;
-      else if (!/^\s+$/.test(text)) previousWord = '';
-      last = match.index + text.length;
-    }
-    return html + escapeHtml(source.slice(last));
-  }
-
   const HARNESS_START = '# --- Novous test call';
-  function renderLines(source) {
-    return highlightPython(source).split('\n').map((line, index) =>
-      `<div class="code-line"><span class="code-ln">${index + 1}</span><span class="code-text">${line || ' '}</span></div>`
-    ).join('');
-  }
+  const renderLines = renderCodeLines;
   function renderCodeView() {
     const source = codeField.value.replace(/\r\n?/g, '\n');
     codeView.innerHTML = source
@@ -263,185 +190,8 @@ function renderToolWorkbench(container, toolPayload = null) {
     window.open('/codebuilder', '_blank');
   });
 
-  async function copyText(text, button) {
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = 'Copied!';
-    } catch (_) {
-      const scratch = document.createElement('textarea');
-      scratch.value = text;
-      scratch.style.position = 'fixed';
-      scratch.style.opacity = '0';
-      (button.closest('dialog') || document.body).appendChild(scratch);
-      scratch.select();
-      const ok = document.execCommand('copy');
-      scratch.remove();
-      button.textContent = ok ? 'Copied!' : 'Copy failed';
-    }
-    setTimeout(() => { button.textContent = 'Copy'; }, 1500);
-  }
   container.querySelector('#tw-copy-code').addEventListener('click', event =>
     copyText(codeField.value, event.currentTarget));
-
-  const toolDialog = container.querySelector('#tw-tool-dialog');
-  let viewedTool = null;
-  let viewedDetails = null;
-  const dialogEditButton = container.querySelector('#tw-tool-dialog-edit');
-  const dialogSaveCodeButton = container.querySelector('#tw-tool-dialog-save-code');
-  const dialogCancelCodeButton = container.querySelector('#tw-tool-dialog-cancel-code');
-  const dialogCodeView = container.querySelector('#tw-tool-dialog-code');
-  const dialogEditor = container.querySelector('#tw-tool-dialog-editor');
-  const toolPromptField = container.querySelector('#tw-tool-prompt');
-  const promptPreview = container.querySelector('#tw-tool-prompt-preview');
-  const dialogMessage = container.querySelector('#tw-tool-dialog-msg');
-  enableTabIndent(dialogEditor);
-
-  function setDialogMessage(text, cls = 'text-muted small') {
-    dialogMessage.textContent = text;
-    dialogMessage.className = cls;
-  }
-  function previewPrompt(text) {
-    const details = viewedDetails;
-    if (!details) return;
-    const wording = text.trim().replace(/\s+/g, ' ') || details.docstring;
-    const parts = [`### ${details.name}`];
-    if (wording) parts.push(wording);
-    if (details.parameters && details.parameters.length > 0) {
-      parts.push('', 'Parameters:');
-      for (const p of details.parameters) {
-        const label = p.required ? `${p.name} (required)` : p.name;
-        let desc = p.description || '';
-        if (!p.required && p.default && desc && !desc.includes(`Default ${p.default}`)) {
-          desc += ` Default ${p.default}.`;
-        }
-        parts.push(desc ? `- ${label}: ${desc}` : `- ${label}`);
-      }
-    }
-    promptPreview.textContent = parts.join('\n');
-  }
-  function setCodeEditing(editing) {
-    dialogEditor.classList.toggle('hidden', !editing);
-    dialogCodeView.classList.toggle('hidden', editing);
-    dialogEditButton.classList.toggle('hidden', editing);
-    dialogSaveCodeButton.classList.toggle('hidden', !editing);
-    dialogCancelCodeButton.classList.toggle('hidden', !editing);
-  }
-  async function openToolDialog(name) {
-    try {
-      const [tool, details] = await Promise.all([
-        Api.getWorkbenchTool(name),
-        Api.getToolDetails(name),
-      ]);
-      viewedTool = tool;
-      viewedDetails = details;
-      container.querySelector('#tw-tool-dialog-title').textContent = details.name;
-      container.querySelector('#tw-tool-dialog-meta').textContent =
-        `${details.path} · ${details.name}${details.signature}${details.custom ? '' : ' · built in'}`;
-      container.querySelector('#tw-tool-dialog-file').textContent = details.path;
-      dialogCodeView.innerHTML = renderLines(details.source.replace(/\r\n?/g, '\n'));
-      dialogEditor.value = details.source;
-      setCodeEditing(false);
-      dialogEditButton.disabled = !details.custom;
-      dialogEditButton.title = details.custom ? '' : 'Built-in tools are read-only';
-      toolPromptField.value = details.prompt_description;
-      previewPrompt(details.prompt_description);
-      setDialogMessage('');
-      toolDialog.showModal();
-    } catch (err) {
-      status.textContent = `Could not open tool: ${err.message}`;
-      status.className = 'text-danger small';
-    }
-  }
-  async function saveToolCode() {
-    const name = viewedDetails.name;
-    dialogSaveCodeButton.disabled = true;
-    try {
-      await Api.updateTool(name, dialogEditor.value);
-      [viewedTool, viewedDetails] = await Promise.all([
-        Api.getWorkbenchTool(name),
-        Api.getToolDetails(name),
-      ]);
-      dialogCodeView.innerHTML = renderLines(viewedDetails.source.replace(/\r\n?/g, '\n'));
-      dialogEditor.value = viewedDetails.source;
-      container.querySelector('#tw-tool-dialog-meta').textContent =
-        `${viewedDetails.path} · ${viewedDetails.name}${viewedDetails.signature}`;
-      setCodeEditing(false);
-      setDialogMessage(`Saved ${name} to ${viewedDetails.path}.`, 'text-success small');
-      await loadToolLibrary();
-      container.dispatchEvent(new CustomEvent('novous:tool-promoted', {
-        bubbles: true, detail: { name }
-      }));
-    } catch (err) {
-      setDialogMessage(`Could not save code: ${err.message}`, 'text-danger small');
-    } finally {
-      dialogSaveCodeButton.disabled = false;
-    }
-  }
-  async function savePromptDescription(text) {
-    const name = viewedDetails.name;
-    try {
-      const saved = await Api.saveToolPrompt(name, text);
-      viewedDetails.prompt_description = saved.prompt_description;
-      toolPromptField.value = saved.prompt_description;
-      previewPrompt(saved.prompt_description);
-      const count = saved.refreshed_agents.length;
-      setDialogMessage(
-        `Saved. Updated ${count} agent prompt${count === 1 ? '' : 's'} that use ${name}.`,
-        'text-success small'
-      );
-    } catch (err) {
-      setDialogMessage(`Could not save prompt description: ${err.message}`, 'text-danger small');
-    }
-  }
-  dialogEditButton.addEventListener('click', () => {
-    dialogEditor.value = viewedDetails.source;
-    setCodeEditing(true);
-    dialogEditor.focus();
-  });
-  dialogCancelCodeButton.addEventListener('click', () => {
-    dialogEditor.value = viewedDetails.source;
-    setCodeEditing(false);
-    setDialogMessage('');
-  });
-  dialogSaveCodeButton.addEventListener('click', saveToolCode);
-  toolPromptField.addEventListener('input', () => previewPrompt(toolPromptField.value));
-  container.querySelector('#tw-tool-prompt-save').addEventListener('click', () => savePromptDescription(toolPromptField.value));
-  container.querySelector('#tw-tool-prompt-reset').addEventListener('click', () => {
-    toolPromptField.value = '';
-    savePromptDescription('');
-  });
-  function useTool(tool) {
-    if (codeField.value.trim() && !confirm(`Replace the current Python Function Code with ${tool.name}?`)) {
-      return false;
-    }
-    setCode(tool.test_source ?? tool.source);
-    lastPassed = null;
-    updatePromotion();
-    status.textContent = `Loaded ${tool.name} from ${tool.path}. Next: write a request in Stage 2.`;
-    status.className = 'text-muted small';
-    return true;
-  }
-  container.querySelector('#tw-tool-dialog-copy').addEventListener('click', event => {
-    if (viewedTool) copyText(viewedTool.source, event.currentTarget);
-  });
-  container.querySelector('#tw-tool-dialog-use').addEventListener('click', () => {
-    if (!viewedTool || !useTool(viewedTool)) return;
-    toolDialog.close();
-    promptField.scrollIntoView({ block: 'center' });
-    promptField.focus();
-  });
-  container.querySelector('#tw-tool-dialog-close').addEventListener('click', () => toolDialog.close());
-  function enableTabIndent(field) {
-    field.addEventListener('keydown', event => {
-      if (event.key !== 'Tab') return;
-      event.preventDefault();
-      const start = field.selectionStart;
-      const end = field.selectionEnd;
-      field.value = field.value.slice(0, start) + '    ' + field.value.slice(end);
-      field.selectionStart = field.selectionEnd = start + 4;
-      field.dispatchEvent(new Event('input'));
-    });
-  }
 
   function createTestReport(result, context = {}) {
     return {
@@ -664,7 +414,7 @@ function renderToolWorkbench(container, toolPayload = null) {
       status.className = 'text-muted small';
       try {
         const result = await Api.testToolWithLlm(model, codeField.value, promptField.value, timeoutSeconds(), {
-          execute: !dryRunBox.checked,
+          execute: !dryRunBox.checked, internalModules,
         });
         rows.push({ model, result });
       } catch (err) {
@@ -745,27 +495,6 @@ function renderToolWorkbench(container, toolPayload = null) {
     }
   }
 
-  async function loadToolLibrary() {
-    try {
-      const data = await Api.getToolLibrary();
-      const tools = libraryTools = data.tools || [];
-      library.innerHTML = tools.length
-        ? tools.map(tool => `
-          <div class="tool-workbench-library-item">
-            <code>${esc(tool.name)}</code>
-            <span>${esc(tool.signature)}</span>
-            <button type="button" class="btn btn-sm" data-tool-view="${esc(tool.name)}">${tool.custom ? 'Edit' : 'View'}</button>
-            ${tool.custom ? `
-              <button type="button" class="btn btn-sm" data-tool-load="${esc(tool.name)}">Load</button>
-              <button type="button" class="btn btn-sm" data-tool-delete="${esc(tool.name)}">Remove</button>
-            ` : ''}
-          </div>`).join('')
-        : 'No tools registered.';
-    } catch (err) {
-      library.textContent = `Could not load tools: ${err.message}`;
-    }
-  }
-
   async function runTest(useLlm) {
     let functionInput;
     if (!useLlm) {
@@ -837,7 +566,7 @@ function renderToolWorkbench(container, toolPayload = null) {
         const firstPassing = llmRows.findIndex(row => row.result.status === 'SUCCESS' || row.result.status === 'CALL_VALID');
         result = applyLlmRow(firstPassing === -1 ? 0 : firstPassing);
       } else {
-        result = await Api.executeToolTest(codeField.value, functionInput, timeoutSeconds());
+        result = await Api.executeToolTest(codeField.value, functionInput, timeoutSeconds(), internalModules);
         showResult(result, reportContext);
       }
       const execution = result.tool_execution_result || result;
@@ -886,12 +615,19 @@ function renderToolWorkbench(container, toolPayload = null) {
     status.textContent = 'Generating Python function…';
     status.className = 'text-muted small';
     try {
-      const result = await Api.generateToolFunction(modelSelect.value, descriptionField.value);
+      const result = await Api.generateToolFunction(modelSelect.value, descriptionField.value, expectedParameters);
       if (result.status === 'SUCCESS') {
         setCode(result.code);
         lastPassed = null;
-        status.textContent = `Generated ${result.function_name}. Next: ask the LLM to use it.`;
-        status.className = 'text-success small';
+        const mismatch = result.parameter_mismatch;
+        const mismatchNote = mismatch
+          ? ` Parameters differ from Step 2: ${[
+              mismatch.missing.length ? `missing ${mismatch.missing.join(', ')}` : '',
+              mismatch.extra.length ? `unexpected ${mismatch.extra.join(', ')}` : '',
+            ].filter(Boolean).join('; ')}.`
+          : '';
+        status.textContent = `Generated ${result.function_name}. Next: ask the LLM to use it.${mismatchNote}`;
+        status.className = mismatch ? 'text-warning small' : 'text-success small';
       } else {
         status.textContent = `${result.error_code}: ${result.message}`;
         status.className = 'text-danger small';
@@ -906,33 +642,6 @@ function renderToolWorkbench(container, toolPayload = null) {
     }
   });
   container.querySelector('#tw-refresh-models').addEventListener('click', loadModels);
-  library.addEventListener('click', async event => {
-    const viewButton = event.target.closest('[data-tool-view]');
-    const loadButton = event.target.closest('[data-tool-load]');
-    const deleteButton = event.target.closest('[data-tool-delete]');
-    if (viewButton) await openToolDialog(viewButton.dataset.toolView);
-    if (loadButton) {
-      try {
-        useTool(await Api.getWorkbenchTool(loadButton.dataset.toolLoad));
-      } catch (err) {
-        status.textContent = `Could not load tool: ${err.message}`;
-        status.className = 'text-danger small';
-      }
-    }
-    if (deleteButton && confirm(
-      `Remove ${deleteButton.dataset.toolDelete} from the tool library? Existing agent sessions may keep the loaded function until reset.`
-    )) {
-      try {
-        const deleted = await Api.deleteWorkbenchTool(deleteButton.dataset.toolDelete);
-        await loadToolLibrary();
-        status.textContent = `Removed ${deleted.name} from ${deleted.path}`;
-        status.className = 'text-success small';
-      } catch (err) {
-        status.textContent = `Could not remove tool: ${err.message}`;
-        status.className = 'text-danger small';
-      }
-    }
-  });
   enableTabIndent(codeField);
   enableTabIndent(inputField);
   codeField.addEventListener('input', () => {
@@ -973,7 +682,7 @@ function renderToolWorkbench(container, toolPayload = null) {
       llmButton.disabled = true;
       updatePromotion();
       status.textContent = 'Verifying test and adding tool…';
-      const result = await Api.promoteTestedTool(codeField.value, parseFunctionInput(), timeoutSeconds());
+      const result = await Api.promoteTestedTool(codeField.value, parseFunctionInput(), timeoutSeconds(), internalModules);
       output.textContent = JSON.stringify(result, null, 2);
       status.textContent = `Added ${result.promoted.name} to the tool library`;
       if (result.requirements_added?.length) {
@@ -981,7 +690,6 @@ function renderToolWorkbench(container, toolPayload = null) {
       }
       status.className = 'text-success small';
       lastPassed = null;
-      await loadToolLibrary();
       container.dispatchEvent(new CustomEvent('novous:tool-promoted', {
         bubbles: true, detail: { name: result.promoted.name }
       }));
@@ -1029,14 +737,37 @@ function renderToolWorkbench(container, toolPayload = null) {
     updatePromotion();
   });
 
-  loadModels();
-  loadToolLibrary();
+  if (initialDescription) descriptionField.value = initialDescription;
 
+  loadModels().then(() => {
+    if (initialModel && [...modelSelect.options].some(option => option.value === initialModel)) {
+      modelSelect.value = initialModel;
+    }
+  });
   if (toolPayload) {
     setCode(toolPayload.source);
-    inputField.value = toolPayload.input;
-    promptField.value = toolPayload.prompt;
+    inputField.value = toolPayload.input ?? '';
+    promptField.value = toolPayload.prompt ?? '';
     status.textContent = `Loaded ${toolPayload.name} from ${toolPayload.path} for testing`;
     container.querySelector('.tool-workbench').scrollIntoView({ block: 'start' });
+  } else if (initialCode) {
+    setCode(initialCode);
   }
+
+  /** Load a registered tool's code (from Api.getWorkbenchTool) into Stage 1. */
+  function loadTool(tool) {
+    if (codeField.value.trim() && !confirm(`Replace the current Python Function Code with ${tool.name}?`)) {
+      return false;
+    }
+    setCode(tool.test_source ?? tool.source);
+    lastPassed = null;
+    updatePromotion();
+    status.textContent = `Loaded ${tool.name} from ${tool.path}. Next: write a request in Stage 2.`;
+    status.className = 'text-muted small';
+    container.querySelector('.tool-workbench').scrollIntoView({ block: 'start' });
+    promptField.focus({ preventScroll: true });
+    return true;
+  }
+
+  return { getCode: () => codeField.value, loadTool };
 }

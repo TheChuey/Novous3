@@ -211,6 +211,27 @@ class SandboxEnvManager:
     def _is_local_module(self, name: str) -> bool:
         return (self.PROJECT_ROOT / name).is_dir() or (self.PROJECT_ROOT / f"{name}.py").is_file()
 
+    # Top-level folders that exist at the project root but are not importable Novous
+    # packages (static assets, docs, data folders, etc.) - excluded from the internal
+    # module list the Tool Creation Wizard's Step 3 offers.
+    INTERNAL_MODULE_EXCLUDE = {
+        "frontend", "tests", "docs", "library", "workspace",
+        "node_modules", "__pycache__", "venv", ".venv", "scripts", "about",
+    }
+
+    def list_internal_modules(self) -> list[str]:
+        """Top-level Novous packages the sandbox can import once its path is explicitly
+        widened (see ToolWorkbench's ``allow_internal_imports``)."""
+        names = []
+        for entry in sorted(self.PROJECT_ROOT.iterdir()):
+            if not entry.is_dir() or entry.name.startswith((".", "_")):
+                continue
+            if entry.name in self.INTERNAL_MODULE_EXCLUDE or not self._MODULE_NAME.fullmatch(entry.name):
+                continue
+            if (entry / "__init__.py").is_file() or any(entry.glob("*.py")):
+                names.append(entry.name)
+        return names
+
     def third_party_modules(self, source: str) -> list[str]:
         return [
             name for name in self.imported_modules(source)
@@ -483,8 +504,11 @@ class ToolWorkbench:
         match = self._CODE_BLOCK.search(text or "")
         return (match.group(1) if match else (text or "")).strip()
 
-    def generate_python_function(self, description: str, model: str, chat=None) -> dict:
-        """Ask the LLM for a tool function and validate it; retry once on invalid output."""
+    def generate_python_function(self, description: str, model: str, chat=None,
+                                  expected_parameters: list[str] | None = None) -> dict:
+        """Ask the LLM for a tool function and validate it; retry once on invalid output.
+        ``expected_parameters``, when given, is compared against the generated function's
+        real parameters and reported as a non-fatal ``parameter_mismatch`` warning."""
         if chat is None:
             import ollama
             chat = ollama.chat
@@ -499,7 +523,14 @@ class ToolWorkbench:
             code = self.extract_code(text)
             try:
                 function = self.get_function_definition(code)
-                return {"code": code, "function_name": function.name}
+                result = {"code": code, "function_name": function.name}
+                if expected_parameters:
+                    actual = {a.arg for a in function.args.args} | {a.arg for a in function.args.kwonlyargs}
+                    expected = set(expected_parameters)
+                    missing, extra = sorted(expected - actual), sorted(actual - expected)
+                    if missing or extra:
+                        result["parameter_mismatch"] = {"missing": missing, "extra": extra}
+                return result
             except ValueError as exc:
                 last_error = str(exc)
                 messages += [
@@ -554,9 +585,16 @@ class ToolWorkbench:
         return "\n".join(lines) + "\n"
 
     def _run_locally(self, source: str, arguments: dict, function_name: str, script_mode: bool = False,
-                     timeout: float | None = None) -> dict:
+                     timeout: float | None = None, allow_internal_imports: bool = False) -> dict:
         timeout = min(timeout or self.LOCAL_RUN_TIMEOUT_SECONDS, self.MAX_RUN_TIMEOUT_SECONDS)
         marker = f"__NOVOUS2_RESULT_{secrets.token_hex(16)}__"
+        # Opt-in only: widens the sandboxed subprocess's import path to the project root so an
+        # explicitly-selected internal Novous module can be imported, without touching the
+        # default -I isolation for every other run.
+        preamble = (
+            f"import sys as __novous2_sys\n__novous2_sys.path.insert(0, {str(self.env.PROJECT_ROOT)!r})\n\n"
+            if allow_internal_imports else ""
+        )
         wrapper = "" if script_mode else (
             "\n\nif __name__ == '__main__':\n"
             "    import json as __novous2_json\n"
@@ -569,7 +607,7 @@ class ToolWorkbench:
         try:
             with tempfile.TemporaryDirectory(prefix="novous2-tool-test-") as temp_dir:
                 script_path = Path(temp_dir) / "tool_test.py"
-                script_path.write_text(source + wrapper, encoding="utf-8")
+                script_path.write_text(preamble + source + wrapper, encoding="utf-8")
                 with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
                     process = subprocess.Popen(
                         [self.env.interpreter(), "-I", str(script_path)],
@@ -641,7 +679,8 @@ class ToolWorkbench:
                 "message": f"Could not start local Python: {exc}",
             }
 
-    def run_python_tool(self, source: str, arguments: dict, timeout: float | None = None) -> dict:
+    def run_python_tool(self, source: str, arguments: dict, timeout: float | None = None,
+                        allow_internal_imports: bool = False) -> dict:
         if self.has_test_harness(source):
             # The edit-mode test call is the input: run the code exactly as written.
             try:
@@ -649,7 +688,8 @@ class ToolWorkbench:
             except ValueError as exc:
                 return {"status": "ERROR", "status_code": 400,
                         "error_code": "ERR_INVALID_TOOL", "message": str(exc)}
-            return self._run_locally(source, arguments, function.name, script_mode=True, timeout=timeout)
+            return self._run_locally(source, arguments, function.name, script_mode=True, timeout=timeout,
+                                     allow_internal_imports=allow_internal_imports)
         try:
             function = self.get_function_definition(source)
         except ValueError as exc:
@@ -660,7 +700,8 @@ class ToolWorkbench:
                 "message": str(exc),
             }
 
-        return self._run_locally(source, arguments, function.name, timeout=timeout)
+        return self._run_locally(source, arguments, function.name, timeout=timeout,
+                                 allow_internal_imports=allow_internal_imports)
 
     def promote_python_tool(self, source: str, expected_name: str) -> dict:
         function = self.get_function_definition(source)
@@ -733,7 +774,8 @@ class ToolWorkbench:
         return calls
 
     def test_with_llm(self, tool_code: str, model: str, user_prompt: str, timeout: float,
-                      execute: bool = True, description: str | None = None) -> dict:
+                      execute: bool = True, description: str | None = None,
+                      allow_internal_imports: bool = False) -> dict:
         """Let a model call the tool through the agent's schema, then run it with those arguments.
         ``execute=False`` (dry run) stops after checking the call, so the tool never runs."""
         try:
@@ -823,7 +865,8 @@ class ToolWorkbench:
                 "tool_execution_result": None,
             }
 
-        execution = self.run_python_tool(self.strip_test_harness(tool_code), arguments, timeout=timeout)
+        execution = self.run_python_tool(self.strip_test_harness(tool_code), arguments, timeout=timeout,
+                                         allow_internal_imports=allow_internal_imports)
         return {
             "status": execution["status"],
             "error_code": execution["error_code"],
@@ -834,13 +877,15 @@ class ToolWorkbench:
             "tool_execution_result": execution,
         }
 
-    def promote(self, tool_code: str, function_input: dict, timeout: float) -> dict:
+    def promote(self, tool_code: str, function_input: dict, timeout: float,
+               allow_internal_imports: bool = False) -> dict:
         """Re-test the tool, then append it to the promoted tools and the requirements."""
         try:
             function = self.get_function_definition(self.strip_test_harness(tool_code))
         except ValueError:
             raise
-        execution = self.run_python_tool(self.strip_test_harness(tool_code), function_input, timeout=timeout)
+        execution = self.run_python_tool(self.strip_test_harness(tool_code), function_input, timeout=timeout,
+                                         allow_internal_imports=allow_internal_imports)
         if execution["status"] != "SUCCESS":
             raise PromotionTestFailed("The tool must pass its test before promotion.", execution)
 

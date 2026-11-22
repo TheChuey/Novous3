@@ -417,7 +417,7 @@ from fastapi import HTTPException
 
 from core_engine.logic_core_engine import Agent, tool_catalog
 from test_environment.interface_test_environment import api_promote_tool, api_test_tool_with_llm
-from test_environment.logic_test_environment import tool_workbench
+from test_environment.logic_test_environment import sandbox_env, tool_workbench
 from test_environment.schemas_test_environment import ToolWorkbenchLLMRequest, ToolWorkbenchRequest
 from tools.logic_tools import tool_registry
 
@@ -503,7 +503,7 @@ class ToolWorkbenchTests(unittest.TestCase):
             ) as run_tool:
                 result = api_test_tool_with_llm(request)
 
-        run_tool.assert_called_once_with(source, arguments, timeout=5)
+        run_tool.assert_called_once_with(source, arguments, timeout=5, allow_internal_imports=False)
         self.assertEqual(result["function_input"], arguments)
         self.assertEqual(result["tool_execution_result"], execution)
 
@@ -811,6 +811,34 @@ class ToolWorkbenchTests(unittest.TestCase):
                     tool_catalog.registry.pop(tool_name, None)
                     tool_catalog.registry.pop(remaining_name, None)
 
+    def test_allow_internal_imports_opt_in_widens_sandbox_path(self):
+        source = "import tools\ndef check_internal_import():\n    return tools.__name__\n"
+        blocked = tool_workbench.run_python_tool(source, {})
+        self.assertEqual(blocked["status"], "ERROR")
+
+        allowed = tool_workbench.run_python_tool(source, {}, allow_internal_imports=True)
+        self.assertEqual(allowed["status"], "SUCCESS")
+        self.assertEqual(allowed["output"], "tools")
+
+    def test_list_internal_modules_includes_real_packages_excludes_assets(self):
+        modules = sandbox_env.list_internal_modules()
+        self.assertIn("tools", modules)
+        self.assertIn("core_engine", modules)
+        self.assertNotIn("frontend", modules)
+        self.assertNotIn("tests", modules)
+
+    def test_generate_reports_parameter_mismatch_without_failing(self):
+        ollama = Mock()
+        ollama.chat.return_value = {
+            "message": {"content": "```python\ndef add(left: int, right: int):\n    return left + right\n```"}
+        }
+        with patch.dict(sys.modules, {"ollama": ollama}):
+            result = tool_workbench.generate_python_function(
+                "Add two numbers.", "test-model", expected_parameters=["left", "total"],
+            )
+        self.assertEqual(result["function_name"], "add")
+        self.assertEqual(result["parameter_mismatch"], {"missing": ["total"], "extra": ["right"]})
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -830,7 +858,7 @@ from fastapi.testclient import TestClient
 
 from core_engine.logic_core_engine import Agent, tool_catalog
 from core_engine.schemas_core_engine import AgentProfile
-from ragMemory.logic_ragMemory import document_scanner, rag_config, rag_memory
+from tests import rag_fake_daemon
 from scratchpadMemory.logic_scratchpadMemory import scratchpad
 from server import app
 from editor.logic_editor import editor_files
@@ -1244,50 +1272,51 @@ class TestToolsInterface(unittest.TestCase):
         self.assertEqual(resp.json()["status"], "healthy")
 
     def test_rag_branch_rename_and_delete_routes(self):
+        """Novous proxies /api/rag/* to the RAG-Memory daemon (a fake one here)."""
         client = TestClient(app)
+        fake = rag_fake_daemon.CURRENT
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         (folder / "keep.txt").write_text("Keep user files.", encoding="utf-8")
-        config_path = folder / "rag_config.json"
-        index_dir = folder / "indexes"
-        with patch.object(rag_config, "CONFIG_PATH", config_path), \
-                patch.object(rag_config, "DATA_DIR", index_dir), \
-                patch.object(document_scanner, "_job", {"status": "idle"}):
-            base = rag_memory.add_rag_base("Original branch", str(folder))
-            renamed = client.put(
-                f"/api/rag/bases/{base['id']}",
-                json={"name": "Renamed branch"},
-            )
-            self.assertEqual(renamed.status_code, 200, renamed.text)
-            self.assertEqual(renamed.json()["name"], "Renamed branch")
+        created = client.post("/api/rag/bases", json={"name": "Original branch", "path": str(folder)})
+        self.assertEqual(created.status_code, 200, created.text)
+        base = created.json()
+        renamed = client.put(
+            f"/api/rag/bases/{base['id']}",
+            json={"name": "Renamed branch"},
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["name"], "Renamed branch")
 
-            deleted = client.delete(f"/api/rag/bases/{base['id']}")
-            self.assertEqual(deleted.status_code, 200, deleted.text)
-            self.assertEqual(deleted.json()["name"], "Renamed branch")
-            self.assertFalse(deleted.json()["folder_deleted"])
-            self.assertEqual((folder / "keep.txt").read_text(encoding="utf-8"), "Keep user files.")
-            self.assertEqual(rag_memory.list_rag_bases(), [])
+        deleted = client.delete(f"/api/rag/bases/{base['id']}")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["name"], "Renamed branch")
+        self.assertFalse(deleted.json()["folder_deleted"])
+        self.assertEqual((folder / "keep.txt").read_text(encoding="utf-8"), "Keep user files.")
+        self.assertEqual(fake.bases, [])
+        self.assertEqual(client.get("/api/rag/bases").json(), {"bases": []})
 
-    @unittest.skipUnless(os.name == "nt", "Opening folders uses os.startfile, which exists only on Windows.")
     def test_open_rag_branch_folder_route(self):
         client = TestClient(app)
+        fake = rag_fake_daemon.CURRENT
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
-        config_path = folder / "rag_config.json"
-        index_dir = folder / "indexes"
-        with patch.object(rag_config, "CONFIG_PATH", config_path), \
-                patch.object(rag_config, "DATA_DIR", index_dir), \
-                patch.object(document_scanner, "_job", {"status": "idle"}):
-            base = rag_memory.add_rag_base("Local branch", str(folder))
-            with patch("ragMemory.logic_ragMemory.os.startfile", create=True) as open_folder:
-                response = client.post(f"/api/rag/bases/{base['id']}/open-folder")
+        base = fake.add_base("Local branch", str(folder.resolve()))
+        response = client.post(f"/api/rag/bases/{base['id']}/open-folder")
 
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json(), {"opened": True, "path": str(folder.resolve())})
-            open_folder.assert_called_once_with(str(folder.resolve()))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"opened": True, "path": str(folder.resolve())})
+        self.assertEqual(fake.opened, [str(folder.resolve())])
 
-            missing = client.post("/api/rag/bases/unknown/open-folder")
-            self.assertEqual(missing.status_code, 404)
+        missing = client.post("/api/rag/bases/unknown/open-folder")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.headers["X-Rag-Error"], "ValueError")
+
+    def test_rag_connection_route_reports_the_target(self):
+        response = TestClient(app).get("/api/rag/connection")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["connected"])
+        self.assertEqual(response.json()["mcp_url"], f"{rag_fake_daemon.URL}/mcp")
 
     def test_registered_tool_library_shows_only_tools_package_functions(self):
         client = TestClient(app)
@@ -1464,16 +1493,16 @@ prompt: |
 
 @pytest.fixture
 def libraries(tmp_path, monkeypatch):
+    # One library: sub-agents sit in a subfolder of it, like library/squads/<squad>/.
     library = tmp_path / "library"
-    subagents = tmp_path / "subAgentLibrary"
-    library.mkdir()
-    subagents.mkdir()
+    subagents = library / "squads" / "team"
+    subagents.mkdir(parents=True)
     (library / "lead.md").write_text(LEAD, encoding="utf-8")
     (library / "peer.md").write_text(PEER, encoding="utf-8")
     (subagents / "worker.yaml").write_text(WORKER, encoding="utf-8")
     monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
-    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", subagents)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
     return library, subagents
 
 

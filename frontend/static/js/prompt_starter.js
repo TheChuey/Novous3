@@ -1,6 +1,7 @@
 import { Api } from './api.js';
 import { esc } from './shell.js';
 import { groupTools } from './tool_categories.js';
+import { chooseLibraryFolder, folderSegment } from './folder_picker.js';
 
 const VARIABLE = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
 
@@ -233,7 +234,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
       </select>
       <button type="button" class="btn btn-sm" data-starter="tpl-save" title="Save current editor as a reusable template">Save as Template</button>
       <button type="button" class="btn btn-sm" data-starter="tpl-delete" title="Delete the selected template" disabled>Delete</button>
-      <button type="button" class="btn btn-sm" data-starter="tpl-load-generic" title="Load the generic prompt from the server">Load Generic</button>
+      <button type="button" class="btn btn-sm" data-starter="tpl-load-generic"
+              title="Add tools / remind_every_turn / tool_reminder to the YAML frontmatter, with a reminder describing the agent's current tools">Load tool reminder</button>
       <span class="spacer"></span>
       <button type="button" class="btn btn-sm btn-primary" data-starter="new-agent-wizard"
               title="Reopen the setup dialog to start a new agent">New Agent…</button>
@@ -245,23 +247,56 @@ export function createPromptStarter(container, { embed = false } = {}) {
           <h3 data-starter="editor-heading">Agent definition</h3>
           <button type="button" class="btn btn-sm" data-starter="add-variable">+ Add variable</button>
           <button type="button" class="btn btn-sm" data-starter="add-tool">+ Add tools</button>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-sm" data-starter="ai-fill-toolbar" title="Fill a variable with an LLM response">AI Fill</button>
+          <button type="button" class="btn btn-sm" data-starter="ai-fill-all" title="Run the chain and fill every remaining variable automatically">Fill all variables</button>
+          <button type="button" class="btn btn-sm" data-starter="save-all-choices">Save All</button>
         </div>
         <div class="sd-starter-editor" data-starter="editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Prompt Starter Markdown editor" spellcheck="false"
              title="Add a placeholder like [NEW VARIABLE] to create its own field. Click a variable token to jump to its field."></div>
       </section>
       <div class="sd-starter-divider" data-starter="layout-divider" title="Drag to resize"></div>
       <aside class="sd-starter-fields" aria-label="Prompt variables">
+        <details class="sd-starter-identity" data-starter="identity-panel">
+          <summary>Agent setup <span class="small text-muted" data-starter="identity-kind"></span></summary>
+          <div class="sd-starter-identity-body">
+            <div class="sd-agent-setup-row">
+              <label class="small" data-starter="identity-name-label"><span>Agent Name</span>
+                <input class="form-input" data-starter="identity-name" placeholder="e.g. Report Builder"></label>
+            </div>
+            <div class="sd-agent-setup-row">
+              <label class="small" data-starter="identity-id-label"><span>Agent ID</span>
+                <input class="form-input" data-starter="identity-id" placeholder="auto-generated"></label>
+            </div>
+            <div class="sd-agent-setup-row" data-starter="identity-description-row">
+              <label class="small">Description
+                <textarea class="form-input" rows="3" data-starter="identity-description"
+                          placeholder="A short description of what this agent does"></textarea></label>
+            </div>
+            <div class="sd-agent-setup-row sd-agent-setup-tools" data-starter="identity-tools-row">
+              <div class="sd-starter-fields-head">
+                <span class="small">Required tools</span>
+                <button type="button" class="btn btn-sm" data-starter="identity-add-tools">+ Add required tools</button>
+              </div>
+              <div class="sq-chip-row" data-starter="identity-tool-chips"></div>
+            </div>
+            <div class="sd-agent-setup-row" data-starter="identity-reminder-row">
+              <label class="small sd-agent-setup-checkbox-row">
+                <input type="checkbox" data-starter="identity-remind"> Remind every turn
+              </label>
+              <textarea class="form-input" rows="2" data-starter="identity-reminder-text" disabled
+                        placeholder="Leave blank to generate automatically via chain-fill"></textarea>
+            </div>
+            <div class="sd-agent-setup-row">
+              <button type="button" class="btn btn-primary" data-starter="identity-start"
+                      title="Fill the remaining variables one at a time with an LLM">Start building this agent</button>
+            </div>
+          </div>
+        </details>
         <div class="sd-starter-fields-head">
           <h3>Variables</h3>
-          <button type="button" class="btn btn-sm" data-starter="ai-fill-toolbar" title="Fill a variable with an LLM response">AI Fill</button>
-          <button type="button" class="btn btn-sm" data-starter="save-all-choices">Save All</button>
         </div>
-        <div data-starter="fields"></div>
-        <details class="sd-starter-ai-results" data-starter="ai-results" open>
-          <summary>AI results (<span data-starter="ai-results-count">0</span>)</summary>
-          <p class="small text-muted">Held LLM responses with their pre-prompt and target variable. Use one to copy it into the prompt.</p>
-          <div data-starter="ai-results-list"></div>
-        </details>
+        <div data-starter="fields" class="sd-starter-fields-body"></div>
       </aside>
     </div>
     <dialog class="sd-starter-tool-picker" data-starter="tool-picker" aria-labelledby="sd-starter-tool-picker-title">
@@ -346,6 +381,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           <div class="sd-starter-ai-progress-row">
             <span class="small" data-starter="ai-progress-label"></span>
             <span class="small text-muted" data-starter="ai-progress-count"></span>
+            <button type="button" class="btn btn-sm" data-starter="ai-auto-toggle">Fill all remaining</button>
           </div>
           <progress class="sd-starter-ai-progress-bar" data-starter="ai-progress-bar" max="1" value="0"></progress>
         </div>
@@ -413,10 +449,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
             <span class="spacer"></span>
             <button type="button" class="btn" data-starter="ai-cancel">Cancel</button>
             <button type="button" class="btn btn-sm" data-starter="ai-save">Save to variable</button>
-            <button type="button" class="btn btn-sm" data-starter="ai-hold"
-                    title="Hold this response (with its pre-prompt and variable) in the AI results list">Add to list</button>
             <button type="button" class="btn btn-sm" data-starter="ai-skip" hidden
                     title="Discard this variable and continue the chain">Skip</button>
+            <button type="button" class="btn btn-sm" data-starter="ai-auto-toggle-response" hidden>Fill all remaining</button>
             <button type="button" class="btn btn-primary" data-starter="ai-accept-next" hidden
                     title="Fill this variable and generate the next one in the chain">Accept &amp; next</button>
           </div>
@@ -551,8 +586,16 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const aiPrepromptList = dialog.querySelector('[data-starter="ai-preprompt-list"]');
   const aiAddition = dialog.querySelector('[data-starter="ai-addition"]');
   const aiDescription = dialog.querySelector('[data-starter="ai-description"]');
-  const aiResultsCount = dialog.querySelector('[data-starter="ai-results-count"]');
-  const aiResultsList = dialog.querySelector('[data-starter="ai-results-list"]');
+  const identityKindLabel = dialog.querySelector('[data-starter="identity-kind"]');
+  const identityNameInput = dialog.querySelector('[data-starter="identity-name"]');
+  const identityIdInput = dialog.querySelector('[data-starter="identity-id"]');
+  const identityDescriptionRow = dialog.querySelector('[data-starter="identity-description-row"]');
+  const identityDescriptionInput = dialog.querySelector('[data-starter="identity-description"]');
+  const identityToolsRow = dialog.querySelector('[data-starter="identity-tools-row"]');
+  const identityToolChips = dialog.querySelector('[data-starter="identity-tool-chips"]');
+  const identityReminderRow = dialog.querySelector('[data-starter="identity-reminder-row"]');
+  const identityRemindCheckbox = dialog.querySelector('[data-starter="identity-remind"]');
+  const identityReminderInput = dialog.querySelector('[data-starter="identity-reminder-text"]');
   const aiContextIdentityWrap = dialog.querySelector('[data-starter="ai-context-identity-wrap"]');
   const aiContextIdentityList = dialog.querySelector('[data-starter="ai-context-identity"]');
   const aiContextToolsWrap = dialog.querySelector('[data-starter="ai-context-tools-wrap"]');
@@ -573,6 +616,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const aiGenerateBtn = dialog.querySelector('[data-starter="ai-generate"]');
   const aiAcceptNextBtn = dialog.querySelector('[data-starter="ai-accept-next"]');
   const aiSkipBtn = dialog.querySelector('[data-starter="ai-skip"]');
+  const aiAutoToggleBtn = dialog.querySelector('[data-starter="ai-auto-toggle"]');
+  const aiAutoToggleResponseBtn = dialog.querySelector('[data-starter="ai-auto-toggle-response"]');
+  let chainAuto = false;
   const values = {};
   let choices = {};
   let tools = [];
@@ -962,6 +1008,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
       renderEditor(updatedText);
       renderFields();
       renderSetupToolChips();
+      renderIdentityToolChips();
       closeToolPicker();
       refreshToolInstructions();
     } catch (err) {
@@ -1067,7 +1114,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     variablesKey = '';
     renderFields();
     closeSetupDialog('started');
-    if (kind === 'agent') startChainFill();
+    startChainFill();
   }
   setupKindSelect.addEventListener('change', updateSetupKindVisibility);
   setupRemindCheckbox.addEventListener('change', () => {
@@ -1092,57 +1139,91 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // --- AI variable fill -----------------------------------------------------
   let aiModelsLoaded = false;
   let aiBusy = false;
-  let lastAiPrompt = '';
-  const aiResultsKey = 'novous2.starter.ai-results';
-  let aiResults = [];
-  try {
-    const stored = JSON.parse(localStorage.getItem(aiResultsKey) || '[]');
-    if (Array.isArray(stored)) aiResults = stored.filter(entry => entry && typeof entry.text === 'string');
-  } catch { /* storage unavailable */ }
-  function persistAiResults() {
-    try { localStorage.setItem(aiResultsKey, JSON.stringify(aiResults.slice(0, 50))); }
-    catch { /* storage unavailable */ }
+  // --- Agent setup panel: inline identity/tools/reminder editing, always visible
+  // (mirrors the Setup Dialog's fields so they stay editable after creation). ---
+  function readFrontmatterField(text, key) {
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    if (lines[0]?.trim() !== '---') return null;
+    const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+    if (end < 0) return null;
+    const re = new RegExp(`^${key}\\s*:\\s*(.*)$`);
+    for (let i = 1; i < end; i++) {
+      const match = lines[i].match(re);
+      if (match) return match[1].trim();
+    }
+    return null;
   }
-  function renderAiResults() {
-    aiResultsCount.textContent = String(aiResults.length);
-    aiResultsList.replaceChildren(...aiResults.map((entry, index) => {
-      const row = document.createElement('div');
-      row.className = 'sd-starter-ai-result';
-      const head = document.createElement('div');
-      head.className = 'sd-starter-ai-result-head';
-      const variable = document.createElement('strong');
-      variable.textContent = entry.variable || '';
-      const when = document.createElement('span');
-      when.className = 'text-muted small';
-      when.textContent = entry.time ? new Date(entry.time).toLocaleString() : '';
-      head.append(variable, when);
-      const prePrompt = document.createElement('p');
-      prePrompt.className = 'small text-muted sd-starter-ai-result-preprompt';
-      prePrompt.textContent = entry.prePrompt || '';
-      prePrompt.title = entry.prePrompt || '';
-      const preview = document.createElement('p');
-      preview.className = 'small sd-starter-ai-result-text';
-      preview.textContent = entry.text;
-      const actions = document.createElement('div');
-      actions.className = 'sd-starter-ai-result-actions';
-      for (const [action, label, title] of [
-        ['ai-result-use', 'To prompt', `Copy this response into the ${entry.variable || ''} variable`],
-        ['ai-result-copy', 'Copy', 'Copy the response text to the clipboard'],
-        ['ai-result-reuse', 'Reuse', 'Reopen the AI dialog with this variable and pre-prompt'],
-        ['ai-result-delete', 'Delete', 'Remove this entry from the list'],
-      ]) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = action === 'ai-result-delete' ? 'btn btn-sm btn-danger' : 'btn btn-sm';
-        button.dataset.starter = action;
-        button.dataset.index = String(index);
-        button.textContent = label;
-        button.title = title;
-        actions.appendChild(button);
+  function currentKind() {
+    return /^type:\s*subagent\s*$/m.test(editorText()) ? 'subagent' : 'agent';
+  }
+  // One-line reminder listing each tool with the first sentence of its catalog
+  // description, e.g. "Tools at your disposal: web_search (Search the web.); ...".
+  function buildToolReminder(toolNames) {
+    if (!toolNames.length) return '';
+    const parts = toolNames.map(name => {
+      const tool = tools.find(entry => entry.name === name);
+      const raw = Array.isArray(tool?.description) ? tool.description.join(' ') : String(tool?.description || '');
+      const flat = raw.replace(/\s+/g, ' ').trim();
+      let summary = (flat.match(/^.*?[.!?](?=\s|$)/)?.[0] || flat).trim();
+      if (summary.length > 160) summary = `${summary.slice(0, 157).trimEnd()}...`;
+      return summary ? `${name} (${summary})` : name;
+    });
+    return `Tools at your disposal: ${parts.join('; ')}. Use the right tool for each step and follow its instructions exactly.`;
+  }
+  function renderIdentityToolChips() {
+    const names = currentToolNames(editorText());
+    identityToolChips.innerHTML = names.map(name => `<span class="sq-chip">${esc(name)}
+      <button type="button" class="sq-chip-x" data-starter="identity-remove-tool" data-tool="${esc(name)}"
+              aria-label="Remove ${esc(name)}">×</button></span>`).join('');
+  }
+  function renderIdentityPanel() {
+    const isSubagent = currentKind() === 'subagent';
+    identityKindLabel.textContent = isSubagent ? 'Sub-agent (YAML)' : 'Agent (Markdown)';
+    const nameVariable = isSubagent ? 'SUB-AGENT NAME' : 'AGENT NAME';
+    const idVariable = isSubagent ? 'SUB-AGENT ID' : 'AGENT ID';
+    identityNameInput.value = values[nameVariable] || '';
+    identityIdInput.value = values[idVariable] || '';
+    identityDescriptionRow.hidden = isSubagent;
+    identityDescriptionInput.value = values['DESCRIPTION'] || '';
+    identityToolsRow.hidden = isSubagent;
+    renderIdentityToolChips();
+    identityReminderRow.hidden = isSubagent;
+    const remindRaw = readFrontmatterField(editorText(), 'remind_every_turn');
+    const reminderRaw = readFrontmatterField(editorText(), 'tool_reminder');
+    let reminderText = '';
+    if (reminderRaw) {
+      try { reminderText = JSON.parse(reminderRaw); }
+      catch { reminderText = reminderRaw.replace(/^["']|["']$/g, ''); }
+    }
+    identityRemindCheckbox.checked = remindRaw === 'true';
+    identityReminderInput.value = reminderText;
+    identityReminderInput.disabled = !identityRemindCheckbox.checked;
+  }
+  function applyIdentityName() {
+    const nameVariable = currentKind() === 'subagent' ? 'SUB-AGENT NAME' : 'AGENT NAME';
+    values[nameVariable] = identityNameInput.value;
+    updateTokens(nameVariable);
+  }
+  function applyIdentityId() {
+    const idVariable = currentKind() === 'subagent' ? 'SUB-AGENT ID' : 'AGENT ID';
+    values[idVariable] = identityIdInput.value;
+    updateTokens(idVariable);
+  }
+  function applyIdentityDescription() {
+    values['DESCRIPTION'] = identityDescriptionInput.value;
+    updateTokens('DESCRIPTION');
+  }
+  function applyIdentityReminder() {
+    try {
+      if (!identityRemindCheckbox.checked) {
+        renderEditor(setFrontmatterFields(editorText(), [['remind_every_turn', 'false'], ['tool_reminder', '""']]));
+      } else {
+        const text = identityReminderInput.value.trim();
+        if (!text) return;
+        renderEditor(setFrontmatterFields(editorText(), [['remind_every_turn', 'true'], ['tool_reminder', JSON.stringify(text)]]));
       }
-      row.append(head, prePrompt, preview, actions);
-      return row;
-    }));
+      renderFields();
+    } catch (err) { showError(err); }
   }
   function aiPrepromptKey(name) {
     return `AI PRE-PROMPT ${name}`.slice(0, 64).trimEnd();
@@ -1290,7 +1371,6 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const chosen = aiContextCheckedInputs().filter(input => input.checked).map(input => input.value);
     const addition = aiAddition.value.trim();
     let prompt = addition ? `${prePrompt}\n\n${addition}` : prePrompt;
-    lastAiPrompt = prompt;
     const target = aiTargetSelect.value;
     const targetDescription = aiDescription.value.trim();
     prompt += `\n\nYou are writing the value for the "${target}" variable of an AI agent prompt.`;
@@ -1320,6 +1400,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
     } finally {
       aiBusy = false;
       button.disabled = false;
+    }
+    if (!disposed && chainAuto && chainQueue.length && aiDialog.open
+        && !aiResponsePane.hidden && aiResponseText.value.trim()) {
+      aiAcceptNext();
     }
   }
   async function aiFormatMarkdown(button) {
@@ -1382,9 +1466,19 @@ export function createPromptStarter(container, { embed = false } = {}) {
     return saved || STARTER_VARIABLE_PREPROMPTS[name]
       || `Write the value for the ${name} section of this agent prompt.`;
   }
+  function updateChainAutoToggleUI() {
+    const label = chainAuto ? 'Stop auto-fill' : 'Fill all remaining';
+    aiAutoToggleBtn.textContent = label;
+    aiAutoToggleResponseBtn.textContent = label;
+    aiAutoToggleBtn.hidden = chainTotal <= 0;
+    aiAutoToggleResponseBtn.hidden = aiAcceptNextBtn.hidden;
+    aiAutoToggleBtn.classList.toggle('sd-starter-auto-active', chainAuto);
+    aiAutoToggleResponseBtn.classList.toggle('sd-starter-auto-active', chainAuto);
+  }
   function updateChainProgressUI() {
     const active = chainTotal > 0;
     aiProgressWrap.hidden = !active;
+    updateChainAutoToggleUI();
     if (!active) return;
     const completed = chainTotal - chainQueue.length;
     const current = Math.min(completed + 1, chainTotal);
@@ -1408,8 +1502,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
     updateChainProgressUI();
     aiAcceptNextBtn.hidden = false;
     aiSkipBtn.hidden = false;
+    updateChainAutoToggleUI();
   }
   function startChainFill() {
+    chainAuto = false;
     const variables = starterVariables(editorText())
       .filter(name => !isCatalogVariable(name));
     const queue = variables.filter(name => !values[name]?.trim() && !CHAIN_SEED_VARIABLES.includes(name));
@@ -1436,6 +1532,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   function endChain() {
     chainQueue = [];
     chainTotal = 0;
+    chainAuto = false;
     aiTitle.textContent = 'AI fill variable';
     aiAcceptNextBtn.hidden = true;
     aiSkipBtn.hidden = true;
@@ -1450,8 +1547,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
     updateChainProgressUI();
     if (!chainQueue.length) {
       chainTotal = 0;
+      chainAuto = false;
       aiAcceptNextBtn.hidden = true;
       aiSkipBtn.hidden = true;
+      updateChainAutoToggleUI();
       aiFinished.value = finishedPrompt();
       showAiPane('complete');
       aiStatus.textContent = 'Every variable is filled. Review the finished prompt below.';
@@ -1468,8 +1567,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
     updateChainProgressUI();
     if (!chainQueue.length) {
       chainTotal = 0;
+      chainAuto = false;
       aiAcceptNextBtn.hidden = true;
       aiSkipBtn.hidden = true;
+      updateChainAutoToggleUI();
       aiFinished.value = finishedPrompt();
       showAiPane('complete');
       aiStatus.textContent = 'Chain finished. Some variables were skipped and remain unfilled.';
@@ -1480,16 +1581,16 @@ export function createPromptStarter(container, { embed = false } = {}) {
     showAiPane('request');
     aiGenerate(aiGenerateBtn);
   }
-  function aiHold() {
-    const text = aiResponseText.value.trim();
-    if (!text) { aiShowError(new Error('There is no response text to hold.')); return; }
-    const target = aiTargetSelect.value;
-    aiResults.unshift({ variable: target, prePrompt: lastAiPrompt, text, time: Date.now() });
-    if (aiResults.length > 50) aiResults.length = 50;
-    persistAiResults();
-    renderAiResults();
-    aiDialog.close();
-    status.textContent = `Held the LLM response for ${target} in AI results.`;
+  function toggleChainAuto() {
+    if (!chainQueue.length) return;
+    chainAuto = !chainAuto;
+    updateChainAutoToggleUI();
+    if (!chainAuto) return;
+    if (!aiResponsePane.hidden && aiResponseText.value.trim()) {
+      aiAcceptNext();
+    } else if (!aiRequestPane.hidden) {
+      aiGenerate(aiGenerateBtn);
+    }
   }
   async function aiSaveDescription(button) {
     const name = aiTargetSelect.value;
@@ -1537,6 +1638,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   }
   let currentVariable = '';
   function renderFields() {
+    renderIdentityPanel();
     const variables = starterVariables(editorText())
       .filter(name => !isCatalogVariable(name));
     if (!variables.includes(currentVariable)) currentVariable = variables[0] || '';
@@ -1892,7 +1994,16 @@ export function createPromptStarter(container, { embed = false } = {}) {
     populateAiPreprompts();
   });
   aiAddition.addEventListener('input', updateAiAdditionPreview);
-  renderAiResults();
+  identityNameInput.addEventListener('input', applyIdentityName);
+  identityIdInput.addEventListener('input', applyIdentityId);
+  identityDescriptionInput.addEventListener('input', applyIdentityDescription);
+  identityRemindCheckbox.addEventListener('change', () => {
+    identityReminderInput.disabled = !identityRemindCheckbox.checked;
+    if (identityRemindCheckbox.checked) identityReminderInput.focus();
+    else applyIdentityReminder();
+  });
+  identityReminderInput.addEventListener('change', applyIdentityReminder);
+  renderIdentityPanel();
   toolPicker.addEventListener('cancel', event => {
     event.preventDefault();
     closeToolPicker();
@@ -2038,8 +2149,14 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
     if (action === 'ai-fill-toolbar') { openAiDialog(); return; }
+    if (action === 'ai-fill-all') {
+      startChainFill();
+      if (chainQueue.length) { chainAuto = true; updateChainAutoToggleUI(); aiGenerate(aiGenerateBtn); }
+      return;
+    }
     if (action === 'ai-accept-next') { aiAcceptNext(); return; }
     if (action === 'ai-skip') { aiSkip(); return; }
+    if (action === 'ai-auto-toggle' || action === 'ai-auto-toggle-response') { toggleChainAuto(); return; }
     if (action === 'ai-copy-finished') {
       try { await navigator.clipboard.writeText(aiFinished.value); aiStatus.textContent = 'Finished prompt copied.'; }
       catch (err) { aiShowError(new Error(`Could not copy the prompt: ${err.message}.`)); }
@@ -2088,7 +2205,6 @@ export function createPromptStarter(container, { embed = false } = {}) {
     if (action === 'ai-back') { showAiPane('request'); return; }
     if (action === 'ai-markdown') { aiFormatMarkdown(button); return; }
     if (action === 'ai-save') { aiSave(); return; }
-    if (action === 'ai-hold') { aiHold(); return; }
     if (action === 'ai-save-preprompt') { aiSavePreprompt(button); return; }
     if (action === 'ai-use-preprompt') { aiPreprompt.value = button.title; return; }
     if (action === 'ai-delete-preprompt') {
@@ -2106,22 +2222,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
     if (action === 'ai-save-description') { aiSaveDescription(button); return; }
-    if (action.startsWith('ai-result-')) {
-      const entry = aiResults[Number(button.dataset.index)];
-      if (!entry) return;
-      if (action === 'ai-result-use') {
-        aiApplyToVariable(entry.variable, entry.text);
-        status.textContent = `Copied the held response into ${entry.variable}.`;
-      } else if (action === 'ai-result-copy') {
-        try { await navigator.clipboard.writeText(entry.text); status.textContent = 'Response copied to the clipboard.'; }
-        catch (err) { showError(new Error(`Could not copy the response: ${err.message}.`)); }
-      } else if (action === 'ai-result-reuse') {
-        openAiDialog(entry.variable, entry.prePrompt || '');
-      } else if (action === 'ai-result-delete') {
-        aiResults.splice(Number(button.dataset.index), 1);
-        persistAiResults();
-        renderAiResults();
-      }
+    if (action === 'identity-add-tools') { openToolPicker(button); return; }
+    if (action === 'identity-start') { startChainFill(); return; }
+    if (action === 'identity-remove-tool') {
+      try {
+        const remaining = currentToolNames(editorText()).filter(name => name !== button.dataset.tool);
+        renderEditor(replaceToolVariables(editorText(), remaining));
+        renderFields();
+        renderSetupToolChips();
+        renderIdentityToolChips();
+        refreshToolInstructions();
+      } catch (err) { showError(err); }
       return;
     }
     if (action === 'add-variable') {
@@ -2213,20 +2324,39 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
     if (action === 'tpl-load-generic') {
-      button.disabled = true;
+      // Doesn't replace the prompt: writes the tool YAML into the frontmatter
+      // (tools list, remind_every_turn, tool_reminder) and fills tool_reminder
+      // with a description of the tools currently listed under `tools:`.
+      if (currentKind() === 'subagent') {
+        showError(new Error('Tool reminders apply to agents only, not sub-agent YAML.'));
+        return;
+      }
       try {
-        const data = await Api.getGenericPrompt();
-        if (disposed) return;
-        Object.keys(values).forEach(key => delete values[key]);
-        variablesKey = '';
-        picker.hidden = true;
-        tplSelect.value = 'agent';
-        tplDeleteBtn.disabled = true;
-        renderEditor(data.prompt || '');
+        let text = editorText();
+        if (text.replace(/\r\n/g, '\n').split('\n')[0]?.trim() !== '---') {
+          text = `---\ntools: []\n---\n\n${text.replace(/^\s+/, '')}`;
+        }
+        const toolNames = currentToolNames(text);
+        const existing = readFrontmatterField(text, 'tool_reminder');
+        const reminder = buildToolReminder(toolNames);
+        let existingText = '';
+        if (existing) {
+          try { existingText = JSON.parse(existing); }
+          catch { existingText = existing.replace(/^["']|["']$/g, ''); }
+        }
+        if (existingText.trim() && existingText.trim() !== reminder
+            && !confirm('Replace the current tool_reminder with a description of the agent\'s tools?')) return;
+        text = replaceToolVariables(text, toolNames);
+        text = setFrontmatterFields(text, [
+          ['remind_every_turn', 'true'],
+          ['tool_reminder', JSON.stringify(reminder)],
+        ]);
+        renderEditor(text);
         renderFields();
-        status.textContent = 'Loaded generic prompt from server.';
-      } catch (err) { if (!disposed) showError(err); }
-      finally { button.disabled = false; }
+        status.textContent = toolNames.length
+          ? `Added tool reminder describing ${toolNames.length} tool${toolNames.length === 1 ? '' : 's'}.`
+          : 'Added tools/remind_every_turn/tool_reminder YAML. Add tools, then click Load tool reminder again to describe them.';
+      } catch (err) { showError(err); }
       return;
     }
     if (action === 'new-agent-wizard') {
@@ -2440,6 +2570,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
       }
       const unresolved = starterVariables(promptText);
       if (unresolved.length && !confirm(`These variables are still unfilled: ${unresolved.join(', ')}. Continue?`)) return;
+      const squadFolder = mode === 'squad' ? folderSegment(squadName) : '';
+      const folder = await chooseLibraryFolder({
+        suggested: squadFolder ? `squads/${squadFolder}` : '',
+        what: `${agentId}${kind === 'subagent' ? '.yaml' : '.md'}`,
+      });
+      if (folder === null) return;
 
       button.disabled = true;
       createStatus.textContent = 'Creating…';
@@ -2469,7 +2605,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           await Api.createSquad(squadName);
         }
         createStatus.textContent = `Creating ${kind === 'subagent' ? 'sub-agent' : 'agent'}…`;
-        const created = await Api.createSquadMember(kind, agentId, agentName, description);
+        const created = await Api.createSquadMember(kind, agentId, agentName, description, folder);
         if (agentTools !== null) {
           createStatus.textContent = 'Saving selected tools…';
           await Api.setAgentTools('prompt', agentId, agentTools, agentToolMode);
@@ -2616,6 +2752,27 @@ export function createPromptStarter(container, { embed = false } = {}) {
           if (button.hidden) return;
           button.disabled = false;
         });
+      }
+      // A tool just promoted in the Tool Creation Wizard, handed off the same way
+      // testing.js hands code off to Code Builder.
+      if (!disposed && !catalogLoadError) {
+        let attachTool = null;
+        try { attachTool = localStorage.getItem('novous2.prompt-creation.attachTool'); } catch { /* storage unavailable */ }
+        if (attachTool) {
+          try { localStorage.removeItem('novous2.prompt-creation.attachTool'); } catch { /* storage unavailable */ }
+          try {
+            const existing = currentToolNames(editorText());
+            if (!existing.includes(attachTool)) {
+              renderEditor(replaceToolVariables(editorText(), [...existing, attachTool]));
+              variablesKey = '';
+              renderFields();
+              refreshToolInstructions();
+            }
+            status.textContent = `Attached ${attachTool} to this agent.`;
+          } catch {
+            status.textContent = `Promoted ${attachTool}, but it could not be attached automatically here.`;
+          }
+        }
       }
       loadTemplates();
     },

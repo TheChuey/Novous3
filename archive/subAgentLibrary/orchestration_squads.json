@@ -1,0 +1,17 @@
+{
+  "planning-squad": {
+    "squad_id": "planning-squad",
+    "name": "Planning Coordinator Squad",
+    "description": "Sequential 6-step squad for deconstructing goals, formulating strategies, breaking down prioritized tasks, and optimizing execution plans.",
+    "primary_agent": "planning-agent",
+    "subagents": [
+      "analytical-agent",
+      "strategist-agent",
+      "task-decomposition-agent",
+      "prioritization-agent",
+      "adaptation-agent"
+    ],
+    "default_pattern": "sequential",
+    "max_parallel": 1
+  }
+}

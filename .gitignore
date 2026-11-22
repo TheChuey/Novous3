@@ -13,6 +13,8 @@ test_reports/
 model_logs/
 ragMemory/data/
 ragMemory/rag_config.json
+# MCP server list: local URLs and secret references (tracked template: mcp_servers.example.json)
+mcpServers/mcp_servers.json
 *.egg-info/
 scratchpadMemory/data/
 workspace/sandbox/
@@ -22,3 +24,7 @@ modelProfiles/data/
 
 # Saved test suite run history (suite definitions under workspace/saved_test_suites are tracked)
 workspace/saved_test_suites/results/
+
+# Library sync state (which definitions the last startup saw)
+library/.library_index.json
+library/.subagent_index.json

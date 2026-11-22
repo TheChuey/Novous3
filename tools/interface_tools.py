@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 
 from core_engine.logic_core_engine import tool_catalog
 from tools.logic_tools import ToolConflictError, ToolNotFoundError, ToolReadOnlyError, tool_registry, workspace_files
-from tools.schemas_tools import MapPageRequest, RegisterToolRequest, ToolPromptRequest, UpdateToolRequest
+from tools.schemas_tools import MapPageRequest, RegisterToolRequest, ToolPromptRequest, ToolTitleRequest, UpdateToolRequest
 
 router = APIRouter()
 
@@ -96,6 +96,18 @@ def api_update_tool(name: str, req: UpdateToolRequest):
 def api_set_tool_prompt(name: str, req: ToolPromptRequest):
     try:
         return tool_registry.set_prompt_description(name, req.prompt_description)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.put("/api/tools/{name}/title")
+def api_set_tool_title(name: str, req: ToolTitleRequest):
+    try:
+        return tool_registry.set_tool_title(name, req.title)
+    except ToolNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:

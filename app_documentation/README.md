@@ -11,7 +11,7 @@ interfaces, schemas, and service logic.
 | `core_engine/` | Agent runtime, tools, model integration, and core APIs |
 | `orchestration/` | Squad runs, ordered execution, CodeBuilder pipeline, and telemetry |
 | `squads/` | Squad definitions and squad-folder management |
-| `library/`, `subAgentLibrary/` | Primary-agent and sub-agent definitions and prompts |
+| `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders |
 | `ragMemory/` | Knowledge-source indexing and retrieval |
 | `scratchpadMemory/` | General, coding, and run-scoped scratchpad data |
 | `codebuilder/` | Code editing, execution, and sandbox terminal |
@@ -81,10 +81,69 @@ the same way `max_tool_rounds` is set today. It does not apply to sub-agents
 run through squads, which call `Agent.think` directly and bypass
 `prepare_agent_message`.
 
+## Agent library
+
+All prompts live in one `library/` folder (the former `subAgentLibrary/` was
+merged into it). Primary agents are Markdown files with YAML frontmatter;
+sub-agents are pure-YAML files. The folder is scanned recursively and organised
+by purpose:
+
+| Folder | Holds |
+| --- | --- |
+| `library/squads/<squad>/` | A squad's lead agent and its member sub-agents |
+| `library/agents/<name>/` | A standalone agent plus the sub-agents it calls |
+| `library/uncategorized/` | New prompts that are not filed yet (the default save location) |
+
+Agent and sub-agent ids are global, so a file can be moved between folders
+without breaking any squad or `call_subagent` reference. A sub-agent used in
+several places may be **copied** into each folder that uses it, with a comment
+at the top naming who uses it (for example `rag-retriever.yaml` in both
+`squads/rag-squad/` and `agents/knowledge/`). Lookups follow "nearest copy
+wins": a squad run prefers `library/squads/<squad>/` (else its lead's folder),
+and a `call_subagent` prefers the calling agent's folder; listings show the
+first copy in path order. Copies are independent files.
+
+Extra folders or single files anywhere on disk can be added as **library
+sources** in `library/library_paths.json` (Inventory → Sources, or **+ Source**
+in the editor). A source is scanned recursively; its `.md` files with
+frontmatter load as agents and its `.yaml` files with a `prompt` key load as
+sub-agents. The built-in library wins an id clash with a source. On startup the
+server registers every definition and records what it saw in hidden index
+files (`library/.library_index.json`, `library/.subagent_index.json`), which
+drive the "new since last sync" markers.
+
+## Inventory
+
+The Inventory (the **Inventory** tab, or the standalone `/inventory` page;
+`?section=tools|toollib|library|subagent|sources` opens a section) brings
+together:
+
+- **Tools**: the tool catalog with who uses each tool, an **Attach to…**
+  picker, and View/Edit, Test in Workbench and Remove for library tools.
+- **Tool library**: the Registered Tool Library list (formerly at the bottom of
+  the Tool Workbench) with Edit/View, Load and Remove.
+- **Agents** and **Sub-agents**: every definition with its folder, source, tools
+  and a copies badge.
+- **Sources**: the built-in library, shown folder by folder, and the extra
+  library sources, which can be added or removed.
+
+The Tools page is now the **Tool Builder** (wizard, drafts and the Tool
+Workbench). The editor's right panel shows **Library Sources** with the same
+folder grouping and **+ Prompt**, **+ Sub-agent** and **+ Source** buttons; the
+separate Prompt Library and Sub-agent Library panels were removed. The squad
+builder's lead and member steps group agents by source, with a filter and a
+link to manage sources.
+
 ## Agent creation
 
-Agents created through Prompt Starter (or the Squad Development dialog) are
-scaffolded as `library/*.md` or `subAgentLibrary/*.yaml` files and listed by
+Every place that creates an agent or sub-agent (editor, Agents view, agent
+library, squad builder, Prompt Starter) first asks where to save it: an
+existing `library/` folder, or a new folder named under `squads/`, `agents/` or
+the library root. The squad builder suggests `squads/<squad-name>/`; cancelling
+creates nothing. The create APIs take an optional `folder`
+(`GET /api/library/folders` lists the choices), default `uncategorized`.
+
+Created agents are listed by
 `GET /api/agents`, which re-reads the library on every call. A file that fails
 to parse (malformed frontmatter, an unresolved variable, etc.) is now reported
 under that response's `errors` field, keyed by agent ID, instead of silently

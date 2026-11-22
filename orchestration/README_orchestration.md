@@ -12,10 +12,10 @@ server.py
               ├── OrchestrationRunService  serialized background runs
               ├── Sequential squad workflow  lead -> ordered sub-agents -> lead synthesis
               ├── CodeSquadPipeline      plan -> build -> test -> fix for the CodeBuilder editor
-              ├── SubAgentRunner         library/*.md and subAgentLibrary/*.yaml turns (+ streamed turns)
+              ├── SubAgentRunner         library/**/*.md and library/**/*.yaml turns (+ streamed turns)
               │     └── core_engine (AgentLibrary, Agent, ToolCatalog)
               ├── RagRetriever           deterministic retrieval worker
-              │     ├── ragMemory (RagMemoryService)
+              │     ├── ragMemory (doorway to the RAG-Memory daemon)
               │     └── scratchpadMemory (ScratchpadService)
               ├── SquadRegistry          orchestration/data/orchestration_squads.json + metrics
               ├── TelemetryBus           bounded event history, SSE subscribe with resume
@@ -29,8 +29,14 @@ server.py
 
 | Type | Location | Format | Purpose |
 | :--- | :--- | :--- | :--- |
-| Primary agent | `library/{agent_id}.md` | Markdown with YAML frontmatter | Handles the user conversation, synthesizes findings, and edits workspace files when asked. |
-| Sub-agent | `subAgentLibrary/{subagent_id}.yaml` | Pure YAML | Executes one background domain task and writes its payload to the shared scratchpad. |
+| Primary agent | `library/<folder>/{agent_id}.md` | Markdown with YAML frontmatter | Handles the user conversation, synthesizes findings, and edits workspace files when asked. |
+| Sub-agent | `library/<folder>/{subagent_id}.yaml` | Pure YAML | Executes one background domain task and writes its payload to the shared scratchpad. |
+
+Both kinds live in one `library/` folder, organised as `squads/<squad>/` (a squad's lead and
+members), `agents/<name>/` (a standalone agent plus the sub-agents it calls) and
+`uncategorized/` (new prompts not filed yet). Ids are global. A sub-agent may be copied into
+several folders; a squad run prefers `library/squads/<squad>/` (else its lead's folder) and a
+`call_subagent` prefers the calling agent's folder ("nearest copy wins").
 
 In a squad, the primary agent is the lead and is not one of the ordered member steps. Squad members are sub-agents, run one at a time; the orchestrator provides their task and the prior result handoff. Sub-agents write results with `write_agent_scratchpad` and do not edit workspace files directly.
 
@@ -195,7 +201,7 @@ The response contains a `trace_id` for the live SSE stream. The asynchronous end
 | POST | `/squads` | Create a squad (name, description, primary_agent, subagents) |
 | DELETE | `/squads/{squad_id}` | Delete a squad registration |
 | GET | `/squads/{squad_id}/latest` | Newest cached result for a squad |
-| GET | `/catalog` | Selectable primary agents and `subAgentLibrary/` sub-agents |
+| GET | `/catalog` | Selectable primary agents and sub-agents from `library/` |
 | POST | `/run` | Synchronous run |
 | POST | `/run/start` | Asynchronous run; returns a `trace_id` |
 | GET | `/stream/{trace_id}` | SSE telemetry; resumes from `Last-Event-ID` or `?after=<sequence>` |

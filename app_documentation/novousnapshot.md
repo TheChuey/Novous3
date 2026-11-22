@@ -1,7 +1,7 @@
-Date: 2026-11-19
+Date: 2026-11-21
 Name: Novous Application Snapshot
-Filename: NOVOUS_APP_SNAPSHOT_20261119_new.md
-Commit: cd53e0b
+Filename: NOVOUS_APP_SNAPSHOT_20261121_new.md
+Commit: e749cf8
 Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.
 
 # NOVOUS APPLICATION SNAPSHOT
@@ -20,7 +20,7 @@ with module-level singletons).
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
 - orchestration/: sequential squad execution, deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
 - squads/: squad definitions and squad-folder management
-- subAgentLibrary/: pure-YAML definitions for background sub-agents
+- library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: named knowledge sources, isolated SQLite indexes, document indexer, background scanner, semantic search
 - scratchpadMemory/: shared agent scratchpad (latest reads, workspace maps, sub-agent results) and the separate code scratchpad for the coding agents
@@ -28,7 +28,6 @@ with module-level singletons).
 - file_manager/: sandboxed file CRUD service and REST/elFinder API
 - tools/: unified workspace file tools, custom-tool promotion, and the agent-facing tool functions
 - frontend/: static assets and HTML pages
-- library/: centralized primary-agent definitions, including rag-presenter
 - test_environment/: sandbox virtualenv, folder allow-list and the Tool Workbench
 - tests/: the full pytest suite for every component
 - about/: app identity source synced to the index page and app documentation
@@ -69,6 +68,8 @@ share a process-local inference lock.
 - core_engine/logic_agent_management.py
 - core_engine/logic_context_window.py
 - core_engine/logic_core_engine.py
+- core_engine/logic_library_catalog.py
+- core_engine/logic_library_sources.py
 - core_engine/logic_system_state.py
 - core_engine/schemas_core_engine.py
 - docs/
@@ -89,6 +90,7 @@ share a process-local inference lock.
 - frontend/pages/codeBuilder.html
 - frontend/pages/editor.html
 - frontend/pages/index.html
+- frontend/pages/inventory.html
 - frontend/pages/terminal.html
 - frontend/pages/testing.html
 - frontend/static/
@@ -102,13 +104,16 @@ share a process-local inference lock.
 - frontend/static/js/api.js
 - frontend/static/js/app.js
 - frontend/static/js/chat.js
+- frontend/static/js/code_view.js
 - frontend/static/js/codebuilder/
 - frontend/static/js/codebuilder/codebuilder.js
 - frontend/static/js/codebuilder/codebuilder_editor.js
 - frontend/static/js/codebuilder/files_ui.js
 - frontend/static/js/context_window.js
 - frontend/static/js/editor.js
+- frontend/static/js/folder_picker.js
 - frontend/static/js/icons.js
+- frontend/static/js/library_sources.js
 - frontend/static/js/markdown.js
 - frontend/static/js/prompt_creation.js
 - frontend/static/js/prompt_starter.js
@@ -135,24 +140,40 @@ share a process-local inference lock.
 - frontend/static/js/test_suite_runner.js
 - frontend/static/js/testing.js
 - frontend/static/js/tool_categories.js
+- frontend/static/js/tool_dialog.js
 - frontend/static/js/tool_wizard.js
 - frontend/static/js/tree.js
 - frontend/static/js/views/
 - frontend/static/js/views/agent_library.js
 - frontend/static/js/views/file_manager_view.js
+- frontend/static/js/views/inventory_view.js
 - frontend/static/js/views/knowledge_view.js
 - frontend/static/js/views/models_view.js
 - frontend/static/js/views/workspace_view.js
 - library/
-- library/caller-01.md
-- library/chat-assitant.md
-- library/code-planer.md
-- library/codingagent.md
-- library/knowledge.md
-- library/planner.md
-- library/problem-orchestrator.md
-- library/rag-presenter.md
-- library/thinke01.md
+- library/README.md
+- library/__init__.py
+- library/agents/
+- library/agents/codingagent/
+- library/agents/codingagent/codingagent.md
+- library/agents/knowledge/
+- library/agents/knowledge/knowledge.md
+- library/agents/knowledge/rag-retriever.yaml
+- library/interface_library.py
+- library/library_paths.json
+- library/squads/
+- library/squads/code-squad/
+- library/squads/code-squad/code-builder.yaml
+- library/squads/code-squad/code-planer.md
+- library/squads/code-squad/code-troubleshooter.yaml
+- library/squads/code-squad/tester.yaml
+- library/squads/rag-squad/
+- library/squads/rag-squad/rag-presenter.md
+- library/squads/rag-squad/rag-retriever.yaml
+- library/squads/x/
+- library/squads/x/reporter.yaml
+- library/uncategorized/
+- library/uncategorized/README.md
 - modelProfiles/
 - modelProfiles/README.md
 - modelProfiles/__init__.py
@@ -221,18 +242,6 @@ share a process-local inference lock.
 - squads/logic_squads.py
 - squads/schemas_squad_folders.py
 - squads/schemas_squads.py
-- subAgentLibrary/
-- subAgentLibrary/code-analyzer.yaml
-- subAgentLibrary/code-builder.yaml
-- subAgentLibrary/code-troubleshooter.yaml
-- subAgentLibrary/details.yaml
-- subAgentLibrary/inquisitive.yaml
-- subAgentLibrary/problem-analyst.yaml
-- subAgentLibrary/problem-report-builder.yaml
-- subAgentLibrary/problem-statement-builder.yaml
-- subAgentLibrary/rag-retriever.yaml
-- subAgentLibrary/reporter.yaml
-- subAgentLibrary/tester.yaml
 - test_environment/
 - test_environment/__init__.py
 - test_environment/data/
@@ -270,6 +279,7 @@ share a process-local inference lock.
 - tests/conftest.py
 - tests/test_agents_and_squads.py
 - tests/test_interfaces.py
+- tests/test_library_sources.py
 - tests/test_prompt_starter.mjs
 - tests/test_squad_development.py
 - tests/test_studio_paste_markdown.mjs
@@ -345,7 +355,7 @@ do not coordinate with other Novous processes or external Ollama clients.
 | `orchestration/` | Ordered squad execution, CodeBuilder pipeline, and run telemetry |
 | `squads/` | Squad definitions and squad-folder management |
 | `squad_developement/` | Squad Development API, design modules, and local squad files |
-| `library/`, `subAgentLibrary/` | Primary-agent and sub-agent definitions |
+| `library/` | Agent (`.md`) and sub-agent (`.yaml`) definitions in `squads/`, `agents/` and `uncategorized/` subfolders |
 | `ragMemory/` | Knowledge-source indexing and retrieval |
 | `scratchpadMemory/` | Agent, coding, and squad-run scratchpads |
 | `codebuilder/` | Code execution and sandbox terminal |
@@ -407,6 +417,7 @@ from codebuilder.interface_codebuilder import router as codebuilder_router
 from core_engine.interface_core_engine import router as core_router
 from editor.interface_editor import router as editor_router
 from file_manager.interface_file_manager import router as file_manager_router
+from library.interface_library import router as library_router, subagent_router as subagent_library_router
 from modelProfiles.interface_modelProfiles import router as model_profiles_router
 from orchestration.interface_orchestration import router as orchestration_router
 from ragMemory.interface_ragMemory import router as rag_router
@@ -425,6 +436,7 @@ def migrate_sandbox_environment():
     """Move legacy state into place, then start the background workers."""
     import threading
 
+    from core_engine.logic_library_catalog import sync_libraries_on_startup
     from orchestration.logic_orchestration import squad_registry
     from ragMemory.interface_ragMemory import start_document_scanner
     from scratchpadMemory.logic_scratchpadMemory import code_scratchpad, scratchpad
@@ -433,6 +445,8 @@ def migrate_sandbox_environment():
     scratchpad.migrate_legacy()
     code_scratchpad.migrate_legacy()
     squad_registry.migrate_legacy()
+    # Register library/ agents and sub-agents (all subfolders) plus the extra paths in library_paths.json.
+    sync_libraries_on_startup()
     threading.Thread(target=sandbox_env.migrate_legacy, daemon=True).start()
     start_document_scanner()
 
@@ -451,6 +465,8 @@ app.include_router(rag_router)
 app.include_router(scratchpad_router)
 app.include_router(squads_router)
 app.include_router(agent_studio_router)
+app.include_router(library_router)
+app.include_router(subagent_library_router)
 
 class RevalidateFrontendAssets:
     """Make browsers re-check pages, scripts and styles on every load, so UI updates show
@@ -496,6 +512,10 @@ def codebuilder_page():
 @app.get("/chat")
 def chat_page():
     return FileResponse("frontend/pages/chat.html")
+
+@app.get("/inventory")
+def inventory_page():
+    return FileResponse("frontend/pages/inventory.html")
 
 @app.get("/terminal")
 def terminal_page():
@@ -2223,6 +2243,7 @@ def api_create_agent(req: CreateAgentRequest):
             squad=req.squad.strip(),
             environment=getattr(req, "environment", "workspace"),
             environment_name=req.environment_name,
+            folder=req.folder or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -2244,6 +2265,7 @@ def api_scaffold_workspace_agent(req: CreateAgentRequest):
     try:
         return agent_management.scaffold_agent(
             req.agent_id, req.name, req.description, req.mode, req.squad, "workspace",
+            folder=req.folder or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2536,8 +2558,9 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
             raise ValueError(f"Unknown agent environment: {environment}")
         return agent_id
 
-    def _agent_library_path(self, agent_id: str) -> Path:
-        return agent_library.LIBRARY_ROOT / f"{agent_id}.md"
+    def _agent_library_path(self, agent_id: str, folder: str | None = None) -> Path:
+        """Where a new agent is written: library/<folder>/<id>.md (default folder 'uncategorized')."""
+        return agent_library.folder_path(folder) / f"{agent_id}.md"
 
     def _render_frontmatter(self, meta: dict) -> str:
         lines = ["---"]
@@ -2601,18 +2624,22 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
         squad: str = "",
         environment: str = "workspace",
         environment_name: str = "",
+        folder: str | None = None,
     ) -> dict:
-        """Create a single-file agent definition in library/{agent_id}.md."""
+        """Create a single-file agent definition in library/<folder>/<agent_id>.md
+        (default folder 'uncategorized')."""
         agent_id = self._validate_id(agent_id, environment)
         environment_name = " ".join(str(environment_name or "").split())[:64]
         if not name.strip():
             raise ValueError("Agent name must not be empty.")
 
-        library_path = self._agent_library_path(agent_id)
-        if library_path.exists():
-            raise ValueError(f"Agent already exists in library: {agent_id}")
+        library_path = self._agent_library_path(agent_id, folder)
+        existing = agent_library.find_library_file(agent_id)
+        if library_path.exists() or existing is not None:
+            where = agent_library.display_path(existing if existing else library_path)
+            raise ValueError(f"Agent already exists in library: {agent_id} ({where})")
 
-        agent_library.LIBRARY_ROOT.mkdir(parents=True, exist_ok=True)
+        library_path.parent.mkdir(parents=True, exist_ok=True)
 
         meta = {
             "id": agent_id,
@@ -2639,7 +2666,8 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
         return {
             "created": True,
             "agent_id": agent_id,
-            "path": f"library/{agent_id}.md",
+            "path": agent_library.display_path(library_path),
+            "folder": agent_library.definition_folder(library_path),
             "environment": environment,
             "environment_name": environment_name,
             "agent": meta,
@@ -2647,8 +2675,13 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
 
     def delete_agent(self, agent_id: str, environment: str = "workspace") -> dict:
         agent_id = self._validate_id(agent_id, environment)
-        library_path = self._agent_library_path(agent_id)
-        if library_path.is_file():
+        library_path = agent_library.find_library_file(agent_id)
+        if library_path is not None and not agent_library.is_builtin(library_path):
+            raise ValueError(
+                f"Agent '{agent_id}' lives in an extra library folder ({agent_library.display_path(library_path)}). "
+                "Delete the file there, or remove its folder from library/library_paths.json."
+            )
+        if library_path is not None and library_path.is_file():
             metadata, _ = self._read_agent_file(library_path)
             if metadata.get("environment", "workspace") != environment:
                 raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
@@ -2657,15 +2690,15 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
                 "deleted": True,
                 "agent_id": agent_id,
                 "environment": environment,
-                "path": f"library/{agent_id}.md",
+                "path": agent_library.display_path(library_path),
             }
         raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
 
     def save_agent_meta(self, agent_id: str, meta: dict) -> dict:
         """Persist edited agent metadata while preserving the markdown body."""
         agent_id = self._validate_id(agent_id)
-        library_path = self._agent_library_path(agent_id)
-        if not library_path.is_file():
+        library_path = agent_library.find_library_file(agent_id)
+        if library_path is None:
             raise FileNotFoundError(f"Agent not found: {agent_id}")
 
         existing_data, body = self._read_agent_file(library_path)
@@ -2678,23 +2711,18 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
             self._render_frontmatter(merged) + "\n" + body.strip("\n") + "\n",
             encoding="utf-8",
         )
-        return {"saved": True, "agent": merged, "path": f"library/{agent_id}.md"}
+        return {"saved": True, "agent": merged, "path": agent_library.display_path(library_path)}
 
     def agents_for_squad(self, squad: str) -> list[dict]:
         """Return primary workspace agents assigned to one squad."""
         agents = []
-        library_root = agent_library.LIBRARY_ROOT
-        if library_root.is_dir():
-            for file in sorted(library_root.glob("*.md")):
-                frontmatter, _ = self._read_agent_file(file)
-                if (
-                    frontmatter.get("environment", "workspace") == "workspace"
-                    and frontmatter.get("squad", "") == squad
-                ):
-                    agents.append({
-                        **frontmatter,
-                        "path": file.relative_to(Path(__file__).resolve().parent.parent).as_posix(),
-                    })
+        for file in agent_library.library_files().values():
+            frontmatter, _ = self._read_agent_file(file)
+            if (
+                frontmatter.get("environment", "workspace") == "workspace"
+                and frontmatter.get("squad", "") == squad
+            ):
+                agents.append({**frontmatter, "path": agent_library.display_path(file)})
         return agents
 
 
@@ -2932,6 +2960,7 @@ import ollama
 import yaml
 
 from core_engine import logic_context_window as context_window
+from core_engine import logic_library_sources as library_sources
 from core_engine.schemas_core_engine import AgentProfile
 from editor.logic_editor import editor_files, session_manager
 from editor.schemas_editor import EditorEventType
@@ -3170,11 +3199,16 @@ def parse_yaml_frontmatter(raw_text: str) -> dict:
 
 
 class AgentLibrary:
-    """Loads primary agents from ``library/*.md`` and sub-agents from ``subAgentLibrary/*.yaml``."""
+    """Loads primary agents (``*.md``) and sub-agents (``*.yaml``) from the one built-in
+    ``library/`` folder and its subfolders (``squads/<squad>/``, ``agents/<name>/``,
+    ``uncategorized/`` ...), plus any extra folders or files listed in
+    ``library/library_paths.json`` (see ``logic_library_sources``)."""
 
     REPO_ROOT = Path(__file__).resolve().parent.parent
     LIBRARY_ROOT = REPO_ROOT / "library"
-    SUBAGENT_LIBRARY_ROOT = REPO_ROOT / "subAgentLibrary"
+    # Legacy name: sub-agents now live in library/ too. Code should use LIBRARY_ROOT.
+    SUBAGENT_LIBRARY_ROOT = LIBRARY_ROOT
+    LEGACY_SUBAGENT_PATHS_FILE = REPO_ROOT / "subAgentLibrary" / library_sources.SUBAGENT_PATHS_FILE
     AGENT_ENVIRONMENTS = {
         "workspace": LIBRARY_ROOT,
         "codebuilder": LIBRARY_ROOT,
@@ -3196,23 +3230,97 @@ class AgentLibrary:
         except KeyError as exc:
             raise ValueError(f"Unknown agent environment: {environment}") from exc
 
-    def find_agent_file(self, agent_id: str, environment: str = "workspace") -> Path | None:
-        clean = self.normalize_agent_id(agent_id)
-        candidate = self._get_agents_root(environment) / f"{clean}.md"
-        if candidate.is_file():
-            return candidate
-        return None
+    # --- Definition sources (built-in folder + paths from the sources JSON) ----------
 
-    def _library_file_for(self, agent_id: str) -> Path:
+    @property
+    def library_paths_file(self) -> Path:
+        return self.LIBRARY_ROOT / library_sources.LIBRARY_PATHS_FILE
+
+    @property
+    def subagent_paths_file(self) -> Path:
+        """Sources now live in one file; kept so older callers get the same JSON."""
+        return self.library_paths_file
+
+    @property
+    def source_config_files(self) -> list[Path]:
+        """The sources JSON: each source supplies .md agents and .yaml sub-agents."""
+        return [self.library_paths_file]
+
+    def library_files(self) -> dict[str, Path]:
+        """Every primary-agent Markdown file by id, built-in library/ first."""
+        return library_sources.definition_files(self.LIBRARY_ROOT, self.source_config_files, ".md")[0]
+
+    def subagent_files(self) -> dict[str, Path]:
+        """Every sub-agent YAML file by id, built-in library/ first."""
+        return library_sources.definition_files(self.LIBRARY_ROOT, self.source_config_files, ".yaml")[0]
+
+    def definition_copies(self, suffix: str) -> dict[str, list[Path]]:
+        """Ids with more than one copy inside library/ (``suffix`` '.md' or '.yaml')."""
+        return library_sources.definition_copies(self.LIBRARY_ROOT, suffix)
+
+    def is_builtin(self, path: Path) -> bool:
+        """True for a file anywhere inside library/ (False for extra library sources)."""
+        return library_sources.is_inside_builtin(path, self.LIBRARY_ROOT)
+
+    def definition_folder(self, path: Path) -> str:
+        """The library/ subfolder a built-in definition sits in ('' at the top level or outside)."""
+        return library_sources.builtin_folder(path, self.LIBRARY_ROOT)
+
+    def folder_path(self, folder: str | None) -> Path:
+        """Absolute path of a validated library/ subfolder (default 'uncategorized')."""
+        return self.LIBRARY_ROOT / library_sources.validate_folder(folder)
+
+    def migrate_legacy_sources(self) -> list[str]:
+        """Move entries from the retired subAgentLibrary/subagent_paths.json into
+        library_paths.json (once), then delete the old file. Returns the moved entries."""
+        legacy = self.LEGACY_SUBAGENT_PATHS_FILE
+        if not legacy.is_file():
+            return []
+        records, error = library_sources.load_source_records(legacy)
+        if error:
+            return []
+        current, _ = library_sources.load_source_records(self.library_paths_file)
+        known = {record["path"] for record in current}
+        moved = [record for record in records if record["path"] not in known]
+        if moved:
+            entries = [
+                {"path": record["path"], "name": record["name"]} if record["name"] else record["path"]
+                for record in current + moved
+            ]
+            self.library_paths_file.parent.mkdir(parents=True, exist_ok=True)
+            self.library_paths_file.write_text(json.dumps({"paths": entries}, indent=2) + "\n", encoding="utf-8")
+        legacy.unlink()
+        return [record["path"] for record in moved]
+
+    def find_library_file(self, agent_id: str) -> Path | None:
         clean = self.normalize_agent_id(agent_id)
-        return self.LIBRARY_ROOT / f"{clean}.md"
+        return library_sources.find_definition(self.LIBRARY_ROOT, self.source_config_files, ".md", clean)
+
+    def find_subagent_file(self, subagent_id: str) -> Path | None:
+        clean = self.normalize_agent_id(subagent_id)
+        return library_sources.find_definition(
+            self.LIBRARY_ROOT, self.source_config_files, ".yaml", clean
+        )
+
+    def definition_source(self, path: Path) -> str:
+        """Which source a definition file came from ('library' or the raw sources entry)."""
+        return library_sources.source_for(path, self.LIBRARY_ROOT, self.source_config_files)
+
+    def display_path(self, path: Path) -> str:
+        return library_sources.display_path(path, self.REPO_ROOT)
+
+    def find_agent_file(self, agent_id: str, environment: str = "workspace") -> Path | None:
+        self._get_agents_root(environment)
+        return self.find_library_file(agent_id)
 
     def parse_subagent_yaml(self, subagent_id: str) -> tuple[dict, str]:
-        """Load a pure-YAML sub-agent definition from subAgentLibrary/."""
+        """Load a pure-YAML sub-agent definition from library/ or an extra source."""
         clean = self.normalize_agent_id(subagent_id)
-        subagent_file = self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if not subagent_file.is_file():
-            raise FileNotFoundError(f"Sub-agent definition not found: {subagent_file}")
+        subagent_file = self.find_subagent_file(clean)
+        if subagent_file is None:
+            raise FileNotFoundError(
+                f"Sub-agent definition not found: {clean}.yaml (searched library/ and library sources)"
+            )
         data = yaml.safe_load(subagent_file.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise ValueError(f"Sub-agent definition must be a YAML mapping: {subagent_file}")
@@ -3307,45 +3415,37 @@ class AgentLibrary:
         raise FileNotFoundError(f"Agent not found in {environment}: {agent_id}")
 
     def list_agents(self, environment: str | None = None) -> list[dict]:
-        seen: set[str] = set()
         agents: list[dict] = []
-        roots: list[Path] = [self.LIBRARY_ROOT]
         load_errors: dict[str, str] = {}
 
         if environment is not None:
-            roots = [self._get_agents_root(environment)]
+            self._get_agents_root(environment)
 
-        for root in roots:
-            if not root.is_dir():
+        for agent_id, child in sorted(self.library_files().items(), key=lambda item: item[1].name.lower()):
+            try:
+                profile = self.load_agent_definition_from_md(child)
+                metadata = parse_yaml_frontmatter(child.read_text(encoding="utf-8"))
+            except Exception as exc:
+                load_errors[agent_id] = str(exc)
                 continue
-            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                if child.suffix.lower() != ".md":
-                    continue
-                agent_id = child.stem
-                if agent_id in seen:
-                    continue
-                try:
-                    profile = self.load_agent_definition_from_md(child)
-                    metadata = parse_yaml_frontmatter(child.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    load_errors[agent_id] = str(exc)
-                    continue
-                agent_environment = metadata.get("environment", "workspace")
-                if environment is not None and agent_environment != environment:
-                    continue
-                seen.add(agent_id)
-                agents.append({
-                    "id": profile.id,
-                    "name": profile.name,
-                    "description": profile.description,
-                    "mode": profile.mode,
-                    "model": profile.model,
-                    "squad": "",
-                    "tools": profile.tools,
-                    "has_markdown": True,
-                    "environment": agent_environment,
-                    "path": child.relative_to(self.REPO_ROOT).as_posix(),
-                })
+            agent_environment = metadata.get("environment", "workspace")
+            if environment is not None and agent_environment != environment:
+                continue
+            agents.append({
+                "id": profile.id,
+                "name": profile.name,
+                "description": profile.description,
+                "mode": profile.mode,
+                "model": profile.model,
+                "squad": "",
+                "tools": profile.tools,
+                "has_markdown": True,
+                "environment": agent_environment,
+                "path": self.display_path(child),
+                "external": not self.is_builtin(child),
+                "folder": self.definition_folder(child),
+                "source": self.definition_source(child),
+            })
 
         self.load_errors = load_errors
         return agents
@@ -3357,21 +3457,21 @@ class AgentLibrary:
     def _definition_file(self, kind: str, agent_id: str) -> Path:
         clean = self.normalize_agent_id(agent_id)
         if kind == "prompt":
-            path = self.LIBRARY_ROOT / f"{clean}.md"
+            path, expected = self.find_library_file(clean), f"{clean}.md in library/"
         elif kind == "subagent":
-            path = self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
+            path, expected = self.find_subagent_file(clean), f"{clean}.yaml in library/"
         else:
             raise ValueError(f"Unknown definition kind: {kind}")
-        if not path.is_file():
-            raise FileNotFoundError(f"Definition not found: {path.relative_to(self.REPO_ROOT).as_posix()}")
+        if path is None:
+            raise FileNotFoundError(f"Definition not found: {expected}")
         return path
 
     def definition_kind(self, agent_id: str) -> str | None:
-        """'prompt' for a library/ agent, 'subagent' for a subAgentLibrary/ worker, else None."""
+        """'prompt' for an agent (.md), 'subagent' for a sub-agent worker (.yaml), else None."""
         clean = self.normalize_agent_id(agent_id)
-        if (self.LIBRARY_ROOT / f"{clean}.md").is_file():
+        if self.find_library_file(clean) is not None:
             return "prompt"
-        if (self.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml").is_file():
+        if self.find_subagent_file(clean) is not None:
             return "subagent"
         return None
 
@@ -3432,7 +3532,7 @@ class AgentLibrary:
         return {
             "kind": kind,
             "agent_id": path.stem,
-            "path": path.relative_to(self.REPO_ROOT).as_posix(),
+            "path": self.display_path(path),
             "mode": str(data.get("mode") or "agent"),
             "tools": [str(tool) for tool in (data.get("tools") or [])],
             "subagents": self._parse_subagents_section(body or []),
@@ -3572,8 +3672,8 @@ class AgentLibrary:
                 continue
             if kind == "subagent" and subagent_id == agent_id:
                 raise ValueError("A sub-agent cannot list itself as a sub-agent.")
-            if not (self.SUBAGENT_LIBRARY_ROOT / f"{subagent_id}.yaml").is_file():
-                raise ValueError(f"Sub-agent not found in subAgentLibrary/: {subagent_id}")
+            if self.find_subagent_file(subagent_id) is None:
+                raise ValueError(f"Sub-agent not found in library/: {subagent_id}")
             usage = str(entry.get("usage") or "").strip()
             if len(usage) > self.MAX_USAGE_LENGTH:
                 raise ValueError(f"Usage note for {subagent_id} is longer than {self.MAX_USAGE_LENGTH} characters.")
@@ -3587,9 +3687,8 @@ class AgentLibrary:
         """Re-render only the '## Available Tools' section of every prompt and sub-agent that
         uses ``tool_name``, so a saved prompt description reaches them. The tools list, mode
         and sub-agent section are left as they are."""
-        targets = [("prompt", path.stem) for path in sorted(self.LIBRARY_ROOT.glob("*.md"))]
-        if self.SUBAGENT_LIBRARY_ROOT.is_dir():
-            targets += [("subagent", path.stem) for path in sorted(self.SUBAGENT_LIBRARY_ROOT.glob("*.yaml"))]
+        targets = [("prompt", agent_id) for agent_id in sorted(self.library_files())]
+        targets += [("subagent", agent_id) for agent_id in sorted(self.subagent_files())]
         refreshed = []
         for kind, agent_id in targets:
             try:
@@ -3612,9 +3711,8 @@ class AgentLibrary:
 
     def refresh_all_tool_sections(self) -> list[str]:
         """Re-render the '## Available Tools' section in every agent and sub-agent."""
-        targets = [("prompt", path.stem) for path in sorted(self.LIBRARY_ROOT.glob("*.md"))]
-        if self.SUBAGENT_LIBRARY_ROOT.is_dir():
-            targets += [("subagent", path.stem) for path in sorted(self.SUBAGENT_LIBRARY_ROOT.glob("*.yaml"))]
+        targets = [("prompt", agent_id) for agent_id in sorted(self.library_files())]
+        targets += [("subagent", agent_id) for agent_id in sorted(self.subagent_files())]
         refreshed = []
         for kind, agent_id in targets:
             try:
@@ -4559,7 +4657,7 @@ class ToolCatalog:
         for agents_dir in agent_dirs:
             try:
                 if agents_dir.is_dir():
-                    for agent_file in sorted(agents_dir.glob("*.md")):
+                    for agent_file in agent_library.library_files().values():
                         try:
                             raw = agent_file.read_text(encoding="utf-8")
                             meta = parse_yaml_frontmatter(raw)
@@ -5294,6 +5392,612 @@ def preview_code_change(path: str, proposed_content: str) -> str:
 
 ```
 
+### core_engine/logic_library_catalog.py
+
+```python
+"""Library catalog: scan the agent library (``library/``, including subfolders) for primary
+agents (``*.md``) and sub-agents (``*.yaml``) together with the extra folders/files listed in
+``library/library_paths.json``, flag definitions that are new since the last sync, and edit
+that JSON. The two catalogs are two views (by kind) of the same folder and sources file.
+
+``sync_libraries_on_startup()`` runs when the server starts: it registers every definition
+it finds, logs new ones, load errors, missing tools and id clashes, and records what it saw
+in a hidden index (``library/.library_index.json``, ``library/.subagent_index.json``)
+so the next sync can tell what is new. Lookups never depend on the index; it only drives
+the ``new``/``removed`` flags.
+"""
+
+import json
+import logging
+import threading
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+from core_engine import logic_library_sources as library_sources
+from core_engine.logic_core_engine import agent_library, parse_yaml_frontmatter, tool_catalog
+
+logger = logging.getLogger("uvicorn.error")
+
+
+class LibraryCatalog:
+    """One definition library: ``kind`` is ``"library"`` (Markdown) or ``"subagent"`` (YAML)."""
+
+    def __init__(self, kind: str):
+        if kind not in ("library", "subagent"):
+            raise ValueError(f"Unknown library kind: {kind}")
+        self.kind = kind
+        self.suffix = ".md" if kind == "library" else ".yaml"
+        self.folder = "library/"
+        self._lock = threading.Lock()
+
+    # Roots are read from agent_library on every call so tests can point them elsewhere.
+    @property
+    def root(self) -> Path:
+        return agent_library.LIBRARY_ROOT
+
+    @property
+    def config_file(self) -> Path:
+        return agent_library.library_paths_file
+
+    @property
+    def index_file(self) -> Path:
+        return self.root / (".library_index.json" if self.kind == "library" else ".subagent_index.json")
+
+    # --- Extra source paths ---------------------------------------------------------
+
+    @staticmethod
+    def _describe_source(raw: str) -> dict:
+        """Status of one extra source and how many agents (.md) and sub-agents (.yaml) it supplies."""
+        resolved = library_sources.resolve_source(raw)
+        agents = len(library_sources.source_definition_files(resolved, ".md"))
+        subagents = len(library_sources.source_definition_files(resolved, ".yaml"))
+        if resolved.is_dir():
+            kind = "folder"
+        elif resolved.is_file():
+            kind = "file" if resolved.suffix.lower() in library_sources.DEFINITION_SUFFIXES else "wrong-type"
+        else:
+            kind = "missing"
+        return {"path": raw, "resolved": resolved.as_posix(), "type": kind,
+                "agents": agents, "subagents": subagents, "definitions": agents + subagents}
+
+    def _describe_builtin(self) -> dict:
+        agents = len(library_sources.builtin_definition_files(self.root, ".md"))
+        subagents = len(library_sources.builtin_definition_files(self.root, ".yaml"))
+        return {
+            "path": self.root.name, "resolved": self.root.resolve().as_posix(),
+            "type": "folder" if self.root.is_dir() else "missing",
+            "agents": agents, "subagents": subagents,
+            "definitions": agents + subagents, "name": "Built-in", "builtin": True,
+            "folders": library_sources.library_folders(self.root),
+        }
+
+    def get_paths(self) -> dict:
+        """The built-in folder (always first, not removable) followed by this JSON's extra sources."""
+        records, error = library_sources.load_source_records(self.config_file)
+        builtin = self._describe_builtin()
+        return {
+            "config": agent_library.display_path(self.config_file),
+            "error": error,
+            "builtin": builtin,
+            "paths": [
+                {**self._describe_source(record["path"]), "name": record["name"], "builtin": False}
+                for record in records
+            ],
+        }
+
+    def set_paths(self, paths: list) -> dict:
+        """Replace the extra source list, then rescan (definitions it adds stay flagged `new` until
+        the next sync). Entries are path strings or ``{"path", "name"}``;
+        each must be an existing folder or a .md/.yaml file."""
+        cleaned: list = []
+        seen: set[str] = set()
+        primary = self.root.resolve()
+        for value in paths:
+            if isinstance(value, dict):
+                raw, name = str(value.get("path") or "").strip(), str(value.get("name") or "").strip()
+            else:
+                raw, name = str(value or "").strip(), ""
+            if not raw or raw in seen:
+                continue
+            resolved = library_sources.resolve_source(raw)
+            if resolved == primary:
+                continue  # the built-in folder is always scanned
+            if not (resolved.is_dir() or (
+                    resolved.is_file() and resolved.suffix.lower() in library_sources.DEFINITION_SUFFIXES)):
+                raise ValueError(
+                    f"'{raw}' is not an existing folder or .md/.yaml file (resolved to {resolved.as_posix()})."
+                )
+            seen.add(raw)
+            cleaned.append({"path": raw, "name": name} if name else raw)
+
+        data: dict = {}
+        if self.config_file.is_file():
+            try:
+                existing = json.loads(self.config_file.read_text(encoding="utf-8-sig") or "{}")
+                data = existing if isinstance(existing, dict) else {}
+            except ValueError:
+                data = {}
+        data["paths"] = cleaned
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return self.scan()
+
+    # --- Scanning -------------------------------------------------------------------
+
+    def _inspect(self, agent_id: str, path: Path) -> dict:
+        entry = {
+            "id": agent_id,
+            "name": agent_id,
+            "description": "",
+            "path": agent_library.display_path(path),
+            "external": not agent_library.is_builtin(path),
+            "folder": agent_library.definition_folder(path),
+            "source": agent_library.definition_source(path),
+            "tools": [],
+            "missing_tools": [],
+            "error": None,
+        }
+        try:
+            if self.kind == "library":
+                profile = agent_library.load_agent_definition_from_md(path)
+                meta = parse_yaml_frontmatter(path.read_text(encoding="utf-8"))
+                entry.update(name=profile.name, description=profile.description,
+                             tools=[str(tool) for tool in profile.tools],
+                             environment=str(meta.get("environment") or "workspace"))
+            else:
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Sub-agent definition must be a YAML mapping.")
+                declared = str(data.get("id") or agent_id)
+                if declared != agent_id:
+                    raise ValueError(f"Sub-agent id '{declared}' does not match file name '{path.name}'.")
+                tools = data.get("tools") if isinstance(data.get("tools"), list) else []
+                entry.update(name=str(data.get("name") or agent_id),
+                             description=str(data.get("description") or ""),
+                             tools=[str(tool) for tool in tools])
+        except Exception as exc:  # a broken file is reported, never fatal to the scan
+            entry["error"] = str(exc)
+        if entry["tools"]:
+            try:
+                entry["missing_tools"] = tool_catalog.unknown_tool_names(entry["tools"])
+            except Exception:
+                pass
+        return entry
+
+    def _read_index(self) -> dict:
+        try:
+            data = json.loads(self.index_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def scan(self) -> dict:
+        """Every definition across all sources, with ``new`` set for ones the last sync did not see."""
+        files, duplicates = library_sources.definition_files(
+            self.root, agent_library.source_config_files, self.suffix)
+        copies = library_sources.definition_copies(self.root, self.suffix)
+        index = self._read_index()
+        known = index.get("known") if isinstance(index.get("known"), dict) else {}
+        definitions = []
+        for agent_id, path in sorted(files.items()):
+            entry = self._inspect(agent_id, path)
+            entry["new"] = agent_id not in known
+            entry["copies"] = [agent_library.display_path(copy) for copy in copies.get(agent_id, [])]
+            definitions.append(entry)
+        return {
+            "kind": self.kind,
+            "folder": self.folder,
+            "count": len(definitions),
+            "definitions": definitions,
+            "new": [entry["id"] for entry in definitions if entry["new"]],
+            "removed": sorted(set(known) - set(files)),
+            "errors": {entry["id"]: entry["error"] for entry in definitions if entry["error"]},
+            "missing_tools": {entry["id"]: entry["missing_tools"] for entry in definitions if entry["missing_tools"]},
+            "duplicates": [
+                {"id": dup["id"], "used": agent_library.display_path(dup["used"]),
+                 "ignored": agent_library.display_path(dup["ignored"])}
+                for dup in duplicates
+            ],
+            "sources": self.get_paths(),
+            "last_sync": index.get("synced_at"),
+        }
+
+    def sync(self) -> dict:
+        """Scan, then record the current definitions as known so later scans flag only newer files."""
+        with self._lock:
+            result = self.scan()
+            synced_at = datetime.now().isoformat(timespec="seconds")
+            index = {"synced_at": synced_at,
+                     "known": {entry["id"]: entry["path"] for entry in result["definitions"]}}
+            try:
+                self.index_file.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+            except OSError as exc:
+                result["index_error"] = str(exc)
+            result["synced_at"] = synced_at
+            return result
+
+
+library_catalog = LibraryCatalog("library")
+subagent_catalog = LibraryCatalog("subagent")
+
+
+def all_sources() -> dict:
+    """The built-in library, then the extra sources from library_paths.json. Each entry counts
+    the agents and sub-agents it supplies; ``config`` names the JSON it is listed in."""
+    listing = library_catalog.get_paths()
+    sources = [{**listing["builtin"], "config": "library"}]
+    sources += [{**source, "config": "library"} for source in listing["paths"]]
+    errors = [listing["error"]] if listing["error"] else []
+    return {"sources": sources, "errors": errors,
+            "configs": {"library": listing["config"], "subagent": listing["config"]}}
+
+
+def _log_sync(label: str, result: dict) -> None:
+    external = sum(1 for entry in result["definitions"] if entry["external"])
+    logger.info("%s: %d definition(s) registered (%d from extra paths).", label, result["count"], external)
+    if result["new"]:
+        logger.info("%s: new since last start: %s", label, ", ".join(result["new"]))
+    if result["removed"]:
+        logger.info("%s: no longer present: %s", label, ", ".join(result["removed"]))
+    for agent_id, error in result["errors"].items():
+        logger.warning("%s: '%s' failed to load: %s", label, agent_id, error)
+    for agent_id, missing in result["missing_tools"].items():
+        logger.warning("%s: '%s' references unknown tools: %s", label, agent_id, ", ".join(missing))
+    for dup in result["duplicates"]:
+        logger.warning("%s: duplicate id '%s' - using %s, ignoring %s", label, dup["id"], dup["used"], dup["ignored"])
+    sources = result["sources"]
+    if sources["error"]:
+        logger.warning("%s: %s", label, sources["error"])
+    for source in sources["paths"]:
+        if source["type"] in ("missing", "wrong-type"):
+            logger.warning("%s: extra path '%s' is %s.", label, source["path"],
+                           "missing" if source["type"] == "missing" else f"not a {result['folder']} definition file")
+
+
+def sync_libraries_on_startup() -> dict:
+    """Register library/ agents and sub-agents (plus extra paths) and log the outcome."""
+    results = {}
+    try:
+        moved = agent_library.migrate_legacy_sources()
+        if moved:
+            logger.info("Library sources: moved %s from subAgentLibrary/subagent_paths.json into library_paths.json.",
+                        ", ".join(moved))
+    except OSError as exc:
+        logger.warning("Library sources: could not migrate subAgentLibrary/subagent_paths.json: %s", exc)
+    for label, catalog in (("Agent library", library_catalog), ("Sub-agent library", subagent_catalog)):
+        try:
+            results[catalog.kind] = catalog.sync()
+            _log_sync(label, results[catalog.kind])
+        except Exception as exc:
+            logger.exception("%s sync failed: %s", label, exc)
+    return results
+
+```
+
+### core_engine/logic_library_sources.py
+
+```python
+"""Where agent definitions live: the built-in ``library/`` folder plus any extra folders or
+single files listed in ``library/library_paths.json``.
+
+The built-in library is one folder for both kinds, organised in subfolders
+(``squads/<squad>/``, ``agents/<name>/``, ``uncategorized/`` ...) and scanned recursively.
+The same id may exist in several built-in folders ("copies", e.g. a sub-agent copied into
+every folder that uses it): listings use the first copy in path order, and a lookup made
+inside ``prefer_folder(folder)`` takes that folder's copy first ("nearest copy wins").
+
+The sources JSON looks like::
+
+    {"paths": ["E:/shared/agents", {"path": "../squad-packs", "name": "Squad packs"}]}
+
+A source listed in **either** file supplies both kinds: ``*.md`` files are primary agents and
+``*.yaml`` files are sub-agents. Relative entries resolve against the repo root;
+``%VARS%``/``$VARS`` and ``~`` expand. Folders are scanned recursively (hidden folders,
+``__pycache__``, ``node_modules``, ``venv`` and ``.git`` are skipped), and from an extra source
+only files that look like definitions count: Markdown that opens with a ``---`` frontmatter
+block, YAML that is a mapping with a ``prompt`` key. In the built-in library every YAML file
+counts (so a broken one is reported) and Markdown needs the frontmatter (so a README is not an
+agent). The built-in library always wins an id clash with a source; after it, sources and
+files are taken in order. The JSON is re-read on every lookup, so edits apply without a restart.
+
+This module has no dependency on the agent runtime so the editor can use it too.
+"""
+
+import json
+import os
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LIBRARY_PATHS_FILE = "library_paths.json"
+SUBAGENT_PATHS_FILE = "subagent_paths.json"
+DEFINITION_SUFFIXES = (".md", ".yaml")
+DEFAULT_FOLDER = "uncategorized"
+_FOLDER_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+PRUNED_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git"})
+MAX_DEFINITION_BYTES = 1_000_000
+
+# path -> (mtime, size, looks like a definition)
+_definition_check_cache: dict[Path, tuple[float, int, bool]] = {}
+
+# The folder whose copies win lookups in the current run (see prefer_folder).
+_NEAR_DIR: ContextVar[Path | None] = ContextVar("library_near_dir", default=None)
+
+
+@contextmanager
+def prefer_folder(folder: Path | None):
+    """Within this block, ``find_definition`` takes a definition from ``folder`` before any other
+    copy. Used so an agent's or squad's own copy of a sub-agent is the one that runs."""
+    token = _NEAR_DIR.set(folder.resolve() if folder else None)
+    try:
+        yield
+    finally:
+        _NEAR_DIR.reset(token)
+
+
+def preferred_folder() -> Path | None:
+    return _NEAR_DIR.get()
+
+
+def _config_list(config_files) -> list[Path]:
+    return [config_files] if isinstance(config_files, Path) else list(config_files)
+
+
+def load_source_records(config_file: Path) -> tuple[list[dict], str | None]:
+    """``[{"path", "name"}]`` from a sources JSON and a load error, if any. Entries may be plain
+    path strings or ``{"path": ..., "name": ...}`` objects. A missing file is not an error."""
+    if not config_file.is_file():
+        return [], None
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8-sig") or "{}")
+    except (OSError, ValueError) as exc:
+        return [], f"Could not read {config_file.name}: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("paths", []), list):
+        return [], f'{config_file.name} must be an object like {{"paths": ["C:/my/agents"]}}.'
+    records = []
+    for entry in data.get("paths", []):
+        raw = entry.get("path") if isinstance(entry, dict) else entry
+        name = entry.get("name") if isinstance(entry, dict) else ""
+        if isinstance(raw, str) and raw.strip():
+            records.append({"path": raw.strip(), "name": str(name or "").strip()})
+    return records, None
+
+
+def load_source_entries(config_file: Path) -> tuple[list[str], str | None]:
+    """Raw path strings from a sources JSON and a load error, if any."""
+    records, error = load_source_records(config_file)
+    return [record["path"] for record in records], error
+
+
+def resolve_source(raw: str) -> Path:
+    path = Path(os.path.expandvars(raw)).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return path.resolve()
+
+
+def extra_sources(primary_root: Path, config_files) -> list[Path]:
+    """Resolved extra sources from every config, without duplicates or the built-in folder itself."""
+    primary = primary_root.resolve()
+    sources: list[Path] = []
+    for config_file in _config_list(config_files):
+        entries, _ = load_source_entries(config_file)
+        for raw in entries:
+            source = resolve_source(raw)
+            if source != primary and source not in sources:
+                sources.append(source)
+    return sources
+
+
+def looks_like_definition(path: Path) -> bool:
+    """Markdown with a ``---`` frontmatter block, or YAML that is a mapping with a ``prompt`` key."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    cached = _definition_check_cache.get(path)
+    if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
+        return cached[2]
+    result = False
+    if stat.st_size <= MAX_DEFINITION_BYTES:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            if path.suffix.lower() == ".md":
+                lines = text.splitlines()
+                result = bool(lines) and lines[0].strip() == "---" and any(
+                    line.strip() == "---" for line in lines[1:])
+            else:
+                data = yaml.safe_load(text)
+                result = isinstance(data, dict) and "prompt" in data
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            result = False
+    _definition_check_cache[path] = (stat.st_mtime, stat.st_size, result)
+    return result
+
+
+def _walk(source: Path, suffix: str) -> list[Path]:
+    """Files with ``suffix`` under ``source``, depth-first in a stable order, skipping pruned folders."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames[:] = sorted(
+            (name for name in dirnames if not name.startswith(".") and name not in PRUNED_DIRS),
+            key=str.lower,
+        )
+        for name in sorted(filenames, key=str.lower):
+            if name.lower().endswith(suffix) and not name.startswith("."):
+                found.append(Path(dirpath) / name)
+    return found
+
+
+def _source_candidates(source: Path, suffix: str) -> list[Path]:
+    if source.is_dir():
+        return _walk(source, suffix)
+    if source.is_file() and source.suffix.lower() == suffix:
+        return [source]
+    return []
+
+
+def source_definition_files(source: Path, suffix: str) -> list[Path]:
+    """Definition files of one kind that an extra source (folder or single file) contributes."""
+    return [path for path in _source_candidates(source, suffix) if looks_like_definition(path)]
+
+
+def builtin_definition_files(root: Path, suffix: str) -> list[Path]:
+    """Files of one kind anywhere in the built-in library (top level first, then subfolders in
+    path order). YAML is unfiltered; Markdown needs a frontmatter block."""
+    if not root.is_dir():
+        return []
+    found = _walk(root, suffix)
+    if suffix == ".md":
+        found = [path for path in found if looks_like_definition(path)]
+    return found
+
+
+def definition_copies(primary_root: Path, suffix: str) -> dict[str, list[Path]]:
+    """Ids defined in more than one built-in folder -> every copy, the listed one first."""
+    by_id: dict[str, list[Path]] = {}
+    for path in builtin_definition_files(primary_root, suffix):
+        by_id.setdefault(path.stem, []).append(path)
+    return {agent_id: paths for agent_id, paths in by_id.items() if len(paths) > 1}
+
+
+def definition_files(primary_root: Path, config_files, suffix: str) -> tuple[dict[str, Path], list[dict]]:
+    """Map id -> file across all sources (built-in first, then sources in order) and list the
+    shadowed duplicates. Copies inside the built-in library are not duplicates (see
+    ``definition_copies``); the first copy is the one listed."""
+    files: dict[str, Path] = {}
+    duplicates: list[dict] = []
+    for path in builtin_definition_files(primary_root, suffix):
+        files.setdefault(path.stem, path)
+    for source in extra_sources(primary_root, config_files):
+        for path in source_definition_files(source, suffix):
+            if path.stem in files:
+                duplicates.append({"id": path.stem, "used": files[path.stem], "ignored": path})
+                continue
+            files[path.stem] = path
+    return files, duplicates
+
+
+def find_definition(primary_root: Path, config_files, suffix: str, agent_id: str) -> Path | None:
+    """The file defining ``agent_id``: the preferred folder's copy (see ``prefer_folder``), then
+    the built-in library (top level, then subfolders), then each source in order."""
+    near = preferred_folder()
+    if near is not None:
+        candidate = near / f"{agent_id}{suffix}"
+        if candidate.is_file():
+            return candidate
+    candidate = primary_root / f"{agent_id}{suffix}"
+    if candidate.is_file():
+        return candidate
+    for path in builtin_definition_files(primary_root, suffix):
+        if path.stem == agent_id:
+            return path
+    for source in extra_sources(primary_root, config_files):
+        for path in _source_candidates(source, suffix):
+            if path.stem == agent_id and looks_like_definition(path):
+                return path
+    return None
+
+
+def _under_source(resolved: Path, source: Path) -> bool:
+    if source.is_file():
+        return resolved == source
+    try:
+        relative = resolved.relative_to(source)
+    except ValueError:
+        return False
+    return not any(part.startswith(".") or part in PRUNED_DIRS for part in relative.parts[:-1])
+
+
+def is_inside_sources(path: Path, primary_root: Path, config_files, suffix: str) -> bool:
+    """True when ``path`` is a ``suffix`` file inside an extra source (used by the editor)."""
+    resolved = path.resolve()
+    if resolved.suffix.lower() != suffix:
+        return False
+    return any(_under_source(resolved, source) for source in extra_sources(primary_root, config_files))
+
+
+def is_inside_builtin(path: Path, primary_root: Path) -> bool:
+    """True when ``path`` lies anywhere inside the built-in library folder."""
+    try:
+        path.resolve().relative_to(primary_root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def builtin_folder(path: Path, primary_root: Path) -> str:
+    """The library subfolder a built-in file sits in (``""`` at the top level)."""
+    try:
+        relative = path.resolve().parent.relative_to(primary_root.resolve())
+    except ValueError:
+        return ""
+    return "" if str(relative) == "." else relative.as_posix()
+
+
+def source_for(path: Path, primary_root: Path, config_files) -> str:
+    """The source a definition file came from: the built-in folder's name, else the raw entry."""
+    resolved = path.resolve()
+    if is_inside_builtin(resolved, primary_root):
+        return primary_root.name
+    for config_file in _config_list(config_files):
+        entries, _ = load_source_entries(config_file)
+        for raw in entries:
+            if _under_source(resolved, resolve_source(raw)):
+                return raw
+    return ""
+
+
+def display_path(path: Path, repo_root: Path = REPO_ROOT) -> str:
+    """Repo-relative POSIX path when inside the repo, else the absolute POSIX path."""
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
+def validate_folder(folder: str | None) -> str:
+    """A library subfolder as a clean relative POSIX path (default ``uncategorized``).
+    Each segment is letters, digits, ``-`` or ``_``; no absolute paths or ``..``."""
+    raw = str(folder or "").strip().replace("\\", "/").strip("/")
+    if not raw:
+        return DEFAULT_FOLDER
+    segments = raw.split("/")
+    if len(segments) > 4 or not all(_FOLDER_SEGMENT.match(segment) for segment in segments):
+        raise ValueError(
+            f"Invalid library folder '{folder}'. Use names made of letters, digits, '-' or '_', "
+            "separated by '/', e.g. squads/planning."
+        )
+    return "/".join(segments)
+
+
+def library_folders(primary_root: Path) -> list[dict]:
+    """Every subfolder of the built-in library with how many agents and sub-agents it holds."""
+    counts: dict[str, dict] = {}
+    if primary_root.is_dir():
+        for dirpath, dirnames, _ in os.walk(primary_root):
+            dirnames[:] = sorted(
+                (name for name in dirnames if not name.startswith(".") and name not in PRUNED_DIRS),
+                key=str.lower,
+            )
+            relative = Path(dirpath).relative_to(primary_root).as_posix()
+            if relative != ".":
+                counts[relative] = {"path": relative, "agents": 0, "subagents": 0}
+        for suffix, key in ((".md", "agents"), (".yaml", "subagents")):
+            for path in builtin_definition_files(primary_root, suffix):
+                folder = builtin_folder(path, primary_root)
+                if folder in counts:
+                    counts[folder][key] += 1
+    return sorted(counts.values(), key=lambda entry: entry["path"].lower())
+
+```
+
 ### core_engine/logic_system_state.py
 
 ```python
@@ -5376,6 +6080,17 @@ from pydantic import BaseModel, Field
 AgentEnvironment = Literal["workspace", "codebuilder", "prompt-creation"]
 
 
+class LibrarySourceEntry(BaseModel):
+    """One extra library source with an optional display name."""
+    path: str
+    name: str = ""
+
+
+class LibraryPathsRequest(BaseModel):
+    """Extra folders or files to scan for agent definitions (absolute or repo-relative)."""
+    paths: List[str | LibrarySourceEntry] = Field(default_factory=list)
+
+
 @dataclass
 class AgentProfile:
     id: str = ""
@@ -5399,6 +6114,7 @@ class CreateAgentRequest(BaseModel):
     squad: str = ""
     environment: AgentEnvironment = "workspace"
     environment_name: str = Field("", max_length=64)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class ProjectStateRequest(BaseModel):
@@ -5494,9 +6210,13 @@ Tool Library and the Tool Workbench, where tools are edited, tested and added.
   with the same agent and title to confirm the content was saved correctly before reporting
   success. Returns a JSON object with saved, store, agent, title, and id."
 
-## Tool Library (Tools tab → Tool Workbench → Registered Tool Library)
+## Tool Library (Inventory → Tool library → Registered Tool Library)
 
-- **Edit** opens a tool.
+The tool catalog (Inventory → Tools) and the Registered Tool Library (Inventory → Tool
+library, or `/inventory?section=toollib`) are in the Inventory, not on the Tools page. In
+the catalog each tool shows who uses it and has an **Attach to…** picker.
+
+- **Edit** (custom tools) or **View** (built-in) opens a tool.
   - Custom tools: change the code and click **Save code**. The function must keep its name.
     Syntax errors, a missing function, or code that fails to load are refused, and the file
     is restored.
@@ -5507,6 +6227,8 @@ Tool Library and the Tool Workbench, where tools are edited, tested and added.
   - Wording is one default per tool. Different wording per model is not built yet.
   - Do not hand-edit the `## Available Tools` section of an agent. It is generated, and
     saving the tool's wording replaces it.
+- **Test in Workbench** (in the row or the dialog) opens the Tools page with the tool's code
+  loaded into the Tool Workbench.
 - **Remove** deletes a custom tool from `promoted_tools.py`.
 
 ## Tool Workbench test (Stage 2: Ask LLM to Use Function)
@@ -5678,18 +6400,21 @@ import time
 import uuid
 from pathlib import Path
 
+from core_engine import logic_library_sources as library_sources
 from editor.schemas_editor import EditorEvent as Event, EditorEventType, EditorSessionInfo
 
 
 class EditorFileOperations:
-    """Workspace-relative file CRUD confined to the project root, the agent library,
-    existing sub-agent YAML files and any absolute folders listed in
-    ``tools/allowed_paths.json``."""
+    """Workspace-relative file CRUD confined to the project root, the agent library
+    (``library/`` and its subfolders), any absolute folders listed in
+    ``tools/allowed_paths.json`` and the agent definitions contributed by the extra
+    sources in ``library/library_paths.json``."""
 
     REPO_ROOT = Path(__file__).resolve().parent.parent
     PROJECT_ROOT = REPO_ROOT / "workspace"
     LIBRARY_ROOT = REPO_ROOT / "library"
-    SUBAGENT_LIBRARY_ROOT = REPO_ROOT / "subAgentLibrary"
+    # Sub-agents live in library/ too; the old name is kept for callers that still use it.
+    SUBAGENT_LIBRARY_ROOT = LIBRARY_ROOT
     ALLOWED_PATHS_CONFIG = REPO_ROOT / "tools" / "allowed_paths.json"
 
     def _configured_write_roots(self) -> list[Path]:
@@ -5718,19 +6443,16 @@ class EditorFileOperations:
                 candidate.relative_to(allowed_root)
             except ValueError:
                 raise ValueError(f"Access outside agent library '{allowed_root}' is forbidden.") from None
-            return candidate
-
-        if clean_rel == "subAgentLibrary" or clean_rel.startswith("subAgentLibrary/"):
-            allowed_root = self.SUBAGENT_LIBRARY_ROOT.resolve()
-            candidate = (self.REPO_ROOT / clean_rel).resolve()
-            if candidate.parent != allowed_root or candidate.suffix.lower() != ".yaml":
-                raise ValueError(
-                    f"Only YAML files directly inside sub-agent library '{allowed_root}' can be edited."
-                )
+            if candidate.suffix.lower() == ".py" or any(
+                part.startswith(".") or part == "__pycache__" for part in candidate.relative_to(allowed_root).parts
+            ):
+                raise ValueError("Code, cache and hidden index files in the agent library cannot be edited here.")
             return candidate
 
         if root is None and Path(relative_path).is_absolute():
             absolute = Path(os.path.expandvars(relative_path)).expanduser().resolve()
+            if self._is_extra_definition(absolute):
+                return absolute
             allowed_roots = self._configured_write_roots()
             for allowed in allowed_roots:
                 try:
@@ -5751,6 +6473,14 @@ class EditorFileOperations:
 
         return candidate
 
+    def _is_extra_definition(self, path: Path) -> bool:
+        """An agent file contributed by a folder or file listed in a library sources JSON."""
+        configs = [self.LIBRARY_ROOT / library_sources.LIBRARY_PATHS_FILE]
+        return any(
+            library_sources.is_inside_sources(path, self.LIBRARY_ROOT, configs, suffix)
+            for suffix in library_sources.DEFINITION_SUFFIXES
+        )
+
     def read_file_content(self, relative_path: str) -> dict:
         abs_path = self.resolve_project_path(relative_path)
         if not abs_path.is_file():
@@ -5758,23 +6488,13 @@ class EditorFileOperations:
         content = abs_path.read_text(encoding="utf-8")
         return {"path": relative_path, "content": content}
 
-    @staticmethod
-    def _is_subagent_path(relative_path: str) -> bool:
-        return relative_path.replace("\\", "/").startswith("subAgentLibrary/")
-
     def write_file_content(self, relative_path: str, content: str) -> dict:
         abs_path = self.resolve_project_path(relative_path)
-        if self._is_subagent_path(relative_path) and not abs_path.is_file():
-            raise FileNotFoundError(
-                f"Sub-agent definition does not exist and cannot be created here: {relative_path}"
-            )
         abs_path.parent.mkdir(parents=True, exist_ok=True)
         abs_path.write_text(content, encoding="utf-8")
         return {"path": relative_path, "bytes_written": len(content.encode('utf-8'))}
 
     def delete_path(self, relative_path: str) -> dict:
-        if self._is_subagent_path(relative_path):
-            raise ValueError("Sub-agent definition files cannot be deleted from the editor.")
         abs_path = self.resolve_project_path(relative_path)
         if abs_path.is_dir():
             if any(abs_path.iterdir()):
@@ -5787,8 +6507,6 @@ class EditorFileOperations:
         return {"path": relative_path, "deleted": True}
 
     def create_path(self, relative_path: str, kind: str = "file") -> dict:
-        if self._is_subagent_path(relative_path):
-            raise ValueError("New sub-agent definition files cannot be created from the editor.")
         abs_path = self.resolve_project_path(relative_path)
         if abs_path.exists():
             raise FileExistsError(f"Path already exists: {relative_path}")
@@ -5810,7 +6528,7 @@ class EditorFileOperations:
             tree_root = self.PROJECT_ROOT
             path_prefix = ""
 
-        def _build_tree(p: Path):
+        def _build_tree(p: Path, tree_root: Path = tree_root, path_prefix: str = path_prefix):
             rel = str(p.relative_to(tree_root)).replace("\\", "/")
             if path_prefix:
                 rel = path_prefix if rel == "." else f"{path_prefix}/{rel}"
@@ -5823,27 +6541,15 @@ class EditorFileOperations:
                     child.is_file() and child.suffix.lower() == ".py"
                 ):
                     continue
-                children.append(_build_tree(child))
+                children.append(_build_tree(child, tree_root, path_prefix))
             return {"name": p.name, "type": "directory", "path": rel, "children": children}
 
         if not target_dir.exists():
             raise FileNotFoundError(f"Directory not found: {relative_path}")
         result = _build_tree(target_dir)
         if not relative_path and self.LIBRARY_ROOT.is_dir():
-            result["children"].append({
-                "name": "library",
-                "type": "directory",
-                "path": "library",
-                "children": [
-                    {
-                        "name": file.name,
-                        "type": "file",
-                        "path": f"library/{file.name}",
-                    }
-                    for file in sorted(self.LIBRARY_ROOT.iterdir(), key=lambda item: item.name.lower())
-                    if file.is_file()
-                ],
-            })
+            # The agent library with its subfolders (squads/, agents/, uncategorized/ ...).
+            result["children"].append(_build_tree(self.LIBRARY_ROOT, self.LIBRARY_ROOT, "library"))
         return result
 
 
@@ -6953,6 +7659,7 @@ class DirectoryListing(BaseModel):
           <button class="nav-btn active" data-tab="squads">Squads</button>
           <button class="nav-btn" data-tab="agents">Agents</button>
           <button class="nav-btn" data-tab="tools">Tools</button>
+          <button class="nav-btn" data-tab="inventory">Inventory</button>
           <button class="nav-btn" data-tab="models">Models</button>
           <button class="nav-btn" data-tab="runs">Runs</button>
         </div>
@@ -6980,6 +7687,52 @@ class DirectoryListing(BaseModel):
   <script src="https://unpkg.com/lucide@latest" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.min.js"></script>
   <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
+
+```
+
+### frontend/pages/inventory.html
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Inventory — Novous Agent Factory</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="/static/css/squads.css">
+</head>
+<body class="bg-dark text-light">
+  <div class="app-container">
+    <header class="navbar">
+      <div class="logo">
+        <span class="logo-icon">⚡</span>
+        <span class="logo-text">NOVOUS <strong>AGENT FACTORY</strong></span>
+      </div>
+      <nav class="nav-links">
+        <a class="nav-btn" href="/">Dashboard</a>
+        <a class="nav-btn active" href="/inventory">Inventory</a>
+        <a class="nav-btn" href="/editor">File & Agent Editor</a>
+        <a class="nav-btn" href="/chat">Chat Console</a>
+        <a class="nav-btn" href="/test">Prompt Testing</a>
+      </nav>
+      <div id="health-badge" class="badge badge-success">System Ready</div>
+    </header>
+
+    <main id="view-container" class="main-content">
+      <div class="loading-spinner">Loading Inventory...</div>
+    </main>
+  </div>
+
+  <script type="module">
+    import { renderInventoryView } from '/static/js/views/inventory_view.js';
+    const container = document.getElementById('view-container');
+    container.replaceChildren();
+    const section = new URLSearchParams(location.search).get('section');
+    renderInventoryView(container, { standalone: true, section });
+  </script>
 </body>
 </html>
 
@@ -7954,26 +8707,26 @@ body.codebuilder-modal-open {
    Builds on the tokens in style.css. */
 
 /* --- Shell: sections as tabs in the top bar --------------------------------- */
-.navbar { padding: 0 1.25rem; min-height: 50px; gap: 1.25rem; }
+.navbar { padding: 0.25rem 1.25rem; min-height: 50px; gap: 1.25rem; }
 .navbar .logo { flex-shrink: 0; }
+/* Tabs wrap onto extra rows instead of scrolling off-screen when there are too
+   many to fit on one line. */
 .app-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
-  gap: 0.75rem;
-  flex: 1;
+  column-gap: 0.5rem;
+  row-gap: 0;
+  flex: 1 1 0;
   min-width: 0;
-  height: 50px;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
-.app-tabs::-webkit-scrollbar { display: none; }
-.app-tab-group { display: flex; align-items: stretch; gap: 0.1rem; }
-.app-tab-divider { width: 1px; margin: 14px 0; background: var(--border-color); flex-shrink: 0; }
+.app-tab-group { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0 0.1rem; min-width: 0; }
+.app-tab-divider { width: 1px; margin: 10px 0; background: var(--border-color); flex-shrink: 0; align-self: stretch; }
 .app-tabs .nav-btn {
   display: flex;
   align-items: center;
-  height: 100%;
-  padding: 0 0.8rem;
+  height: 40px;
+  padding: 0 0.65rem;
   border: none;
   border-bottom: 2px solid transparent;
   border-radius: 0;
@@ -9282,6 +10035,9 @@ body.sd-resizing iframe { pointer-events: none !important; }
 }
 @media (max-width: 860px) {
   .navbar .logo-text { display: none; }
+  .navbar { flex-wrap: wrap; }
+  .app-tabs { order: 3; flex-basis: 100%; }
+  .app-tab-divider { display: none; }
   .sq-home, .sq-runs { grid-template-columns: 1fr; grid-template-areas: "form" "trace" "result"; }
   .sq-tool-item { grid-template-columns: 1fr; }
   .sq-event { grid-template-columns: 70px minmax(0, 1fr); }
@@ -9417,6 +10173,40 @@ body.sd-resizing iframe { pointer-events: none !important; }
   .ov-layout, .ov-settings { grid-template-columns: 1fr; }
 }
 
+/* --- Inventory (views/inventory_view.js) --- */
+.inv-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.6rem; }
+.inv-stat { display: grid; gap: 0.1rem; padding: 0.6rem 0.8rem; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-card, rgba(255, 255, 255, 0.02)); }
+.inv-stat strong { font-size: 1.25rem; }
+.inv-stat span { font-size: 0.75rem; color: var(--text-muted); }
+.inv-toolbar .sq-segmented { flex-wrap: wrap; max-width: 100%; }
+.inv-count { color: var(--text-muted); font-size: 0.75rem; }
+.inv-list .inv-definition { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.inv-definition .ov-agent-title { flex-wrap: wrap; }
+.inv-definition .ov-agent-main p { white-space: normal; }
+.inv-definition .ov-agent-meta { grid-template-columns: auto; }
+.inv-path { display: block; margin-top: 0.2rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.inv-chips { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.35rem; }
+.inv-chip { padding: 0.05rem 0.45rem; border: 1px solid var(--border-color); border-radius: 999px; font-size: 0.72rem; color: var(--text-muted); }
+.inv-chip-missing { border-color: rgba(245, 158, 11, 0.5); color: var(--warning); }
+.inv-page .card-head { flex-wrap: wrap; gap: 0.5rem; }
+.inv-page .sq-tool-catalog { max-height: none; overflow: visible; }
+.inv-page a.btn { text-decoration: none; }
+@media (max-width: 640px) {
+  .inv-page .sq-page-head { flex-direction: column; }
+  .inv-page .sq-search { max-width: none; width: 100%; }
+}
+.inv-source-files summary { cursor: pointer; color: var(--primary); }
+.inv-source-files ul { list-style: none; margin: 0.3rem 0 0; padding: 0; display: grid; gap: 0.2rem; }
+.inv-source-files code { overflow-wrap: anywhere; }
+
+/* Squad builder: pick lead/members by library source */
+.sq-source-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.5rem; margin: 0.25rem 0 0.75rem; }
+.sq-source-toolbar label { display: grid; gap: 0.2rem; }
+.sq-source-toolbar .form-select { width: auto; min-width: 220px; max-width: 100%; }
+.sq-source-toolbar a.btn { text-decoration: none; }
+.sq-source-badge { font-size: 0.7rem; }
+.inv-tool-actions{margin-top:.45rem;flex-wrap:wrap;gap:.3rem}
+
 ```
 
 ### frontend/static/css/style.css
@@ -9480,7 +10270,7 @@ body {
 .logo-icon { color: var(--warning); }
 .logo-text strong { color: #fff; }
 
-.nav-links { display: flex; gap: 0.25rem; }
+.nav-links { display: flex; flex-wrap: wrap; gap: 0.25rem; min-width: 0; }
 
 .nav-btn {
   background: transparent;
@@ -9754,11 +10544,25 @@ a.nav-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .editor-library { gap: 0.75rem; }
 .editor-library-section { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
 .editor-library-section + .editor-library-section { border-top: 1px solid var(--border-color); padding-top: 0.6rem; }
-.editor-library-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.4rem; }
+.editor-library-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem 0.5rem; margin-bottom: 0.4rem; flex-wrap: wrap; }
 .editor-library-head .sidebar-title { margin: 0; }
+.editor-library-head-actions { margin: 0; gap: 0.3rem; flex: 0 1 auto; flex-wrap: wrap; }
+.editor-library-head-actions .btn { white-space: nowrap; }
 .editor-library-section > p { margin: 0 0 0.4rem; }
 .editor-library .prompt-library-item { flex-wrap: wrap; }
 .editor-library .prompt-library-file { flex-basis: 8rem; }
+/* Library Sources: one collapsible group per source folder/file. */
+.library-source { background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 6px; padding: 0.45rem 0.5rem; }
+.library-source-builtin { border-style: dashed; }
+.library-source > summary { display: grid; gap: 0.1rem; cursor: pointer; list-style: none; min-width: 0; }
+.library-source > summary::-webkit-details-marker { display: none; }
+.library-source > summary strong::before { content: "▸ "; color: var(--text-muted); }
+.library-source[open] > summary strong::before { content: "▾ "; }
+.library-source > summary strong,
+.library-source-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.library-source-files { margin-top: 0.45rem; overflow: visible; }
+.library-source-files .prompt-library-item { padding: 0.35rem 0.45rem; background: var(--bg-card); }
+.library-source > .prompt-library-actions { justify-content: flex-end; margin-top: 0.45rem; }
 /* The corner grip resizes the dialog; the tool list absorbs the extra space. */
 .editor-tools-dialog {
   position: relative;
@@ -10506,11 +11310,12 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.tool-workbench-library { border-top: 1px solid var(--border-color); padding-top: 0.75rem; }
-.tool-workbench-library h4 { margin: 0 0 0.4rem; font-size: 0.9rem; }
-.tool-workbench-library-item { display: flex; align-items: center; gap: 0.5rem; padding: 0.2rem 0; }
+.tool-workbench-library { display: grid; gap: 0.1rem; }
+.tool-workbench-library-item { display: flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0; border-bottom: 1px solid var(--border-color); flex-wrap: wrap; }
+.tool-workbench-library-item:last-child { border-bottom: 0; }
 .tool-workbench-library-item code { color: var(--primary); }
-.tool-workbench-library-item span { color: var(--text-muted); overflow-wrap: anywhere; }
+.tool-workbench-library-item > span:not(.badge):not(.tool-workbench-library-actions) { color: var(--text-muted); overflow-wrap: anywhere; flex: 1 1 18rem; }
+.tool-workbench-library-actions { display: inline-flex; gap: 0.3rem; margin-left: auto; }
 .tool-workbench-dialog .root-management-actions { flex-wrap: wrap; justify-content: flex-end; }
 .tool-workbench-dialog .code-view { max-height: 55vh; overflow: auto; }
 .tool-dialog-editor { min-height: 40vh; }
@@ -10796,6 +11601,34 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .reader-dialog .codebuilder-scratchpad-entry[data-kind="fix"] { --kind-color: #f87171; border-left-color: #f87171; }
 .reader-dialog .codebuilder-scratchpad-entry[data-kind="note"] { --kind-color: #94a3b8; border-left-color: #94a3b8; }
 .reader-dialog .codebuilder-scratchpad-entry > summary { padding: 0.1rem 0; }
+
+/* Library folder picker (folder_picker.js) */
+.folder-picker { width: min(640px, calc(100vw - 32px)); }
+.folder-picker-form { display: grid; gap: 0.75rem; }
+.folder-picker-list { display: grid; gap: 0.6rem; max-height: 60vh; overflow: auto; }
+.folder-picker-group { border: 1px solid var(--border-color); border-radius: 8px; padding: 0.4rem 0.7rem 0.6rem; margin: 0; }
+.folder-picker-group legend { padding: 0 0.3rem; font-size: 0.8rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.folder-picker-option { display: flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0.2rem; border-radius: 6px; cursor: pointer; flex-wrap: wrap; }
+.folder-picker-option:hover { background: rgba(127, 127, 127, 0.08); }
+.folder-picker-option code { color: var(--primary); overflow-wrap: anywhere; }
+.folder-picker-option .text-muted { margin-left: auto; }
+.folder-picker-new { display: grid; gap: 0.5rem; padding: 0.4rem 0 0 1.6rem; }
+.folder-picker-new[hidden] { display: none; }
+.folder-picker-new label { display: grid; gap: 0.25rem; }
+.folder-picker-new p { margin: 0; }
+.folder-picker-actions { justify-content: flex-end; }
+
+/* Built-in library folders (Inventory sources card + editor side panel) */
+.inv-folder-list { display: grid; gap: 0.35rem; margin-top: 0.4rem; }
+.inv-folder, .library-folder { border: 1px solid var(--border-color); border-radius: 6px; padding: 0.3rem 0.6rem; }
+.inv-folder summary, .library-folder summary { display: flex; align-items: center; gap: 0.6rem; cursor: pointer; flex-wrap: wrap; }
+.inv-folder summary code, .library-folder summary code { color: var(--primary); }
+.inv-folder ul { list-style: none; margin: 0.35rem 0 0.1rem; padding: 0; display: grid; gap: 0.25rem; }
+.inv-folder-file { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.inv-folder-file > code { color: var(--text-muted); }
+.inv-folder-file > :last-child { margin-left: auto; }
+.library-folder { margin-bottom: 0.3rem; }
+.library-folder > p { margin: 0.3rem 0; }
 
 ```
 
@@ -11274,6 +12107,10 @@ function send(method, url, body) {
   }).then(jsonOrThrow);
 }
 
+function libraryBase(kind) {
+  return kind === 'subagent' ? '/api/subagent-library' : '/api/library';
+}
+
 const SAVE_TYPES = {
   md: { description: 'Markdown file', mime: 'text/markdown' },
   html: { description: 'Web page', mime: 'text/html' },
@@ -11319,9 +12156,10 @@ export const Api = {
     return get(`/api/agents?environment=${encodeURIComponent(environment)}`);
   },
 
-  async createAgent(agentId, name, description, mode = 'chat', squad = '', environment = 'workspace', environmentName = '') {
+  // `folder` is a library/ subfolder (e.g. 'squads/planning'); empty saves to 'uncategorized'.
+  async createAgent(agentId, name, description, mode = 'chat', squad = '', environment = 'workspace', environmentName = '', folder = '') {
     return send('POST', '/api/agents/create', {
-      agent_id: agentId, name, description, mode, squad, environment, environment_name: environmentName
+      agent_id: agentId, name, description, mode, squad, environment, environment_name: environmentName, folder
     });
   },
 
@@ -11611,6 +12449,34 @@ export const Api = {
     return get('/api/tools/library');
   },
 
+  // --- Agent library (kind: 'library' = agents *.md, 'subagent' = sub-agents *.yaml, both in library/) ---
+  async getLibraryScan(kind) {
+    return get(libraryBase(kind));
+  },
+
+  async syncLibrary(kind) {
+    return send('POST', `${libraryBase(kind)}/sync`);
+  },
+
+  /** Built-in folders plus the extra sources from both JSON files. */
+  async getLibrarySources() {
+    return get('/api/library/sources');
+  },
+
+  /** library/ subfolders ({path, agents, subagents}) a new prompt can be saved in. */
+  async getLibraryFolders() {
+    return get('/api/library/folders');
+  },
+
+  async getLibraryPaths(kind) {
+    return get(`${libraryBase(kind)}/paths`);
+  },
+
+  /** Replace the extra source list; entries are path strings or { path, name }. */
+  async setLibraryPaths(kind, paths) {
+    return send('PUT', `${libraryBase(kind)}/paths`, { paths });
+  },
+
   async getToolDetails(toolName) {
     return get(`/api/tools/${encodeURIComponent(toolName)}/details`);
   },
@@ -11746,8 +12612,8 @@ export const Api = {
     return get('/api/orchestration/catalog');
   },
 
-  async createSubagent(subagentId, name, description = '') {
-    return send('POST', '/api/orchestration/subagents', { subagent_id: subagentId, name, description });
+  async createSubagent(subagentId, name, description = '', folder = '') {
+    return send('POST', '/api/orchestration/subagents', { subagent_id: subagentId, name, description, folder });
   },
 
   async deleteSubagent(subagentId) {
@@ -11805,8 +12671,8 @@ export const Api = {
     return send('POST', '/api/squads-architect/blueprints', blueprint);
   },
 
-  async createSquadMember(kind, agentId, name, description = '') {
-    return send('POST', '/api/squads-architect/members', { kind, agent_id: agentId, name, description });
+  async createSquadMember(kind, agentId, name, description = '', folder = '') {
+    return send('POST', '/api/squads-architect/members', { kind, agent_id: agentId, name, description, folder });
   },
 
   async attachAgentTool(agentId, tool) {
@@ -11941,6 +12807,7 @@ import { renderAgentsView } from './squads/agents_view.js';
 import { renderToolsView } from './squads/tools_view.js';
 import { renderRunsView, stopRunStream } from './squads/runs_view.js';
 import { renderModelsView } from './views/models_view.js';
+import { renderInventoryView } from './views/inventory_view.js';
 import { leaveSquadDevelopment, renderSquadDevelopment } from './squad_development.js';
 
 export { AppState };
@@ -11949,6 +12816,7 @@ const views = {
   squads: renderSquadsView,
   agents: renderAgentsView,
   tools: renderToolsView,
+  inventory: renderInventoryView,
   models: renderModelsView,
   runs: renderRunsView,
   dashboard: renderWorkspaceView,
@@ -14026,6 +14894,89 @@ function openQuestionDialogModal(requestId, questions) {
 
 ````
 
+### frontend/static/js/code_view.js
+
+```javascript
+/**
+ * Small helpers for read-only Python code views: syntax highlighting with line numbers,
+ * copy-to-clipboard and Tab indentation in plain textareas. Shared by the Tool Workbench
+ * and the tool dialog.
+ */
+
+const PY_KEYWORDS = new Set(['and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield', 'None', 'True', 'False']);
+const PY_BUILTINS = new Set(['str', 'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'bytes', 'len', 'range', 'print', 'round', 'sum', 'min', 'max', 'abs', 'sorted', 'enumerate', 'zip', 'map', 'filter', 'isinstance', 'any', 'all', 'self', 'Any', 'Optional', 'List', 'Dict']);
+const PY_TOKEN = /("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$))|(#[^\n]*)|((?:[rbfRBF]{1,2})?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?))|(@[A-Za-z_][\w.]*)|(\b\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?\b)|([A-Za-z_]\w*)/g;
+
+function escapeHtml(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+export function highlightPython(source) {
+  let html = '';
+  let last = 0;
+  let previousWord = '';
+  for (const match of source.matchAll(PY_TOKEN)) {
+    html += escapeHtml(source.slice(last, match.index));
+    const [text, triple, comment, string, decorator, number, word] = match;
+    // Close and reopen the span at each newline so every line is self-contained.
+    const wrap = (cls) => text.split('\n')
+      .map(part => part ? `<span class="${cls}">${escapeHtml(part)}</span>` : '')
+      .join('\n');
+    if (triple || string) html += wrap('tok-str');
+    else if (comment) html += wrap('tok-com');
+    else if (decorator) html += wrap('tok-dec');
+    else if (number) html += wrap('tok-num');
+    else if (word && PY_KEYWORDS.has(word)) html += wrap('tok-kw');
+    else if (word && (previousWord === 'def' || previousWord === 'class')) html += wrap('tok-fn');
+    else if (word && PY_BUILTINS.has(word)) html += wrap('tok-bi');
+    else html += escapeHtml(text);
+    if (word) previousWord = word;
+    else if (!/^\s+$/.test(text)) previousWord = '';
+    last = match.index + text.length;
+  }
+  return html + escapeHtml(source.slice(last));
+}
+
+/** Highlighted source as numbered `.code-line` rows for a `.code-view`. */
+export function renderCodeLines(source) {
+  return highlightPython(source).split('\n').map((line, index) =>
+    `<div class="code-line"><span class="code-ln">${index + 1}</span><span class="code-text">${line || ' '}</span></div>`
+  ).join('');
+}
+
+export async function copyText(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied!';
+  } catch (_) {
+    const scratch = document.createElement('textarea');
+    scratch.value = text;
+    scratch.style.position = 'fixed';
+    scratch.style.opacity = '0';
+    (button.closest('dialog') || document.body).appendChild(scratch);
+    scratch.select();
+    const ok = document.execCommand('copy');
+    scratch.remove();
+    button.textContent = ok ? 'Copied!' : 'Copy failed';
+  }
+  setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+}
+
+/** Tab inserts four spaces instead of moving focus. */
+export function enableTabIndent(field) {
+  field.addEventListener('keydown', event => {
+    if (event.key !== 'Tab') return;
+    event.preventDefault();
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    field.value = field.value.slice(0, start) + '    ' + field.value.slice(end);
+    field.selectionStart = field.selectionEnd = start + 4;
+    field.dispatchEvent(new Event('input'));
+  });
+}
+
+```
+
 ### frontend/static/js/context_window.js
 
 ```javascript
@@ -14217,6 +15168,10 @@ import { attachCodeBuilderEditor } from './codebuilder/codebuilder_editor.js';
 import { renderTree } from './tree.js';
 import { groupTools } from './tool_categories.js';
 import { createPromptStarter } from './prompt_starter.js';
+import {
+  addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceSummary,
+} from './library_sources.js';
+import { chooseLibraryFolder } from './folder_picker.js';
 
 const fileSelectionListeners = new WeakMap();
 
@@ -14224,6 +15179,9 @@ const panelWidthStorageKey = 'novous2.editor.panel-widths';
 const RESIZER_WIDTH = 12;
 const MIN_EDITOR_WIDTH = 240;
 const COLLAPSE_THRESHOLD = 120;
+
+// Absolute Windows or POSIX path (agent files from an extra library source).
+const isAbsolutePath = path => /^([A-Za-z]:[\\/]|\/)/.test(String(path || ''));
 
 const slugify = text => String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
@@ -14285,10 +15243,17 @@ export function renderEditorView(container, initialPath = null) {
            title="Drag to resize · double-click to hide or show"></div>
 
       <aside class="editor-library">
-        <section class="editor-library-section" aria-labelledby="editor-library-title">
+        <section class="editor-library-section" aria-labelledby="editor-sources-title">
           <div class="editor-library-head">
-            <h3 id="editor-library-title" class="sidebar-title">Prompt Library</h3>
-            <button type="button" class="btn btn-sm btn-primary" id="editor-new-prompt">+ New</button>
+            <h3 id="editor-sources-title" class="sidebar-title">Library Sources</h3>
+            <span class="toolbar-row editor-library-head-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-prompt"
+                      title="Create an agent prompt (.md) in library/">+ Prompt</button>
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-subagent"
+                      title="Create a sub-agent (.yaml) in library/">+ Sub-agent</button>
+              <button type="button" class="btn btn-sm btn-primary" id="editor-new-source"
+                      title="Load agents from another folder or file">+ Source</button>
+            </span>
           </div>
           <form id="editor-new-prompt-form" class="prompt-library-create hidden">
             <label class="small" for="editor-new-prompt-name">Prompt name</label>
@@ -14296,27 +15261,31 @@ export function renderEditorView(container, initialPath = null) {
                    placeholder="Prompt name">
             <label class="small" for="editor-new-prompt-id">File name</label>
             <input class="form-input" id="editor-new-prompt-id" maxlength="64" required
-                   pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="prompt-file-name">
+                   pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" placeholder="prompt-file-name">
             <div class="toolbar-row">
               <button type="submit" class="btn btn-sm btn-primary">Create prompt</button>
               <button type="button" class="btn btn-sm" id="editor-cancel-new-prompt">Cancel</button>
             </div>
           </form>
-          <p id="editor-library-status" class="small text-muted" role="status" aria-live="polite">Loading prompts…</p>
-          <div id="editor-library-list" class="prompt-library-list"></div>
-        </section>
-        <section class="editor-library-section" aria-labelledby="editor-subagent-title">
-          <div class="editor-library-head">
-            <h3 id="editor-subagent-title" class="sidebar-title">Sub-agent Library</h3>
-            <button type="button" class="btn btn-sm btn-primary" id="editor-new-subagent">+ New</button>
-          </div>
+          <form id="editor-new-source-form" class="prompt-library-create hidden">
+            <label class="small" for="editor-new-source-name">Source name (optional)</label>
+            <input class="form-input" id="editor-new-source-name" maxlength="100" placeholder="Shared agents">
+            <label class="small" for="editor-new-source-path">Folder or .md/.yaml file</label>
+            <textarea class="form-input" id="editor-new-source-path" rows="2" required
+                      placeholder="E:\\Agents"></textarea>
+            <p class="small text-muted">Subfolders are included: .md files become agents, .yaml files sub-agents.</p>
+            <div class="toolbar-row">
+              <button type="submit" class="btn btn-sm btn-primary">Save source</button>
+              <button type="button" class="btn btn-sm" id="editor-cancel-new-source">Cancel</button>
+            </div>
+          </form>
           <form id="editor-new-subagent-form" class="prompt-library-create hidden">
             <label class="small" for="editor-new-subagent-name">Sub-agent name</label>
             <input class="form-input" id="editor-new-subagent-name" maxlength="100" required
                    placeholder="Sub-agent name">
             <label class="small" for="editor-new-subagent-id">File name</label>
             <input class="form-input" id="editor-new-subagent-id" maxlength="64" required
-                   pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="sub-agent-file-name">
+                   pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" placeholder="sub-agent-file-name">
             <label class="small" for="editor-new-subagent-description">What it does (optional)</label>
             <textarea class="form-input" id="editor-new-subagent-description" rows="2" maxlength="500"
                       placeholder="Background worker that…"></textarea>
@@ -14325,8 +15294,8 @@ export function renderEditorView(container, initialPath = null) {
               <button type="button" class="btn btn-sm" id="editor-cancel-new-subagent">Cancel</button>
             </div>
           </form>
-          <p id="editor-subagent-status" class="small text-muted" role="status" aria-live="polite">Loading sub-agents…</p>
-          <div id="editor-subagent-list" class="prompt-library-list"></div>
+          <p id="editor-sources-status" class="small text-muted" role="status" aria-live="polite">Loading sources…</p>
+          <div id="editor-sources-list" class="prompt-library-list library-source-list"></div>
         </section>
       </aside>
     </div>`;
@@ -14388,10 +15357,9 @@ export function renderEditorView(container, initialPath = null) {
   const bytesLabel = container.querySelector('#editor-bytes');
   const toolFitLabel = container.querySelector('#editor-tool-fit');
   const posLabel = container.querySelector('#editor-pos');
-  const libraryList = container.querySelector('#editor-library-list');
-  const libraryStatus = container.querySelector('#editor-library-status');
-  const subagentList = container.querySelector('#editor-subagent-list');
-  const subagentStatus = container.querySelector('#editor-subagent-status');
+  const sourcesList = container.querySelector('#editor-sources-list');
+  const sourcesStatus = container.querySelector('#editor-sources-status');
+  const createSourceForm = container.querySelector('#editor-new-source-form');
   const createPromptForm = container.querySelector('#editor-new-prompt-form');
   const createPromptName = container.querySelector('#editor-new-prompt-name');
   const createPromptId = container.querySelector('#editor-new-prompt-id');
@@ -14464,80 +15432,145 @@ export function renderEditorView(container, initialPath = null) {
     return button;
   }
 
-  async function loadPromptLibrary() {
-    libraryList.replaceChildren();
-    setStatus(libraryStatus, 'Loading prompts…');
+  // --- Library sources --------------------------------------------------------
+  // Folders and files the agent libraries load from. Each source expands to the agent and
+  // sub-agent files it supplies; extra sources can be removed (the files stay on disk).
+  // The built-in library/ group starts open so prompts are one click away.
+  const openSources = new Set(['library:library']);
+
+  function sourceFileRow(entry, kind) {
+    const name = entry.name || entry.id;
+    const tools = libraryButton('Tools', `Choose tools for ${name}`,
+      () => openToolsDialog(kind === 'agent' ? 'prompt' : 'subagent', entry.id, name));
+    const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(entry.path, false));
+    const actions = [tools, edit];
+    // Files in library/ can be deleted here; extra sources and extra copies cannot.
+    if (!entry.external && !entry.copy) {
+      const noun = kind === 'agent' ? 'prompt' : 'sub-agent';
+      actions.push(libraryButton('Delete', `Delete ${name}`, async button => {
+        if (!confirm(`Delete ${noun} "${name}" (${entry.path})? This cannot be undone.`)) return;
+        button.disabled = true;
+        try {
+          if (kind === 'agent') await Api.deleteAgent(entry.id, entry.environment || 'workspace');
+          else await Api.deleteSubagent(entry.id);
+          if (state.path === entry.path) clearEditor();
+          await loadSourcesPanel();
+          setStatus(sourcesStatus, `Deleted ${name}.`, 'success');
+        } catch (err) {
+          setStatus(sourcesStatus, `Could not delete ${noun}: ${err.message}`, 'danger');
+          button.disabled = false;
+        }
+      }, 'btn btn-sm btn-danger'));
+    }
+    const row = libraryRow(`${name} · ${kind}`, entry.path, actions);
+    if (entry.error) row.title = `Failed to load: ${entry.error}`;
+    return row;
+  }
+
+  async function loadSourcesPanel() {
+    sourcesList.replaceChildren();
+    setStatus(sourcesStatus, 'Loading sources…');
     try {
-      const environments = ['workspace', 'codebuilder', 'prompt-creation'];
-      const results = await Promise.all(environments.map(environment => Api.getAgents(environment)));
-      const prompts = results
-        .flatMap((data, index) => (data.agents || []).map(agent => ({ ...agent, environment: environments[index] })))
-        .sort((left, right) => String(left.name || left.id).localeCompare(String(right.name || right.id)));
-      if (!prompts.length) {
-        setStatus(libraryStatus, 'No prompts found in the app library.');
-        return;
-      }
-      setStatus(libraryStatus, `${prompts.length} prompt${prompts.length === 1 ? '' : 's'} in library/`);
-      for (const prompt of prompts) {
-        const name = prompt.name || prompt.id;
-        const path = prompt.path || `library/${prompt.id}.md`;
-        const tools = libraryButton('Tools', `Choose tools for ${name}`,
-          () => openToolsDialog('prompt', prompt.id, name));
-        const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(path, false));
-        const remove = libraryButton('Delete', `Delete ${name}`, async button => {
-          if (!confirm(`Delete prompt "${name}" from the app library?`)) return;
-          button.disabled = true;
-          try {
-            await Api.deleteAgent(prompt.id, prompt.environment);
-            if (state.path === path) clearEditor();
-            await loadPromptLibrary();
-          } catch (err) {
-            setStatus(libraryStatus, `Could not delete prompt: ${err.message}`, 'danger');
-            button.disabled = false;
+      const { sources, errors } = await loadLibrarySources();
+      const extras = sources.filter(source => !source.builtin);
+      const total = sources.reduce((sum, source) => sum + (source.definitions || 0), 0);
+      setStatus(sourcesStatus, errors.length ? errors.join(' ')
+        : `${extras.length} extra source${extras.length === 1 ? '' : 's'} · ${total} definitions in all`,
+      errors.length ? 'danger' : 'muted');
+      for (const source of sources) {
+        const details = document.createElement('details');
+        const key = `${source.config}:${source.path}`;
+        details.className = `library-source${source.builtin ? ' library-source-builtin' : ''}`;
+        details.open = openSources.has(key);
+        details.addEventListener('toggle', () => {
+          if (details.open) openSources.add(key);
+          else openSources.delete(key);
+        });
+        const summary = document.createElement('summary');
+        const title = document.createElement('strong');
+        title.textContent = source.builtin ? `${source.path}/ (built-in)` : (source.name || source.path);
+        const location = document.createElement('span');
+        location.className = 'text-muted small library-source-path';
+        location.textContent = source.builtin ? source.resolved : source.path;
+        location.title = source.resolved || source.path;
+        const counts = document.createElement('span');
+        const missing = source.type === 'missing' || source.type === 'wrong-type';
+        counts.className = `small ${missing ? 'text-danger' : 'text-muted'}`;
+        counts.textContent = sourceSummary(source);
+        summary.append(title, location, counts);
+        details.appendChild(summary);
+
+        const files = document.createElement('div');
+        files.className = 'prompt-library-list library-source-files';
+        if (source.builtin) {
+          // One collapsible group per library subfolder (squads/…, agents/…, uncategorized).
+          for (const { folder, files: rows } of folderGroups(source)) {
+            const group = document.createElement('details');
+            const groupKey = `folder:${folder}`;
+            group.className = 'library-folder';
+            group.open = openSources.has(groupKey);
+            group.addEventListener('toggle', () => {
+              if (group.open) openSources.add(groupKey);
+              else openSources.delete(groupKey);
+            });
+            const head = document.createElement('summary');
+            const label = document.createElement('code');
+            label.textContent = `${folder || '(top level)'}/`;
+            const count = document.createElement('span');
+            count.className = 'small text-muted';
+            count.textContent = folderSummary(rows);
+            head.append(label, count);
+            group.appendChild(head);
+            for (const { entry, kind, path, copy } of rows) {
+              group.appendChild(sourceFileRow({ ...entry, path, copy }, kind));
+            }
+            if (!rows.length) {
+              const empty = document.createElement('p');
+              empty.className = 'small text-muted';
+              empty.textContent = 'Empty — new prompts can be saved here.';
+              group.appendChild(empty);
+            }
+            files.appendChild(group);
           }
-        }, 'btn btn-sm btn-danger');
-        libraryList.appendChild(libraryRow(name, path, [tools, edit, remove]));
+        } else {
+          source.agentFiles.forEach(entry => files.appendChild(sourceFileRow(entry, 'agent')));
+          source.subagentFiles.forEach(entry => files.appendChild(sourceFileRow(entry, 'sub-agent')));
+        }
+        if (!files.children.length) {
+          const empty = document.createElement('p');
+          empty.className = 'small text-muted';
+          empty.textContent = 'No agent definitions here yet.';
+          files.appendChild(empty);
+        }
+        details.appendChild(files);
+
+        if (!source.builtin) {
+          const remove = libraryButton('Remove source', `Remove source ${source.name || source.path}`, async button => {
+            if (!confirm(`Stop loading agents from "${source.name || source.path}"? The files stay where they are.`)) return;
+            button.disabled = true;
+            try {
+              await removeLibrarySource(source);
+              await reloadLibraries();
+              setStatus(sourcesStatus, `Removed ${source.name || source.path}.`, 'success');
+            } catch (err) {
+              setStatus(sourcesStatus, `Could not remove source: ${err.message}`, 'danger');
+              button.disabled = false;
+            }
+          }, 'btn btn-sm btn-danger');
+          const actions = document.createElement('div');
+          actions.className = 'prompt-library-actions';
+          actions.appendChild(remove);
+          details.appendChild(actions);
+        }
+        sourcesList.appendChild(details);
       }
     } catch (err) {
-      setStatus(libraryStatus, `Could not load app library: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not load library sources: ${err.message}`, 'danger');
     }
   }
 
-  async function loadSubagentLibrary() {
-    subagentList.replaceChildren();
-    setStatus(subagentStatus, 'Loading sub-agents…');
-    try {
-      const catalog = await Api.getOrchestrationCatalog();
-      const subagents = [...(catalog.subagents || [])]
-        .sort((left, right) => String(left.name || left.id).localeCompare(String(right.name || right.id)));
-      if (!subagents.length) {
-        setStatus(subagentStatus, 'No sub-agent definitions were found.');
-        return;
-      }
-      setStatus(subagentStatus, `${subagents.length} sub-agent${subagents.length === 1 ? '' : 's'} in subAgentLibrary/`);
-      for (const agent of subagents) {
-        const name = agent.name || agent.id;
-        const path = `subAgentLibrary/${agent.id}.yaml`;
-        const tools = libraryButton('Tools', `Choose tools for ${name}`,
-          () => openToolsDialog('subagent', agent.id, name));
-        const edit = libraryButton('Edit', `Edit ${name}`, () => openFile(path, false));
-        const remove = libraryButton('Delete', `Delete ${name}`, async button => {
-          if (!confirm(`Delete sub-agent "${name}" (${path})? This cannot be undone.`)) return;
-          button.disabled = true;
-          try {
-            await Api.deleteSubagent(agent.id);
-            if (state.path === path) clearEditor();
-            await loadSubagentLibrary();
-          } catch (err) {
-            setStatus(subagentStatus, `Could not delete sub-agent: ${err.message}`, 'danger');
-            button.disabled = false;
-          }
-        }, 'btn btn-sm btn-danger');
-        subagentList.appendChild(libraryRow(name, path, [tools, edit, remove]));
-      }
-    } catch (err) {
-      setStatus(subagentStatus, `Could not load sub-agents: ${err.message}`, 'danger');
-    }
+  function reloadLibraries() {
+    return loadSourcesPanel();
   }
 
   // --- Tools dialog ---------------------------------------------------------
@@ -14579,7 +15612,7 @@ export function renderEditorView(container, initialPath = null) {
     if (!available.length && !gone.length) {
       const empty = document.createElement('p');
       empty.className = 'small text-muted';
-      empty.textContent = 'No sub-agents in subAgentLibrary/ yet. Create one with + New in the Sub-agent Library.';
+      empty.textContent = 'No sub-agents in library/ yet. Create one with + Sub-agent under Library Sources.';
       panel.appendChild(empty);
     }
     for (const agent of [...gone, ...available]) {
@@ -14598,7 +15631,7 @@ export function renderEditorView(container, initialPath = null) {
       const detail = document.createElement('span');
       detail.className = agent.gone ? 'text-danger small' : 'text-muted small';
       detail.textContent = agent.gone
-        ? `${agent.id}: no longer in subAgentLibrary/, so it will be removed when you save`
+        ? `${agent.id}: no longer in the agent library, so it will be removed when you save`
         : [agent.id, agent.description].filter(Boolean).join(' · ');
       copy.append(title, detail);
       label.append(checkbox, copy);
@@ -14811,8 +15844,7 @@ export function renderEditorView(container, initialPath = null) {
         : [];
       const saved = await Api.setAgentTools(toolsTarget.kind, toolsTarget.agentId, tools, mode, subagents);
       toolsDialog.close();
-      if (toolsTarget.kind === 'prompt') await loadPromptLibrary();
-      else await loadSubagentLibrary();
+      await (toolsTarget.kind === 'prompt' ? loadSourcesPanel() : reloadLibraries());
       if (state.path === saved.path) {
         if (state.dirty) alert(`Tools were saved to ${saved.path}, but your unsaved edits in the editor are older than that change. Reload before saving to avoid overwriting the tools.`);
         else await openFile(saved.path, false);
@@ -14825,7 +15857,40 @@ export function renderEditorView(container, initialPath = null) {
     }
   });
 
+  container.querySelector('#editor-new-source').addEventListener('click', () => {
+    container.querySelector('#editor-new-subagent-form').classList.add('hidden');
+    createPromptForm.classList.add('hidden');
+    createSourceForm.classList.toggle('hidden');
+    if (!createSourceForm.classList.contains('hidden')) container.querySelector('#editor-new-source-path').focus();
+  });
+  container.querySelector('#editor-cancel-new-source').addEventListener('click', () => {
+    createSourceForm.reset();
+    createSourceForm.classList.add('hidden');
+  });
+  createSourceForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const path = container.querySelector('#editor-new-source-path').value.trim();
+    const name = container.querySelector('#editor-new-source-name').value.trim();
+    if (!path) return;
+    const submit = createSourceForm.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      const scan = await addLibrarySource(path, name);
+      createSourceForm.reset();
+      createSourceForm.classList.add('hidden');
+      openSources.add(`library:${path}`);
+      await reloadLibraries();
+      setStatus(sourcesStatus, `Saved ${name || path}.${scan.new?.length ? ` New agents: ${scan.new.join(', ')}.` : ''}`, 'success');
+    } catch (err) {
+      setStatus(sourcesStatus, `Could not save source: ${err.message}`, 'danger');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
   container.querySelector('#editor-new-prompt').addEventListener('click', () => {
+    container.querySelector('#editor-new-subagent-form').classList.add('hidden');
+    createSourceForm.classList.add('hidden');
     createPromptForm.classList.toggle('hidden');
     if (!createPromptForm.classList.contains('hidden')) createPromptName.focus();
   });
@@ -14845,17 +15910,19 @@ export function renderEditorView(container, initialPath = null) {
     const name = createPromptName.value.trim();
     const id = createPromptId.value.trim().toLowerCase();
     if (!name || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
-      setStatus(libraryStatus, 'Enter a prompt name and a valid file name.', 'danger');
+      setStatus(sourcesStatus, 'Enter a prompt name and a valid file name.', 'danger');
       return;
     }
+    const folder = await chooseLibraryFolder({ what: `${id}.md` });
+    if (folder === null) return;
     const submit = createPromptForm.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
-      const created = await Api.createAgent(id, name, '', 'chat', '', 'prompt-creation');
+      const created = await Api.createAgent(id, name, '', 'chat', '', 'prompt-creation', '', folder);
       createPromptForm.reset();
       delete createPromptId.dataset.edited;
       createPromptForm.classList.add('hidden');
-      await loadPromptLibrary();
+      await loadSourcesPanel();
       const filePath = created.path || `library/${id}.md`;
       await openFile(filePath, false);
       state.promptStarter.open({
@@ -14868,7 +15935,7 @@ export function renderEditorView(container, initialPath = null) {
         }
       });
     } catch (err) {
-      setStatus(libraryStatus, `Could not create prompt: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not create prompt: ${err.message}`, 'danger');
     } finally {
       submit.disabled = false;
     }
@@ -14878,6 +15945,8 @@ export function renderEditorView(container, initialPath = null) {
   const createSubagentName = container.querySelector('#editor-new-subagent-name');
   const createSubagentId = container.querySelector('#editor-new-subagent-id');
   container.querySelector('#editor-new-subagent').addEventListener('click', () => {
+    container.querySelector('#editor-new-prompt-form').classList.add('hidden');
+    container.querySelector('#editor-new-source-form').classList.add('hidden');
     createSubagentForm.classList.toggle('hidden');
     if (!createSubagentForm.classList.contains('hidden')) createSubagentName.focus();
   });
@@ -14897,21 +15966,23 @@ export function renderEditorView(container, initialPath = null) {
     const name = createSubagentName.value.trim();
     const id = createSubagentId.value.trim().toLowerCase();
     if (!name || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
-      setStatus(subagentStatus, 'Enter a sub-agent name and a valid file name.', 'danger');
+      setStatus(sourcesStatus, 'Enter a sub-agent name and a valid file name.', 'danger');
       return;
     }
     const description = container.querySelector('#editor-new-subagent-description').value.trim();
+    const folder = await chooseLibraryFolder({ what: `${id}.yaml` });
+    if (folder === null) return;
     const submit = createSubagentForm.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
-      const created = await Api.createSubagent(id, name, description);
+      const created = await Api.createSubagent(id, name, description, folder);
       createSubagentForm.reset();
       delete createSubagentId.dataset.edited;
       createSubagentForm.classList.add('hidden');
-      await loadSubagentLibrary();
+      await loadSourcesPanel();
       await openFile(created.path, false);
     } catch (err) {
-      setStatus(subagentStatus, `Could not create sub-agent: ${err.message}`, 'danger');
+      setStatus(sourcesStatus, `Could not create sub-agent: ${err.message}`, 'danger');
     } finally {
       submit.disabled = false;
     }
@@ -15070,8 +16141,8 @@ export function renderEditorView(container, initialPath = null) {
       updateBytes();
       saveDialog.close();
       workspaceTree.reload();
-      if (!managedSave && targetPath.startsWith('library/')) loadPromptLibrary();
-      if (!managedSave && targetPath.startsWith('subAgentLibrary/')) loadSubagentLibrary();
+      if (!managedSave && targetPath.startsWith('library/')) reloadLibraries();
+      if (!managedSave && isAbsolutePath(targetPath) && /\.(md|ya?ml)$/i.test(targetPath)) reloadLibraries();
       if (!managedSave && targetPath.startsWith('library/') && targetPath.endsWith('.md')) {
         await showToolFit(targetPath);
       }
@@ -15204,10 +16275,183 @@ export function renderEditorView(container, initialPath = null) {
   setPanelWidth('left', panels.left.width);
   setPanelWidth('right', panels.right.width);
 
-  loadPromptLibrary();
-  loadSubagentLibrary();
+  reloadLibraries();
 
   if (initialFile?.path) openFile(initialFile.path, initialFile.managedFile === true);
+}
+
+```
+
+### frontend/static/js/folder_picker.js
+
+```javascript
+/**
+ * Folder picker for new prompts: choose where in library/ a new agent (.md) or sub-agent
+ * (.yaml) is saved, or create and name a new folder. Files can be moved later; ids are
+ * global, so moving never breaks a reference.
+ *
+ *   const folder = await chooseLibraryFolder({ suggested: 'squads/planning', what: 'planner.md' });
+ *   if (folder === null) return;   // cancelled
+ */
+import { Api } from './api.js';
+
+const DEFAULT_FOLDER = 'uncategorized';
+const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PARENTS = [
+  ['squads', 'squads/ — one folder per squad'],
+  ['agents', 'agents/ — an agent and the sub-agents it calls'],
+  ['', 'library/ (top level)'],
+];
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+/** "squads/rag-squad" -> its group ("squads"), for grouping the list. */
+function groupOf(path) {
+  const top = path.split('/')[0];
+  return top === 'squads' || top === 'agents' ? top : 'other';
+}
+
+function countLabel(folder) {
+  const parts = [];
+  if (folder.agents) parts.push(`${folder.agents} agent${folder.agents === 1 ? '' : 's'}`);
+  if (folder.subagents) parts.push(`${folder.subagents} sub-agent${folder.subagents === 1 ? '' : 's'}`);
+  return parts.join(' · ') || 'empty';
+}
+
+/** Turn a typed name into a folder segment (spaces -> '-', drop other characters). */
+export function folderSegment(name) {
+  return String(name || '').trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '').slice(0, 64);
+}
+
+/**
+ * Ask where to save a new prompt. Resolves to a relative folder under library/
+ * (e.g. 'squads/planning'), or null when cancelled.
+ * options.suggested: folder to preselect (created on save if it does not exist yet).
+ * options.what: what is being created, for the dialog title (e.g. "planner.md").
+ */
+export async function chooseLibraryFolder({ suggested = '', what = 'the new prompt' } = {}) {
+  let folders = [];
+  try {
+    folders = (await Api.getLibraryFolders()).folders || [];
+  } catch (_) {
+    folders = [{ path: DEFAULT_FOLDER, agents: 0, subagents: 0 }];
+  }
+  // The suggested folder is offered even before it exists.
+  if (suggested && !folders.some(folder => folder.path === suggested)) {
+    folders.push({ path: suggested, agents: 0, subagents: 0, pending: true });
+  }
+  // Group folders ("squads", "agents") that only hold subfolders are not useful targets.
+  const choices = folders.filter(folder =>
+    folder.pending || folder.agents || folder.subagents || folder.path.includes('/') || !['squads', 'agents'].includes(folder.path));
+  const initial = suggested || DEFAULT_FOLDER;
+
+  const dialog = document.createElement('dialog');
+  dialog.className = 'scratchpad-dialog folder-picker';
+  dialog.setAttribute('aria-labelledby', 'folder-picker-title');
+  const groups = [['squads', 'Squads'], ['agents', 'Agent groups'], ['other', 'Other']]
+    .map(([id, label]) => [label, choices.filter(folder => groupOf(folder.path) === id)])
+    .filter(([, items]) => items.length);
+  dialog.innerHTML = `
+    <form method="dialog" class="folder-picker-form">
+      <div class="scratchpad-dialog-head">
+        <div>
+          <h2 id="folder-picker-title">Save ${esc(what)} in…</h2>
+          <p class="text-muted small">Choose a folder in <code>library/</code>, or create a new one. You can move the file later.</p>
+        </div>
+      </div>
+      <div class="folder-picker-list" role="radiogroup" aria-label="Library folder">
+        ${groups.map(([label, items]) => `
+          <fieldset class="folder-picker-group">
+            <legend>${esc(label)}</legend>
+            ${items.map(folder => `
+              <label class="folder-picker-option">
+                <input type="radio" name="folder" value="${esc(folder.path)}" ${folder.path === initial ? 'checked' : ''}>
+                <code>library/${esc(folder.path)}/</code>
+                <span class="text-muted small">${folder.pending ? 'new' : esc(countLabel(folder))}</span>
+              </label>`).join('')}
+          </fieldset>`).join('')}
+        <fieldset class="folder-picker-group">
+          <legend>New folder</legend>
+          <label class="folder-picker-option">
+            <input type="radio" name="folder" value="__new__">
+            <span>Create a new folder</span>
+          </label>
+          <div class="folder-picker-new" hidden>
+            <label class="small">In
+              <select class="form-select" name="parent" aria-label="Parent folder">
+                ${PARENTS.map(([value, label]) => `<option value="${value}">${esc(label)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="small">Folder name
+              <input class="form-input" name="new-name" type="text" maxlength="64" placeholder="planning-squad" autocomplete="off">
+            </label>
+            <p class="small text-muted" data-role="preview"></p>
+          </div>
+        </fieldset>
+      </div>
+      <p class="small text-danger" data-role="error" role="alert" hidden></p>
+      <div class="root-management-actions folder-picker-actions">
+        <button type="button" class="btn" value="cancel" data-act="cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" value="ok">Save here</button>
+      </div>
+    </form>`;
+  document.body.appendChild(dialog);
+
+  const form = dialog.querySelector('form');
+  const newBox = dialog.querySelector('.folder-picker-new');
+  const nameInput = dialog.querySelector('[name="new-name"]');
+  const parentSelect = dialog.querySelector('[name="parent"]');
+  const preview = dialog.querySelector('[data-role="preview"]');
+  const error = dialog.querySelector('[data-role="error"]');
+
+  const newFolderPath = () => {
+    const segment = folderSegment(nameInput.value);
+    return segment ? [parentSelect.value, segment].filter(Boolean).join('/') : '';
+  };
+  const refresh = () => {
+    const creating = form.elements.folder.value === '__new__';
+    newBox.hidden = !creating;
+    const path = newFolderPath();
+    preview.textContent = path ? `Will create library/${path}/` : 'Type a name for the new folder.';
+    error.hidden = true;
+  };
+  form.addEventListener('change', refresh);
+  nameInput.addEventListener('input', () => {
+    form.elements.folder.value = '__new__';
+    refresh();
+  });
+  refresh();
+
+  return new Promise(resolve => {
+    let result = null;
+    dialog.querySelector('[data-act="cancel"]').addEventListener('click', () => dialog.close());
+    form.addEventListener('submit', event => {
+      const choice = form.elements.folder.value;
+      if (choice === '__new__') {
+        const path = newFolderPath();
+        if (!path || !path.split('/').every(segment => SEGMENT.test(segment))) {
+          event.preventDefault();
+          error.textContent = 'Give the new folder a name made of letters, digits, "-" or "_".';
+          error.hidden = false;
+          nameInput.focus();
+          return;
+        }
+        result = path;
+      } else {
+        result = choice || DEFAULT_FOLDER;
+      }
+    });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      resolve(result);
+    });
+    dialog.showModal();
+    (form.querySelector('input[name="folder"]:checked') || nameInput).focus();
+  });
 }
 
 ```
@@ -15268,6 +16512,116 @@ export function iconSvg(name, size = 16) {
   if (!markup) throw new Error(`Unknown icon: ${name}`);
   return `<svg class="icon" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor"`
     + ` stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${markup}</svg>`;
+}
+
+```
+
+### frontend/static/js/library_sources.js
+
+```javascript
+/**
+ * Library sources shared by the editor side panel and the Inventory page: the built-in
+ * library/ folder (with its squads/, agents/ and uncategorized/ subfolders) plus the extra
+ * folders/files listed in library/library_paths.json. A source supplies .md files as
+ * primary agents and .yaml files as sub-agents.
+ */
+import { Api } from './api.js';
+
+/** Sources with the agents and sub-agents each one contributes, plus both raw scans. */
+export async function loadLibrarySources() {
+  const [listing, agents, subagents] = await Promise.all([
+    Api.getLibrarySources(),
+    Api.getLibraryScan('library'),
+    Api.getLibraryScan('subagent'),
+  ]);
+  const sources = (listing.sources || []).map(source => ({ ...source, agentFiles: [], subagentFiles: [] }));
+  const byPath = new Map();
+  for (const source of sources) if (!byPath.has(source.path)) byPath.set(source.path, source);
+  for (const entry of agents.definitions || []) byPath.get(entry.source)?.agentFiles.push(entry);
+  for (const entry of subagents.definitions || []) byPath.get(entry.source)?.subagentFiles.push(entry);
+  return { sources, errors: listing.errors || [], configs: listing.configs || {}, scans: { library: agents, subagent: subagents } };
+}
+
+/** Display name for a definition's source ('' for the built-in folders). */
+export function sourceLabel(sources, sourcePath) {
+  const source = sources.find(item => item.path === sourcePath);
+  if (!source || source.builtin) return '';
+  return source.name || source.path;
+}
+
+/** "1 agent · 5 sub-agents" (or the reason a source supplies nothing). */
+export function sourceSummary(source) {
+  if (source.type === 'missing') return 'Not found';
+  if (source.type === 'wrong-type') return 'Not a .md or .yaml file';
+  const parts = [];
+  if (source.agents) parts.push(`${source.agents} agent${source.agents === 1 ? '' : 's'}`);
+  if (source.subagents) parts.push(`${source.subagents} sub-agent${source.subagents === 1 ? '' : 's'}`);
+  return parts.join(' · ') || 'No agent definitions found';
+}
+
+const asEntry = source => (source.name ? { path: source.path, name: source.name } : source.path);
+
+/** Add a source to library/library_paths.json (the server validates the path). */
+export async function addLibrarySource(path, name = '') {
+  const current = await Api.getLibraryPaths('library');
+  const entries = (current.paths || []).map(asEntry);
+  return Api.setLibraryPaths('library', [...entries, name ? { path, name } : path]);
+}
+
+/** Remove a source from whichever JSON file lists it. */
+export async function removeLibrarySource(source) {
+  const current = await Api.getLibraryPaths(source.config);
+  const entries = current.paths || [];
+  const index = entries.findIndex(entry => entry.path === source.path);
+  if (index < 0) throw new Error(`${source.path} is no longer listed.`);
+  return Api.setLibraryPaths(source.config, entries.filter((_, i) => i !== index).map(asEntry));
+}
+
+/** "library/squads/rag-squad/rag-retriever.yaml" -> "squads/rag-squad" ('' at the top level). */
+function folderOf(path) {
+  const parts = String(path || '').split('/');
+  return parts.length > 2 ? parts.slice(1, -1).join('/') : '';
+}
+
+/**
+ * The built-in library's files grouped by subfolder, in folder order. Every copy of a
+ * definition is listed in its own folder (rows for extra copies carry `copy: true`).
+ * Group-only folders ("squads", "agents") are skipped unless they hold files; empty real
+ * folders such as "uncategorized" are kept so they are visible.
+ * Returns [{ folder, files: [{ entry, kind, path, copy }] }].
+ */
+export function folderGroups(source) {
+  const groups = new Map();
+  const add = (folder, row) => {
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(row);
+  };
+  for (const folder of source.folders || []) {
+    if (folder.agents || folder.subagents || folder.path.includes('/') || !['squads', 'agents'].includes(folder.path)) {
+      groups.set(folder.path, []);
+    }
+  }
+  const rows = [
+    ...(source.agentFiles || []).map(entry => [entry, 'agent']),
+    ...(source.subagentFiles || []).map(entry => [entry, 'sub-agent']),
+  ];
+  for (const [entry, kind] of rows) {
+    const paths = (entry.copies || []).length ? entry.copies : [entry.path];
+    for (const path of paths) add(folderOf(path), { entry, kind, path, copy: path !== entry.path });
+  }
+  return [...groups.entries()]
+    .sort(([left], [right]) => (left === '' ? -1 : right === '' ? 1 : left.localeCompare(right)))
+    .map(([folder, files]) => ({ folder, files: files.sort((a, b) => a.path.localeCompare(b.path)) }));
+}
+
+/** "1 agent · 1 sub-agent" for one folder group ('empty' when it holds nothing). */
+export function folderSummary(files) {
+  const agents = files.filter(file => file.kind === 'agent').length;
+  const subagents = files.length - agents;
+  const parts = [];
+  if (agents) parts.push(`${agents} agent${agents === 1 ? '' : 's'}`);
+  if (subagents) parts.push(`${subagents} sub-agent${subagents === 1 ? '' : 's'}`);
+  return parts.join(' · ') || 'empty';
 }
 
 ```
@@ -15597,6 +16951,7 @@ export function renderPromptCreationView(container) {
 import { Api } from './api.js';
 import { esc } from './shell.js';
 import { groupTools } from './tool_categories.js';
+import { chooseLibraryFolder, folderSegment } from './folder_picker.js';
 
 const VARIABLE = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
 
@@ -15829,7 +17184,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
       </select>
       <button type="button" class="btn btn-sm" data-starter="tpl-save" title="Save current editor as a reusable template">Save as Template</button>
       <button type="button" class="btn btn-sm" data-starter="tpl-delete" title="Delete the selected template" disabled>Delete</button>
-      <button type="button" class="btn btn-sm" data-starter="tpl-load-generic" title="Load the generic prompt from the server">Load Generic</button>
+      <button type="button" class="btn btn-sm" data-starter="tpl-load-generic"
+              title="Add tools / remind_every_turn / tool_reminder to the YAML frontmatter, with a reminder describing the agent's current tools">Load tool reminder</button>
       <span class="spacer"></span>
       <button type="button" class="btn btn-sm btn-primary" data-starter="new-agent-wizard"
               title="Reopen the setup dialog to start a new agent">New Agent…</button>
@@ -16749,6 +18105,20 @@ export function createPromptStarter(container, { embed = false } = {}) {
   }
   function currentKind() {
     return /^type:\s*subagent\s*$/m.test(editorText()) ? 'subagent' : 'agent';
+  }
+  // One-line reminder listing each tool with the first sentence of its catalog
+  // description, e.g. "Tools at your disposal: web_search (Search the web.); ...".
+  function buildToolReminder(toolNames) {
+    if (!toolNames.length) return '';
+    const parts = toolNames.map(name => {
+      const tool = tools.find(entry => entry.name === name);
+      const raw = Array.isArray(tool?.description) ? tool.description.join(' ') : String(tool?.description || '');
+      const flat = raw.replace(/\s+/g, ' ').trim();
+      let summary = (flat.match(/^.*?[.!?](?=\s|$)/)?.[0] || flat).trim();
+      if (summary.length > 160) summary = `${summary.slice(0, 157).trimEnd()}...`;
+      return summary ? `${name} (${summary})` : name;
+    });
+    return `Tools at your disposal: ${parts.join('; ')}. Use the right tool for each step and follow its instructions exactly.`;
   }
   function renderIdentityToolChips() {
     const names = currentToolNames(editorText());
@@ -17904,20 +19274,39 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
     if (action === 'tpl-load-generic') {
-      button.disabled = true;
+      // Doesn't replace the prompt: writes the tool YAML into the frontmatter
+      // (tools list, remind_every_turn, tool_reminder) and fills tool_reminder
+      // with a description of the tools currently listed under `tools:`.
+      if (currentKind() === 'subagent') {
+        showError(new Error('Tool reminders apply to agents only, not sub-agent YAML.'));
+        return;
+      }
       try {
-        const data = await Api.getGenericPrompt();
-        if (disposed) return;
-        Object.keys(values).forEach(key => delete values[key]);
-        variablesKey = '';
-        picker.hidden = true;
-        tplSelect.value = 'agent';
-        tplDeleteBtn.disabled = true;
-        renderEditor(data.prompt || '');
+        let text = editorText();
+        if (text.replace(/\r\n/g, '\n').split('\n')[0]?.trim() !== '---') {
+          text = `---\ntools: []\n---\n\n${text.replace(/^\s+/, '')}`;
+        }
+        const toolNames = currentToolNames(text);
+        const existing = readFrontmatterField(text, 'tool_reminder');
+        const reminder = buildToolReminder(toolNames);
+        let existingText = '';
+        if (existing) {
+          try { existingText = JSON.parse(existing); }
+          catch { existingText = existing.replace(/^["']|["']$/g, ''); }
+        }
+        if (existingText.trim() && existingText.trim() !== reminder
+            && !confirm('Replace the current tool_reminder with a description of the agent\'s tools?')) return;
+        text = replaceToolVariables(text, toolNames);
+        text = setFrontmatterFields(text, [
+          ['remind_every_turn', 'true'],
+          ['tool_reminder', JSON.stringify(reminder)],
+        ]);
+        renderEditor(text);
         renderFields();
-        status.textContent = 'Loaded generic prompt from server.';
-      } catch (err) { if (!disposed) showError(err); }
-      finally { button.disabled = false; }
+        status.textContent = toolNames.length
+          ? `Added tool reminder describing ${toolNames.length} tool${toolNames.length === 1 ? '' : 's'}.`
+          : 'Added tools/remind_every_turn/tool_reminder YAML. Add tools, then click Load tool reminder again to describe them.';
+      } catch (err) { showError(err); }
       return;
     }
     if (action === 'new-agent-wizard') {
@@ -18131,6 +19520,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
       }
       const unresolved = starterVariables(promptText);
       if (unresolved.length && !confirm(`These variables are still unfilled: ${unresolved.join(', ')}. Continue?`)) return;
+      const squadFolder = mode === 'squad' ? folderSegment(squadName) : '';
+      const folder = await chooseLibraryFolder({
+        suggested: squadFolder ? `squads/${squadFolder}` : '',
+        what: `${agentId}${kind === 'subagent' ? '.yaml' : '.md'}`,
+      });
+      if (folder === null) return;
 
       button.disabled = true;
       createStatus.textContent = 'Creating…';
@@ -18160,7 +19555,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           await Api.createSquad(squadName);
         }
         createStatus.textContent = `Creating ${kind === 'subagent' ? 'sub-agent' : 'agent'}…`;
-        const created = await Api.createSquadMember(kind, agentId, agentName, description);
+        const created = await Api.createSquadMember(kind, agentId, agentName, description, folder);
         if (agentTools !== null) {
           createStatus.textContent = 'Saving selected tools…';
           await Api.setAgentTools('prompt', agentId, agentTools, agentToolMode);
@@ -21905,6 +23300,7 @@ export function openTestSuiteRunner({
 ```javascript
 import { Api } from './api.js';
 import { offerInstallForRun, offerInstallBeforeRun, confirmReset } from './sandbox_ui.js';
+import { copyText, enableTabIndent, renderCodeLines } from './code_view.js';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -21914,7 +23310,7 @@ function esc(value) {
 
 export function renderTestingView(container, payload = null) {
   container.replaceChildren();
-  renderToolWorkbench(container, { toolPayload: payload?.type === 'tool' ? payload : null });
+  return renderToolWorkbench(container, { toolPayload: payload?.type === 'tool' ? payload : null });
 }
 
 // `internalModules`/`expectedParameters` come from the Tool Creation Wizard's Step 3/Step 2
@@ -22014,48 +23410,7 @@ export function renderToolWorkbench(container, {
         <span>Execution Output &amp; Result</span>
         <pre id="tw-output" class="tool-workbench-output" aria-live="polite">Run a test to see its result.</pre>
       </label>
-      <div class="tool-workbench-library">
-        <h4>Registered Tool Library</h4>
-        <p class="text-muted small">Tools listed here are registered from the five file-tool modules and <code>promoted_tools.py</code> in <code>tools/</code>.</p>
-        <div id="tw-library" class="text-muted small">Loading tools…</div>
-      </div>
       <p class="text-muted small">Promoted code is trusted application code and will run in the Novous backend when an agent invokes it.</p>
-      <dialog id="tw-tool-dialog" class="scratchpad-dialog tool-workbench-dialog" aria-labelledby="tw-tool-dialog-title">
-        <div class="scratchpad-dialog-head">
-          <div>
-            <h2 id="tw-tool-dialog-title">Tool</h2>
-            <p id="tw-tool-dialog-meta" class="text-muted small"></p>
-          </div>
-          <div class="root-management-actions">
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-copy">Copy</button>
-            <button type="button" class="btn btn-sm btn-primary" id="tw-tool-dialog-use">Add to Python Function Code</button>
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-close" aria-label="Close">Close</button>
-          </div>
-        </div>
-        <div class="code-editor">
-          <div class="code-editor-bar">
-            <span class="code-editor-file" id="tw-tool-dialog-file"></span>
-            <button type="button" class="btn btn-sm" id="tw-tool-dialog-edit">Edit code</button>
-            <button type="button" class="btn btn-sm btn-primary hidden" id="tw-tool-dialog-save-code">Save code</button>
-            <button type="button" class="btn btn-sm hidden" id="tw-tool-dialog-cancel-code">Cancel</button>
-          </div>
-          <div class="code-view" id="tw-tool-dialog-code" tabindex="0" aria-label="Tool function source"></div>
-          <textarea id="tw-tool-dialog-editor" class="tool-workbench-editor tool-dialog-editor hidden" spellcheck="false" aria-label="Edit tool function source"></textarea>
-        </div>
-        <p class="text-muted small">Built-in tools that rely on module-level imports or objects may fail on Direct Python Test, but Stage 2 (asking the LLM to use the tool) works for every tool. Built-in code is read-only; only the prompt description below can be changed for them.</p>
-        <section class="tool-prompt-pane" aria-labelledby="tw-tool-prompt-title">
-          <h3 id="tw-tool-prompt-title">Prompt description</h3>
-          <p class="text-muted small">This wording is added to agent prompts and to the function schema the LLM sees when the tool is attached. Keep the docstring in the code describing how the tool works; use this to say when and how an agent should call it. Leave it empty to use the docstring. If this tool is one half of a write/read pair, name the paired tool and require a read-back to verify the write before relying on it.</p>
-          <textarea id="tw-tool-prompt" class="form-input tool-prompt-input" rows="3" maxlength="2000" aria-label="Prompt description"></textarea>
-          <div class="text-muted small">Text injected into prompts</div>
-          <pre id="tw-tool-prompt-preview" class="tool-workbench-output"></pre>
-          <div class="tool-prompt-actions">
-            <button type="button" class="btn btn-sm" id="tw-tool-prompt-reset">Reset to docstring</button>
-            <button type="button" class="btn btn-sm btn-primary" id="tw-tool-prompt-save">Save prompt description</button>
-            <span id="tw-tool-dialog-msg" class="small" aria-live="polite"></span>
-          </div>
-        </section>
-      </dialog>
     </section>`);
 
   const codeField = container.querySelector('#tw-code');
@@ -22080,54 +23435,15 @@ export function renderToolWorkbench(container, {
   const status = container.querySelector('#tw-status');
   const timeoutSelect = container.querySelector('#tw-timeout');
   const timeoutSeconds = () => Number(timeoutSelect.value) || 5;
-  const library = container.querySelector('#tw-library');
 
   let lastPassed = null;
   let lastTestReport = null;
-  let libraryTools = [];
   let busy = false;
   const codeView = container.querySelector('#tw-code-view');
   const editButton = container.querySelector('#tw-edit-code');
 
-  const PY_KEYWORDS = new Set(['and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield', 'None', 'True', 'False']);
-  const PY_BUILTINS = new Set(['str', 'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'bytes', 'len', 'range', 'print', 'round', 'sum', 'min', 'max', 'abs', 'sorted', 'enumerate', 'zip', 'map', 'filter', 'isinstance', 'any', 'all', 'self', 'Any', 'Optional', 'List', 'Dict']);
-  const PY_TOKEN = /("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$))|(#[^\n]*)|((?:[rbfRBF]{1,2})?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?))|(@[A-Za-z_][\w.]*)|(\b\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?\b)|([A-Za-z_]\w*)/g;
-
-  function escapeHtml(text) {
-    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-  function highlightPython(source) {
-    let html = '';
-    let last = 0;
-    let previousWord = '';
-    for (const match of source.matchAll(PY_TOKEN)) {
-      html += escapeHtml(source.slice(last, match.index));
-      const [text, triple, comment, string, decorator, number, word] = match;
-      // Close and reopen the span at each newline so every line is self-contained.
-      const wrap = (cls) => text.split('\n')
-        .map(part => part ? `<span class="${cls}">${escapeHtml(part)}</span>` : '')
-        .join('\n');
-      if (triple || string) html += wrap('tok-str');
-      else if (comment) html += wrap('tok-com');
-      else if (decorator) html += wrap('tok-dec');
-      else if (number) html += wrap('tok-num');
-      else if (word && PY_KEYWORDS.has(word)) html += wrap('tok-kw');
-      else if (word && (previousWord === 'def' || previousWord === 'class')) html += wrap('tok-fn');
-      else if (word && PY_BUILTINS.has(word)) html += wrap('tok-bi');
-      else html += escapeHtml(text);
-      if (word) previousWord = word;
-      else if (!/^\s+$/.test(text)) previousWord = '';
-      last = match.index + text.length;
-    }
-    return html + escapeHtml(source.slice(last));
-  }
-
   const HARNESS_START = '# --- Novous test call';
-  function renderLines(source) {
-    return highlightPython(source).split('\n').map((line, index) =>
-      `<div class="code-line"><span class="code-ln">${index + 1}</span><span class="code-text">${line || ' '}</span></div>`
-    ).join('');
-  }
+  const renderLines = renderCodeLines;
   function renderCodeView() {
     const source = codeField.value.replace(/\r\n?/g, '\n');
     codeView.innerHTML = source
@@ -22174,185 +23490,8 @@ export function renderToolWorkbench(container, {
     window.open('/codebuilder', '_blank');
   });
 
-  async function copyText(text, button) {
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = 'Copied!';
-    } catch (_) {
-      const scratch = document.createElement('textarea');
-      scratch.value = text;
-      scratch.style.position = 'fixed';
-      scratch.style.opacity = '0';
-      (button.closest('dialog') || document.body).appendChild(scratch);
-      scratch.select();
-      const ok = document.execCommand('copy');
-      scratch.remove();
-      button.textContent = ok ? 'Copied!' : 'Copy failed';
-    }
-    setTimeout(() => { button.textContent = 'Copy'; }, 1500);
-  }
   container.querySelector('#tw-copy-code').addEventListener('click', event =>
     copyText(codeField.value, event.currentTarget));
-
-  const toolDialog = container.querySelector('#tw-tool-dialog');
-  let viewedTool = null;
-  let viewedDetails = null;
-  const dialogEditButton = container.querySelector('#tw-tool-dialog-edit');
-  const dialogSaveCodeButton = container.querySelector('#tw-tool-dialog-save-code');
-  const dialogCancelCodeButton = container.querySelector('#tw-tool-dialog-cancel-code');
-  const dialogCodeView = container.querySelector('#tw-tool-dialog-code');
-  const dialogEditor = container.querySelector('#tw-tool-dialog-editor');
-  const toolPromptField = container.querySelector('#tw-tool-prompt');
-  const promptPreview = container.querySelector('#tw-tool-prompt-preview');
-  const dialogMessage = container.querySelector('#tw-tool-dialog-msg');
-  enableTabIndent(dialogEditor);
-
-  function setDialogMessage(text, cls = 'text-muted small') {
-    dialogMessage.textContent = text;
-    dialogMessage.className = cls;
-  }
-  function previewPrompt(text) {
-    const details = viewedDetails;
-    if (!details) return;
-    const wording = text.trim().replace(/\s+/g, ' ') || details.docstring;
-    const parts = [`### ${details.name}`];
-    if (wording) parts.push(wording);
-    if (details.parameters && details.parameters.length > 0) {
-      parts.push('', 'Parameters:');
-      for (const p of details.parameters) {
-        const label = p.required ? `${p.name} (required)` : p.name;
-        let desc = p.description || '';
-        if (!p.required && p.default && desc && !desc.includes(`Default ${p.default}`)) {
-          desc += ` Default ${p.default}.`;
-        }
-        parts.push(desc ? `- ${label}: ${desc}` : `- ${label}`);
-      }
-    }
-    promptPreview.textContent = parts.join('\n');
-  }
-  function setCodeEditing(editing) {
-    dialogEditor.classList.toggle('hidden', !editing);
-    dialogCodeView.classList.toggle('hidden', editing);
-    dialogEditButton.classList.toggle('hidden', editing);
-    dialogSaveCodeButton.classList.toggle('hidden', !editing);
-    dialogCancelCodeButton.classList.toggle('hidden', !editing);
-  }
-  async function openToolDialog(name) {
-    try {
-      const [tool, details] = await Promise.all([
-        Api.getWorkbenchTool(name),
-        Api.getToolDetails(name),
-      ]);
-      viewedTool = tool;
-      viewedDetails = details;
-      container.querySelector('#tw-tool-dialog-title').textContent = details.name;
-      container.querySelector('#tw-tool-dialog-meta').textContent =
-        `${details.path} · ${details.name}${details.signature}${details.custom ? '' : ' · built in'}`;
-      container.querySelector('#tw-tool-dialog-file').textContent = details.path;
-      dialogCodeView.innerHTML = renderLines(details.source.replace(/\r\n?/g, '\n'));
-      dialogEditor.value = details.source;
-      setCodeEditing(false);
-      dialogEditButton.disabled = !details.custom;
-      dialogEditButton.title = details.custom ? '' : 'Built-in tools are read-only';
-      toolPromptField.value = details.prompt_description;
-      previewPrompt(details.prompt_description);
-      setDialogMessage('');
-      toolDialog.showModal();
-    } catch (err) {
-      status.textContent = `Could not open tool: ${err.message}`;
-      status.className = 'text-danger small';
-    }
-  }
-  async function saveToolCode() {
-    const name = viewedDetails.name;
-    dialogSaveCodeButton.disabled = true;
-    try {
-      await Api.updateTool(name, dialogEditor.value);
-      [viewedTool, viewedDetails] = await Promise.all([
-        Api.getWorkbenchTool(name),
-        Api.getToolDetails(name),
-      ]);
-      dialogCodeView.innerHTML = renderLines(viewedDetails.source.replace(/\r\n?/g, '\n'));
-      dialogEditor.value = viewedDetails.source;
-      container.querySelector('#tw-tool-dialog-meta').textContent =
-        `${viewedDetails.path} · ${viewedDetails.name}${viewedDetails.signature}`;
-      setCodeEditing(false);
-      setDialogMessage(`Saved ${name} to ${viewedDetails.path}.`, 'text-success small');
-      await loadToolLibrary();
-      container.dispatchEvent(new CustomEvent('novous:tool-promoted', {
-        bubbles: true, detail: { name }
-      }));
-    } catch (err) {
-      setDialogMessage(`Could not save code: ${err.message}`, 'text-danger small');
-    } finally {
-      dialogSaveCodeButton.disabled = false;
-    }
-  }
-  async function savePromptDescription(text) {
-    const name = viewedDetails.name;
-    try {
-      const saved = await Api.saveToolPrompt(name, text);
-      viewedDetails.prompt_description = saved.prompt_description;
-      toolPromptField.value = saved.prompt_description;
-      previewPrompt(saved.prompt_description);
-      const count = saved.refreshed_agents.length;
-      setDialogMessage(
-        `Saved. Updated ${count} agent prompt${count === 1 ? '' : 's'} that use ${name}.`,
-        'text-success small'
-      );
-    } catch (err) {
-      setDialogMessage(`Could not save prompt description: ${err.message}`, 'text-danger small');
-    }
-  }
-  dialogEditButton.addEventListener('click', () => {
-    dialogEditor.value = viewedDetails.source;
-    setCodeEditing(true);
-    dialogEditor.focus();
-  });
-  dialogCancelCodeButton.addEventListener('click', () => {
-    dialogEditor.value = viewedDetails.source;
-    setCodeEditing(false);
-    setDialogMessage('');
-  });
-  dialogSaveCodeButton.addEventListener('click', saveToolCode);
-  toolPromptField.addEventListener('input', () => previewPrompt(toolPromptField.value));
-  container.querySelector('#tw-tool-prompt-save').addEventListener('click', () => savePromptDescription(toolPromptField.value));
-  container.querySelector('#tw-tool-prompt-reset').addEventListener('click', () => {
-    toolPromptField.value = '';
-    savePromptDescription('');
-  });
-  function useTool(tool) {
-    if (codeField.value.trim() && !confirm(`Replace the current Python Function Code with ${tool.name}?`)) {
-      return false;
-    }
-    setCode(tool.test_source ?? tool.source);
-    lastPassed = null;
-    updatePromotion();
-    status.textContent = `Loaded ${tool.name} from ${tool.path}. Next: write a request in Stage 2.`;
-    status.className = 'text-muted small';
-    return true;
-  }
-  container.querySelector('#tw-tool-dialog-copy').addEventListener('click', event => {
-    if (viewedTool) copyText(viewedTool.source, event.currentTarget);
-  });
-  container.querySelector('#tw-tool-dialog-use').addEventListener('click', () => {
-    if (!viewedTool || !useTool(viewedTool)) return;
-    toolDialog.close();
-    promptField.scrollIntoView({ block: 'center' });
-    promptField.focus();
-  });
-  container.querySelector('#tw-tool-dialog-close').addEventListener('click', () => toolDialog.close());
-  function enableTabIndent(field) {
-    field.addEventListener('keydown', event => {
-      if (event.key !== 'Tab') return;
-      event.preventDefault();
-      const start = field.selectionStart;
-      const end = field.selectionEnd;
-      field.value = field.value.slice(0, start) + '    ' + field.value.slice(end);
-      field.selectionStart = field.selectionEnd = start + 4;
-      field.dispatchEvent(new Event('input'));
-    });
-  }
 
   function createTestReport(result, context = {}) {
     return {
@@ -22656,27 +23795,6 @@ export function renderToolWorkbench(container, {
     }
   }
 
-  async function loadToolLibrary() {
-    try {
-      const data = await Api.getToolLibrary();
-      const tools = libraryTools = data.tools || [];
-      library.innerHTML = tools.length
-        ? tools.map(tool => `
-          <div class="tool-workbench-library-item">
-            <code>${esc(tool.name)}</code>
-            <span>${esc(tool.signature)}</span>
-            <button type="button" class="btn btn-sm" data-tool-view="${esc(tool.name)}">${tool.custom ? 'Edit' : 'View'}</button>
-            ${tool.custom ? `
-              <button type="button" class="btn btn-sm" data-tool-load="${esc(tool.name)}">Load</button>
-              <button type="button" class="btn btn-sm" data-tool-delete="${esc(tool.name)}">Remove</button>
-            ` : ''}
-          </div>`).join('')
-        : 'No tools registered.';
-    } catch (err) {
-      library.textContent = `Could not load tools: ${err.message}`;
-    }
-  }
-
   async function runTest(useLlm) {
     let functionInput;
     if (!useLlm) {
@@ -22824,33 +23942,6 @@ export function renderToolWorkbench(container, {
     }
   });
   container.querySelector('#tw-refresh-models').addEventListener('click', loadModels);
-  library.addEventListener('click', async event => {
-    const viewButton = event.target.closest('[data-tool-view]');
-    const loadButton = event.target.closest('[data-tool-load]');
-    const deleteButton = event.target.closest('[data-tool-delete]');
-    if (viewButton) await openToolDialog(viewButton.dataset.toolView);
-    if (loadButton) {
-      try {
-        useTool(await Api.getWorkbenchTool(loadButton.dataset.toolLoad));
-      } catch (err) {
-        status.textContent = `Could not load tool: ${err.message}`;
-        status.className = 'text-danger small';
-      }
-    }
-    if (deleteButton && confirm(
-      `Remove ${deleteButton.dataset.toolDelete} from the tool library? Existing agent sessions may keep the loaded function until reset.`
-    )) {
-      try {
-        const deleted = await Api.deleteWorkbenchTool(deleteButton.dataset.toolDelete);
-        await loadToolLibrary();
-        status.textContent = `Removed ${deleted.name} from ${deleted.path}`;
-        status.className = 'text-success small';
-      } catch (err) {
-        status.textContent = `Could not remove tool: ${err.message}`;
-        status.className = 'text-danger small';
-      }
-    }
-  });
   enableTabIndent(codeField);
   enableTabIndent(inputField);
   codeField.addEventListener('input', () => {
@@ -22899,7 +23990,6 @@ export function renderToolWorkbench(container, {
       }
       status.className = 'text-success small';
       lastPassed = null;
-      await loadToolLibrary();
       container.dispatchEvent(new CustomEvent('novous:tool-promoted', {
         bubbles: true, detail: { name: result.promoted.name }
       }));
@@ -22954,19 +24044,32 @@ export function renderToolWorkbench(container, {
       modelSelect.value = initialModel;
     }
   });
-  loadToolLibrary();
-
   if (toolPayload) {
     setCode(toolPayload.source);
-    inputField.value = toolPayload.input;
-    promptField.value = toolPayload.prompt;
+    inputField.value = toolPayload.input ?? '';
+    promptField.value = toolPayload.prompt ?? '';
     status.textContent = `Loaded ${toolPayload.name} from ${toolPayload.path} for testing`;
     container.querySelector('.tool-workbench').scrollIntoView({ block: 'start' });
   } else if (initialCode) {
     setCode(initialCode);
   }
 
-  return { getCode: () => codeField.value };
+  /** Load a registered tool's code (from Api.getWorkbenchTool) into Stage 1. */
+  function loadTool(tool) {
+    if (codeField.value.trim() && !confirm(`Replace the current Python Function Code with ${tool.name}?`)) {
+      return false;
+    }
+    setCode(tool.test_source ?? tool.source);
+    lastPassed = null;
+    updatePromotion();
+    status.textContent = `Loaded ${tool.name} from ${tool.path}. Next: write a request in Stage 2.`;
+    status.className = 'text-muted small';
+    container.querySelector('.tool-workbench').scrollIntoView({ block: 'start' });
+    promptField.focus({ preventScroll: true });
+    return true;
+  }
+
+  return { getCode: () => codeField.value, loadTool };
 }
 
 ```
@@ -23017,6 +24120,189 @@ export function toolOptionGroups(tools) {
     `<optgroup label="${esc(label)}">${items.map(tool =>
       `<option value="${esc(tool.name)}" title="${esc(Array.isArray(tool.description) ? tool.description.join(' ') : tool.description || '')}">${esc(tool.name)} · ${esc(tool.provider || 'Other')}</option>`
     ).join('')}</optgroup>`).join('');
+}
+
+```
+
+### frontend/static/js/tool_dialog.js
+
+```javascript
+/**
+ * Tool dialog: view a registered tool's source, edit custom tool code, and change the
+ * prompt description agents see. Opened from the Inventory's tool catalog.
+ */
+import { Api } from './api.js';
+import { copyText, enableTabIndent, renderCodeLines } from './code_view.js';
+
+let dialog = null;
+let state = { tool: null, details: null, options: {} };
+
+function el(id) {
+  return dialog.querySelector(`#${id}`);
+}
+
+function setMessage(text, cls = 'text-muted small') {
+  el('tool-dialog-msg').textContent = text;
+  el('tool-dialog-msg').className = cls;
+}
+
+function previewPrompt(text) {
+  const details = state.details;
+  if (!details) return;
+  const wording = text.trim().replace(/\s+/g, ' ') || details.docstring;
+  const parts = [`### ${details.name}`];
+  if (wording) parts.push(wording);
+  if (details.parameters && details.parameters.length > 0) {
+    parts.push('', 'Parameters:');
+    for (const p of details.parameters) {
+      const label = p.required ? `${p.name} (required)` : p.name;
+      let desc = p.description || '';
+      if (!p.required && p.default && desc && !desc.includes(`Default ${p.default}`)) {
+        desc += ` Default ${p.default}.`;
+      }
+      parts.push(desc ? `- ${label}: ${desc}` : `- ${label}`);
+    }
+  }
+  el('tool-dialog-prompt-preview').textContent = parts.join('\n');
+}
+
+function setCodeEditing(editing) {
+  el('tool-dialog-editor').classList.toggle('hidden', !editing);
+  el('tool-dialog-code').classList.toggle('hidden', editing);
+  el('tool-dialog-edit').classList.toggle('hidden', editing);
+  el('tool-dialog-save-code').classList.toggle('hidden', !editing);
+  el('tool-dialog-cancel-code').classList.toggle('hidden', !editing);
+}
+
+function showDetails(details) {
+  el('tool-dialog-title').textContent = details.name;
+  el('tool-dialog-meta').textContent =
+    `${details.path} · ${details.name}${details.signature}${details.custom ? '' : ' · built in'}`;
+  el('tool-dialog-file').textContent = details.path;
+  el('tool-dialog-code').innerHTML = renderCodeLines(details.source.replace(/\r\n?/g, '\n'));
+  el('tool-dialog-editor').value = details.source;
+}
+
+async function saveCode() {
+  const name = state.details.name;
+  const button = el('tool-dialog-save-code');
+  button.disabled = true;
+  try {
+    await Api.updateTool(name, el('tool-dialog-editor').value);
+    [state.tool, state.details] = await Promise.all([Api.getWorkbenchTool(name), Api.getToolDetails(name)]);
+    showDetails(state.details);
+    setCodeEditing(false);
+    setMessage(`Saved ${name} to ${state.details.path}.`, 'text-success small');
+    state.options.onChanged?.(name);
+  } catch (err) {
+    setMessage(`Could not save code: ${err.message}`, 'text-danger small');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function savePrompt(text) {
+  const name = state.details.name;
+  try {
+    const saved = await Api.saveToolPrompt(name, text);
+    state.details.prompt_description = saved.prompt_description;
+    el('tool-dialog-prompt').value = saved.prompt_description;
+    previewPrompt(saved.prompt_description);
+    const count = saved.refreshed_agents.length;
+    setMessage(`Saved. Updated ${count} agent prompt${count === 1 ? '' : 's'} that use ${name}.`, 'text-success small');
+  } catch (err) {
+    setMessage(`Could not save prompt description: ${err.message}`, 'text-danger small');
+  }
+}
+
+function build() {
+  dialog = document.createElement('dialog');
+  dialog.className = 'scratchpad-dialog tool-workbench-dialog';
+  dialog.setAttribute('aria-labelledby', 'tool-dialog-title');
+  dialog.innerHTML = `
+    <div class="scratchpad-dialog-head">
+      <div>
+        <h2 id="tool-dialog-title">Tool</h2>
+        <p id="tool-dialog-meta" class="text-muted small"></p>
+      </div>
+      <div class="root-management-actions">
+        <button type="button" class="btn btn-sm" id="tool-dialog-copy">Copy</button>
+        <button type="button" class="btn btn-sm btn-primary" id="tool-dialog-use">Test in Workbench</button>
+        <button type="button" class="btn btn-sm" id="tool-dialog-close" aria-label="Close">Close</button>
+      </div>
+    </div>
+    <div class="code-editor">
+      <div class="code-editor-bar">
+        <span class="code-editor-file" id="tool-dialog-file"></span>
+        <button type="button" class="btn btn-sm" id="tool-dialog-edit">Edit code</button>
+        <button type="button" class="btn btn-sm btn-primary hidden" id="tool-dialog-save-code">Save code</button>
+        <button type="button" class="btn btn-sm hidden" id="tool-dialog-cancel-code">Cancel</button>
+      </div>
+      <div class="code-view" id="tool-dialog-code" tabindex="0" aria-label="Tool function source"></div>
+      <textarea id="tool-dialog-editor" class="tool-workbench-editor tool-dialog-editor hidden" spellcheck="false" aria-label="Edit tool function source"></textarea>
+    </div>
+    <p class="text-muted small">Built-in tools that rely on module-level imports or objects may fail on Direct Python Test, but asking the LLM to use the tool works for every tool. Built-in code is read-only; only the prompt description below can be changed for them.</p>
+    <section class="tool-prompt-pane" aria-labelledby="tool-dialog-prompt-title">
+      <h3 id="tool-dialog-prompt-title">Prompt description</h3>
+      <p class="text-muted small">This wording is added to agent prompts and to the function schema the LLM sees when the tool is attached. Keep the docstring in the code describing how the tool works; use this to say when and how an agent should call it. Leave it empty to use the docstring. If this tool is one half of a write/read pair, name the paired tool and require a read-back to verify the write before relying on it.</p>
+      <textarea id="tool-dialog-prompt" class="form-input tool-prompt-input" rows="3" maxlength="2000" aria-label="Prompt description"></textarea>
+      <div class="text-muted small">Text injected into prompts</div>
+      <pre id="tool-dialog-prompt-preview" class="tool-workbench-output"></pre>
+      <div class="tool-prompt-actions">
+        <button type="button" class="btn btn-sm" id="tool-dialog-prompt-reset">Reset to docstring</button>
+        <button type="button" class="btn btn-sm btn-primary" id="tool-dialog-prompt-save">Save prompt description</button>
+        <span id="tool-dialog-msg" class="small" aria-live="polite"></span>
+      </div>
+    </section>`;
+  document.body.appendChild(dialog);
+  enableTabIndent(el('tool-dialog-editor'));
+
+  el('tool-dialog-edit').addEventListener('click', () => {
+    el('tool-dialog-editor').value = state.details.source;
+    setCodeEditing(true);
+    el('tool-dialog-editor').focus();
+  });
+  el('tool-dialog-cancel-code').addEventListener('click', () => {
+    el('tool-dialog-editor').value = state.details.source;
+    setCodeEditing(false);
+    setMessage('');
+  });
+  el('tool-dialog-save-code').addEventListener('click', saveCode);
+  el('tool-dialog-prompt').addEventListener('input', event => previewPrompt(event.target.value));
+  el('tool-dialog-prompt-save').addEventListener('click', () => savePrompt(el('tool-dialog-prompt').value));
+  el('tool-dialog-prompt-reset').addEventListener('click', () => {
+    el('tool-dialog-prompt').value = '';
+    savePrompt('');
+  });
+  el('tool-dialog-copy').addEventListener('click', event => {
+    if (state.tool) copyText(state.tool.source, event.currentTarget);
+  });
+  el('tool-dialog-use').addEventListener('click', () => {
+    const name = state.details?.name;
+    dialog.close();
+    if (name) state.options.onUse?.(name);
+  });
+  el('tool-dialog-close').addEventListener('click', () => dialog.close());
+}
+
+/**
+ * Open the dialog for a registered tool.
+ * options.onChanged(name): custom tool code was saved.
+ * options.onUse(name): "Test in Workbench" was clicked (the button is hidden without it).
+ */
+export async function openToolDialog(name, options = {}) {
+  if (!dialog) build();
+  const [tool, details] = await Promise.all([Api.getWorkbenchTool(name), Api.getToolDetails(name)]);
+  state = { tool, details, options };
+  showDetails(details);
+  setCodeEditing(false);
+  el('tool-dialog-edit').disabled = !details.custom;
+  el('tool-dialog-edit').title = details.custom ? '' : 'Built-in tools are read-only';
+  el('tool-dialog-use').hidden = !options.onUse;
+  el('tool-dialog-prompt').value = details.prompt_description;
+  previewPrompt(details.prompt_description);
+  setMessage('');
+  dialog.showModal();
 }
 
 ```
@@ -26255,6 +27541,7 @@ import { esc, navigate, openInEditor } from '../shell.js';
 import { renderAgentLibrary } from '../views/agent_library.js';
 import { openSquadMap } from './squad_map.js';
 import { toolOptionGroups } from '../tool_categories.js';
+import { chooseLibraryFolder } from '../folder_picker.js';
 
 let kindFilter = 'all';
 let search = '';
@@ -26281,7 +27568,7 @@ export function renderAgentsView(container) {
       <form class="card sq-create-card hidden" data-role="create">
         <div class="sq-segmented" role="radiogroup" aria-label="Agent kind">
           <label><input type="radio" name="kind" value="agent" checked> Primary agent <span class="text-muted small">library/*.md</span></label>
-          <label><input type="radio" name="kind" value="subagent"> Sub-agent <span class="text-muted small">subAgentLibrary/*.yaml</span></label>
+          <label><input type="radio" name="kind" value="subagent"> Sub-agent <span class="text-muted small">library/**/*.yaml</span></label>
         </div>
         <div class="form-row mt-2">
           <input class="form-input" name="agent_id" placeholder="id (e.g. reviewer)" maxlength="64" required>
@@ -26499,7 +27786,10 @@ export function renderAgentsView(container) {
     createError.classList.add('hidden');
     try {
       const id = String(data.get('agent_id')).trim();
-      await Api.createSquadMember(data.get('kind'), id, String(data.get('name')).trim() || id, String(data.get('description')).trim());
+      const folder = await chooseLibraryFolder({ what: `${id}${data.get('kind') === 'subagent' ? '.yaml' : '.md'}` });
+      if (folder === null) return;
+      await Api.createSquadMember(data.get('kind'), id, String(data.get('name')).trim() || id,
+        String(data.get('description')).trim(), folder);
       createForm.reset();
       createForm.classList.add('hidden');
       await load();
@@ -26625,6 +27915,7 @@ import { Api } from '../api.js';
 import { esc, navigate } from '../shell.js';
 import { renderArchitectCanvas } from './architect_canvas.js';
 import { toolOptionGroups } from '../tool_categories.js';
+import { chooseLibraryFolder, folderSegment } from '../folder_picker.js';
 
 const STEPS = ['Basics', 'Lead agent', 'Members', 'Tools', 'Review'];
 const LEAD_HANDOFF = 'read_squad_scratchpad';
@@ -26640,8 +27931,53 @@ function sameList(a = [], b = []) {
  */
 export function renderBuilder(host, { overview, initial = null, onSaved, onCancel }) {
   let agents = overview.agents || [];
+  let sources = overview.sources || [];
+  let sourceFilter = 'all';
   const toolCatalog = overview.tools || [];
   const byId = () => Object.fromEntries(agents.map(agent => [agent.id, agent]));
+
+  // --- Library sources: agents grouped by the folder they load from -------------------
+  const sourceOf = agent => agent.source || 'library';
+  const sourceName = path => sources.find(source => source.path === path)?.name || path;
+
+  function sourceBadge(agent) {
+    return agent.external ? `<span class="badge badge-accent sq-source-badge">${esc(sourceName(sourceOf(agent)))}</span>` : '';
+  }
+
+  /** Filter + "manage" controls for the agents a step offers. */
+  function sourceToolbar(list) {
+    const present = sources.filter(source => list.some(agent => sourceOf(agent) === source.path));
+    return `
+      <div class="sq-source-toolbar">
+        <label class="small">Library source
+          <select class="form-select" name="source-filter" aria-label="Filter by library source">
+            <option value="all">All sources (${list.length})</option>
+            ${present.map(source => {
+              const count = list.filter(agent => sourceOf(agent) === source.path).length;
+              return `<option value="${esc(source.path)}" ${sourceFilter === source.path ? 'selected' : ''}>${esc(source.name)} (${count})</option>`;
+            }).join('')}
+          </select>
+        </label>
+        <a class="btn btn-sm" href="/inventory?section=sources" target="_blank" rel="noopener"
+           title="Add or remove library sources in a new tab">Manage library sources</a>
+        <button type="button" class="btn btn-sm" data-act="refresh-agents"
+                title="Reload agents after adding a source">Refresh</button>
+      </div>`;
+  }
+
+  /** Choice cards grouped under each source heading (built-in folders first). */
+  function groupedChoices(list, card) {
+    const shown = sourceFilter === 'all' ? list : list.filter(agent => sourceOf(agent) === sourceFilter);
+    const order = [...sources.map(source => source.path)];
+    shown.forEach(agent => { if (!order.includes(sourceOf(agent))) order.push(sourceOf(agent)); });
+    const groups = order
+      .map(path => [path, shown.filter(agent => sourceOf(agent) === path)])
+      .filter(([, items]) => items.length);
+    if (!groups.length) return '<p class="text-muted small">None available from this source.</p>';
+    return groups.map(([path, items]) => `
+      <h4 class="sq-group-title">${esc(sourceName(path))} <span class="text-muted small">(${items.length})</span></h4>
+      <div class="sq-choice-grid">${items.map(card).join('')}</div>`).join('');
+  }
 
   const draft = {
     squad_id: initial?.squad_id || null,
@@ -26724,34 +28060,35 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
       return `
         <p class="text-muted small">The lead produces the final answer after sub-agents complete.
           <strong>Optional:</strong> skip if the last member already produces the final output.</p>
+        ${sourceToolbar(primaries)}
         <div class="sq-choice-grid">
           <label class="sq-choice ${!draft.lead ? 'is-selected' : ''}">
             <input type="radio" name="lead" value="" ${!draft.lead ? 'checked' : ''}>
             <strong>No lead</strong>
             <span class="text-muted small">The last member's output becomes the final answer (no synthesis step).</span>
           </label>
-          ${primaries.map(agent => `
+        </div>
+        ${groupedChoices(primaries, agent => `
             <label class="sq-choice ${draft.lead === agent.id ? 'is-selected' : ''}">
               <input type="radio" name="lead" value="${esc(agent.id)}" ${draft.lead === agent.id ? 'checked' : ''}>
               <strong>${esc(agent.name)}</strong>
               <span class="text-muted small">${esc(agent.description || agent.id)}</span>
-              <span class="sq-chip-row">${(agent.tools || []).slice(0, 4).map(t => `<span class="sq-chip">${esc(t)}</span>`).join('')}</span>
-            </label>`).join('')}
-        </div>
+              <span class="sq-chip-row">${sourceBadge(agent)}${(agent.tools || []).slice(0, 4).map(t => `<span class="sq-chip">${esc(t)}</span>`).join('')}</span>
+            </label>`)}
         ${createMemberForm('agent', true)}`;
     }
     if (step === 2) {
       const candidates = agents.filter(agent => (!draft.lead || agent.id !== draft.lead) && agent.kind === 'subagent');
       const group = `
-        <h4 class="sq-group-title">Sub-agents <span class="text-muted small">run one at a time and hand their result to the next step</span></h4>
-        <div class="sq-choice-grid">
-          ${candidates.map(agent => `
+        <p class="text-muted small"><strong>Sub-agents</strong> run one at a time and hand their result to the next step.</p>
+        ${sourceToolbar(candidates)}
+        ${candidates.length ? groupedChoices(candidates, agent => `
             <label class="sq-choice ${draft.members.includes(agent.id) ? 'is-selected' : ''}">
               <input type="checkbox" name="member" value="${esc(agent.id)}" ${draft.members.includes(agent.id) ? 'checked' : ''}>
               <strong>${esc(agent.name)}</strong>
               <span class="text-muted small">${esc(agent.description || agent.id)}</span>
-            </label>`).join('') || '<p class="text-muted small">None available.</p>'}
-        </div>`;
+              ${agent.external ? `<span class="sq-chip-row">${sourceBadge(agent)}</span>` : ''}
+            </label>`) : '<p class="text-muted small">None available.</p>'}`;
       return `
         <div class="sq-two-col">
           <div>
@@ -26822,7 +28159,7 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
         <summary>Create a new ${allowPrimary ? 'lead agent or sub-agent' : 'sub-agent'}</summary>
         <div class="form-row mt-2">
           <select class="form-select" data-new="kind" aria-label="Kind">
-            <option value="subagent" ${defaultKind === 'subagent' ? 'selected' : ''}>Sub-agent (subAgentLibrary/*.yaml)</option>
+            <option value="subagent" ${defaultKind === 'subagent' ? 'selected' : ''}>Sub-agent (.yaml)</option>
             ${allowPrimary ? `<option value="agent" ${defaultKind === 'agent' ? 'selected' : ''}>Primary agent (library/*.md)</option>` : ''}
           </select>
           <input class="form-input" data-new="id" placeholder="id (e.g. summarizer)" maxlength="64">
@@ -26889,6 +28226,9 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
         ? [...draft.members, target.value]
         : draft.members.filter(id => id !== target.value);
       render();
+    } else if (target.name === 'source-filter') {
+      sourceFilter = target.value;
+      render();
     } else if (target.dataset.addTool && target.value) {
       setTools(target.dataset.addTool, [...toolsFor(target.dataset.addTool), target.value]);
     }
@@ -26922,13 +28262,36 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
     else if (act === 'back') { step -= 1; render(); }
     else if (act === 'next' && canAdvance()) { step += 1; render(); }
     else if (act === 'build-tool') navigate('tools');
+    else if (act === 'refresh-agents') {
+      button.disabled = true;
+      try {
+        const fresh = await Api.getSquadsOverview();
+        agents = fresh.agents || agents;
+        sources = fresh.sources || sources;
+        if (sourceFilter !== 'all' && !sources.some(source => source.path === sourceFilter)) sourceFilter = 'all';
+        render();
+      } catch (err) {
+        showError(err.message);
+        button.disabled = false;
+      }
+    }
     else if (act === 'create-member') {
       const form = button.closest('.sq-create');
       const value = key => form.querySelector(`[data-new="${key}"]`).value.trim();
+      // New members are suggested into this squad's own folder: library/squads/<squad>/.
+      const squadFolder = folderSegment(draft.squad_id || draft.name);
+      const folder = await chooseLibraryFolder({
+        suggested: squadFolder ? `squads/${squadFolder}` : '',
+        what: `${value('id') || 'the new member'}${value('kind') === 'subagent' ? '.yaml' : '.md'}`,
+      });
+      if (folder === null) return;
       button.disabled = true;
       try {
-        const created = await Api.createSquadMember(value('kind'), value('id'), value('name') || value('id'), value('description'));
-        agents = (await Api.getSquadsOverview()).agents || agents;
+        const created = await Api.createSquadMember(value('kind'), value('id'), value('name') || value('id'),
+          value('description'), folder);
+        const fresh = await Api.getSquadsOverview();
+        agents = fresh.agents || agents;
+        sources = fresh.sources || sources;
         if (step === 1 && created.kind === 'agent') draft.lead = created.id;
         else if (created.kind === 'subagent' && created.id !== draft.lead && !draft.members.includes(created.id)) {
           draft.members.push(created.id);
@@ -28171,14 +29534,14 @@ export function renderSquadsView(container, payload = null) {
 
 ```javascript
 /**
- * Tools section: the tool catalog with who uses each tool, attaching tools to agents, and
- * the Tool Workbench (generate → test → promote) for building new ones.
+ * Tools section: build new tools (guided wizard, drafts, Tool Workbench: generate → test →
+ * promote). The tool catalog and registered tool library live in the Inventory.
+ * payload.tool (a tool name) loads that registered tool into the Workbench for testing.
  */
 import { Api } from '../api.js';
-import { esc } from '../shell.js';
+import { esc, navigate } from '../shell.js';
 import { renderTestingView } from '../testing.js';
 import { renderToolWizard } from '../tool_wizard.js';
-import { groupTools, toolCategory } from '../tool_categories.js';
 
 export function renderToolsView(container, payload = null) {
   let attachTo = payload?.attachTo || '';
@@ -28186,19 +29549,14 @@ export function renderToolsView(container, payload = null) {
     <div class="sq-page">
       <header class="sq-page-head">
         <div>
-          <h2>Tools &amp; Library Hub</h2>
-          <p class="text-muted">Give agents the abilities they need. Start the guided wizard to build a new tool, or work directly in the Workbench below.</p>
+          <h2>Tool Builder</h2>
+          <p class="text-muted">Give agents the abilities they need. Start the guided wizard to build a new tool, or work directly in the Workbench below.
+            Browse, edit and attach existing tools in the <a href="#" data-act="open-inventory">Inventory</a>.</p>
         </div>
+        <button type="button" class="btn" data-act="open-inventory">Tool catalog &amp; library</button>
       </header>
       <div class="sq-msg sq-msg-ok hidden" data-role="promoted" role="status"></div>
-      <section class="card">
-        <div class="card-head">
-          <h3>Tool catalog</h3>
-          <input class="form-input sq-search" type="search" placeholder="Filter tools" aria-label="Filter tools">
-        </div>
-        <p class="small text-danger hidden" data-role="error" role="alert"></p>
-        <div class="sq-tool-catalog" data-role="catalog"><p class="text-muted small">Loading tools…</p></div>
-      </section>
+      <p class="small text-danger hidden" data-role="error" role="alert"></p>
       <section class="card" data-role="drafts-card">
         <div class="card-head">
           <h3>Unpromoted drafts</h3>
@@ -28210,55 +29568,20 @@ export function renderToolsView(container, payload = null) {
       <div data-role="workbench"></div>
     </div>`;
 
-  const catalog = container.querySelector('[data-role="catalog"]');
   const errorBox = container.querySelector('[data-role="error"]');
   const promoted = container.querySelector('[data-role="promoted"]');
   const draftsBox = container.querySelector('[data-role="drafts"]');
   const wizardHost = container.querySelector('[data-role="wizard-host"]');
   const sections = [...container.querySelectorAll('.sq-page > section'), container.querySelector('[data-role="workbench"]')];
   let overview = { agents: [], tools: [] };
-  let filter = '';
 
   const agentOptions = (exclude = []) => overview.agents
     .filter(agent => !exclude.includes(agent.id))
     .map(agent => `<option value="${esc(agent.id)}" ${agent.id === attachTo ? 'selected' : ''}>${esc(agent.name)} (${agent.kind === 'agent' ? 'primary' : 'sub-agent'})</option>`)
     .join('');
 
-  function render() {
-    const term = filter.toLowerCase();
-    const tools = overview.tools.filter(tool =>
-      !term || `${tool.name} ${tool.provider} ${tool.description} ${toolCategory(tool)}`.toLowerCase().includes(term));
-    catalog.innerHTML = groupTools(tools).map(([category, items]) => `
-      <section class="sq-tool-category" aria-label="${esc(category)}">
-      <h4>${esc(category)} <span class="text-muted small">(${items.length})</span></h4>
-      ${items.map(tool => {
-      const users = overview.agents.filter(agent => agent.tools.includes(tool.name));
-      const description = Array.isArray(tool.description) ? tool.description.join(' ') : (tool.description || '');
-      return `
-        <div class="sq-tool-item" data-tool="${esc(tool.name)}">
-          <div>
-            <strong>${esc(tool.name)}</strong> <span class="badge">${esc(tool.provider)}</span>
-            ${tool.custom ? '<span class="badge badge-accent">custom</span>' : ''}
-            <p class="text-muted small">${esc(description.split('\n')[0] || 'No description.')}</p>
-            <code class="small">${esc(tool.signature)}</code>
-          </div>
-          <div class="sq-tool-users">
-            <span class="small text-muted">${users.length ? `Used by ${users.map(u => esc(u.name)).join(', ')}` : 'Not used by any agent'}</span>
-            <span class="sq-tool-add">
-              <select class="form-select" aria-label="Agent to attach ${esc(tool.name)} to">
-                <option value="">Attach to…</option>${agentOptions(users.map(u => u.id))}
-              </select>
-              <button type="button" class="btn btn-sm" data-attach>Attach</button>
-            </span>
-          </div>
-        </div>`;
-      }).join('')}
-      </section>`).join('') || '<p class="text-muted small">No tools match.</p>';
-  }
-
   async function load() {
     overview = await Api.getSquadsOverview();
-    render();
   }
 
   async function attach(agentId, tool) {
@@ -28309,10 +29632,11 @@ export function renderToolsView(container, payload = null) {
     });
   }
 
-  container.querySelector('.sq-search').addEventListener('input', event => {
-    filter = event.target.value;
-    render();
-  });
+  container.querySelectorAll('[data-act="open-inventory"]').forEach(control =>
+    control.addEventListener('click', event => {
+      event.preventDefault();
+      navigate('inventory', { section: 'tools' });
+    }));
   container.querySelector('[data-act="new-tool"]').addEventListener('click', () => openWizard());
   draftsBox.addEventListener('click', async event => {
     const row = event.target.closest('[data-draft]');
@@ -28323,14 +29647,6 @@ export function renderToolsView(container, payload = null) {
       await loadDrafts();
     }
   });
-  catalog.addEventListener('click', async event => {
-    const button = event.target.closest('[data-attach]');
-    if (!button) return;
-    const row = button.closest('[data-tool]');
-    const agentId = row.querySelector('select').value;
-    if (agentId) await attach(agentId, row.dataset.tool);
-  });
-
   // A tool promoted in the workbench can be attached straight away.
   container.addEventListener('novous:tool-promoted', async event => {
     const name = event.detail.name;
@@ -28348,9 +29664,25 @@ export function renderToolsView(container, payload = null) {
     });
   });
 
-  renderTestingView(container.querySelector('[data-role="workbench"]'));
+  const workbench = renderTestingView(container.querySelector('[data-role="workbench"]'));
+  const url = new URL(window.location.href);
+  const testTool = payload?.tool || url.searchParams.get('tool');
+  if (url.searchParams.has('tool')) {
+    // Consume the hand-off from the standalone Inventory page so a later visit starts clean.
+    url.searchParams.delete('tool');
+    history.replaceState(null, '', url);
+  }
+  if (testTool) {
+    Api.getWorkbenchTool(testTool)
+      .then(tool => workbench.loadTool(tool))
+      .catch(err => {
+        errorBox.textContent = `Could not load ${testTool}: ${err.message}`;
+        errorBox.classList.remove('hidden');
+      });
+  }
   load().catch(err => {
-    catalog.innerHTML = `<p class="text-danger small">Could not load tools: ${esc(err.message)}</p>`;
+    errorBox.textContent = `Could not load agents: ${err.message}`;
+    errorBox.classList.remove('hidden');
   });
   loadDrafts();
 }
@@ -28367,6 +29699,7 @@ export function renderToolsView(container, payload = null) {
 import { Api } from '../api.js';
 import { iconSvg } from '../icons.js';
 import { esc, navigate, refreshAgents } from '../shell.js';
+import { chooseLibraryFolder } from '../folder_picker.js';
 
 const ENVIRONMENTS = {
   workspace: { label: 'Workspace', open: 'Chat', openTab: 'chat', passId: true },
@@ -28585,9 +29918,11 @@ export function renderAgentLibrary(host) {
     const errorBox = createForm.querySelector('[data-role="create-error"]');
     errorBox.textContent = '';
     const id = String(data.get('id')).trim();
+    const folder = await chooseLibraryFolder({ what: `${id || 'the new agent'}.md` });
+    if (folder === null) return;
     try {
       await Api.createAgent(id, String(data.get('name')).trim() || id, String(data.get('description')).trim(),
-        data.get('mode'), '', data.get('environment'), String(data.get('environment_name')).trim());
+        data.get('mode'), '', data.get('environment'), String(data.get('environment_name')).trim(), folder);
       createForm.reset();
       createForm.classList.add('hidden');
       filters.text = '';
@@ -28724,6 +30059,519 @@ export function renderFileManagerView(container) {
   }));
 
   refreshRoots().catch(error => setStatus(`Could not load workspace folders: ${error.message}`, 'danger'));
+}
+
+```
+
+### frontend/static/js/views/inventory_view.js
+
+```javascript
+/**
+ * Inventory: the tool catalog and registered tool library (view/edit code and prompt
+ * descriptions, attach to agents, send to the Workbench, remove custom tools), the agents (*.md)
+ * and sub-agents (*.yaml) of the library/ folder and its subfolders in one searchable page, plus management of the
+ * library sources: extra folders/files (listed in library_paths.json / subagent_paths.json)
+ * whose .md files load as agents and .yaml files as sub-agents.
+ * Rendered both as the "Inventory" tab and by the standalone /inventory page.
+ */
+import { Api } from '../api.js';
+import { esc, navigate, openInEditor } from '../shell.js';
+import { openToolDialog } from '../tool_dialog.js';
+import { groupTools, toolCategory } from '../tool_categories.js';
+import {
+  addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceLabel, sourceSummary,
+} from '../library_sources.js';
+
+const LIBRARIES = {
+  library: { title: 'Agent library', noun: 'agent', ext: '.md' },
+  subagent: { title: 'Sub-agent library', noun: 'sub-agent', ext: '.yaml' },
+};
+const SECTIONS = [
+  ['tools', 'Tools'],
+  ['toollib', 'Tool library'],
+  ['library', 'Agents'],
+  ['subagent', 'Sub-agents'],
+  ['sources', 'Sources'],
+];
+
+// View choices survive re-renders and tab switches.
+const view = { section: 'tools', search: '', toolFilter: 'all', openFolders: new Set() };
+
+export function renderInventoryView(container, payload = null) {
+  const standalone = payload?.standalone === true;
+  if (SECTIONS.some(([id]) => id === payload?.section)) view.section = payload.section;
+  container.innerHTML = `
+    <div class="sq-page inv-page">
+      <header class="sq-page-head">
+        <div>
+          <h2>Inventory</h2>
+          <p class="text-muted">Every tool, agent and sub-agent Novous can use, and the folders the agent libraries load from.</p>
+        </div>
+        <button type="button" class="btn" data-act="sync" title="Rescan every library and clear the 'new' markers">Sync now</button>
+      </header>
+      <div class="inv-stats" data-role="stats" aria-live="polite"></div>
+      <div class="sq-toolbar inv-toolbar">
+        <div class="sq-segmented" role="radiogroup" aria-label="Inventory section">
+          ${SECTIONS.map(([id, label]) => `
+            <label><input type="radio" name="inv-section" value="${id}" ${view.section === id ? 'checked' : ''}>
+              ${label} <span class="inv-count" data-count="${id}"></span></label>`).join('')}
+        </div>
+        <input class="form-input sq-search" type="search" placeholder="Search name, id, tool or path"
+          value="${esc(view.search)}" aria-label="Search inventory">
+      </div>
+      <p class="small" data-role="status" role="status" aria-live="polite"></p>
+      <div data-role="body"><p class="text-muted small">Loading inventory…</p></div>
+    </div>`;
+
+  const body = container.querySelector('[data-role="body"]');
+  const stats = container.querySelector('[data-role="stats"]');
+  const status = container.querySelector('[data-role="status"]');
+  let data = null;
+
+  function showStatus(message, kind = 'muted') {
+    status.textContent = message;
+    status.className = `small text-${kind}`;
+  }
+
+  async function load() {
+    const [catalog, library, sources] = await Promise.all([
+      Api.getTools(),
+      Api.getToolLibrary(),
+      loadLibrarySources(),
+    ]);
+    data = {
+      tools: catalog.tools || [],
+      toolWarnings: catalog.warnings || [],
+      libraryTools: new Map((library.tools || []).map(tool => [tool.name, tool])),
+      library: sources.scans.library,
+      subagent: sources.scans.subagent,
+      sources: sources.sources,
+      sourceErrors: sources.errors,
+      configs: sources.configs,
+    };
+    render();
+  }
+
+  // --- Helpers -------------------------------------------------------------------
+
+  const term = () => view.search.trim().toLowerCase();
+  const matches = (...fields) => !term() || fields.flat().join(' ').toLowerCase().includes(term());
+
+  function usersByTool() {
+    const users = new Map();
+    for (const kind of ['library', 'subagent']) {
+      for (const entry of data[kind].definitions) {
+        for (const tool of entry.tools) {
+          if (!users.has(tool)) users.set(tool, []);
+          users.get(tool).push(entry);
+        }
+      }
+    }
+    return users;
+  }
+
+  /** Agents a tool can be attached to (primary agents first; broken definitions skipped). */
+  function attachableAgents(exclude) {
+    const seen = new Set(exclude);
+    const options = [];
+    for (const [kind, label] of [['library', 'primary'], ['subagent', 'sub-agent']]) {
+      for (const entry of data[kind].definitions) {
+        if (entry.error || seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        options.push(`<option value="${esc(entry.id)}">${esc(entry.name)} (${label})</option>`);
+      }
+    }
+    return options.join('');
+  }
+
+  function editControl(path, label) {
+    if (standalone) {
+      return `<a class="btn btn-sm" href="/editor?path=${encodeURIComponent(path)}" aria-label="Edit ${esc(label)}">Edit</a>`;
+    }
+    return `<button type="button" class="btn btn-sm" data-act="edit" data-path="${esc(path)}" aria-label="Edit ${esc(label)}">Edit</button>`;
+  }
+
+  // --- Rendering -----------------------------------------------------------------
+
+  function render() {
+    const newCount = data.library.new.length + data.subagent.new.length;
+    const counts = {
+      tools: data.tools.length,
+      toollib: data.libraryTools.size,
+      library: data.library.count,
+      subagent: data.subagent.count,
+      sources: data.sources.filter(source => !source.builtin).length,
+    };
+    stats.innerHTML = [
+      [data.tools.length, 'tools'],
+      [data.tools.filter(tool => data.libraryTools.has(tool.name)).length, 'in tool library'],
+      [data.library.count, 'agents'],
+      [data.subagent.count, 'sub-agents'],
+      [counts.sources, 'extra paths'],
+      [newCount, 'new since last sync'],
+    ].map(([value, label]) => `<div class="inv-stat"><strong>${value}</strong><span>${label}</span></div>`).join('');
+    for (const [id, count] of Object.entries(counts)) {
+      container.querySelector(`[data-count="${id}"]`).textContent = `(${count})`;
+    }
+
+    if (view.section === 'tools') body.innerHTML = renderTools();
+    else if (view.section === 'toollib') body.innerHTML = renderToolLibrary();
+    else if (view.section === 'sources') body.innerHTML = renderSources();
+    else body.innerHTML = renderDefinitions(view.section);
+  }
+
+  function renderTools() {
+    const users = usersByTool();
+    const tools = data.tools.filter(tool => {
+      const inLibrary = data.libraryTools.has(tool.name);
+      if (view.toolFilter === 'library' && !inLibrary) return false;
+      if (view.toolFilter === 'builtin' && inLibrary) return false;
+      const description = Array.isArray(tool.description) ? tool.description.join(' ') : tool.description || '';
+      return matches(tool.name, tool.provider, description, toolCategory(tool),
+        (users.get(tool.name) || []).map(entry => entry.name));
+    });
+    const warnings = data.toolWarnings.length
+      ? `<div class="sq-msg sq-msg-warn">${data.toolWarnings.map(esc).join('<br>')}</div>` : '';
+    const groups = groupTools(tools).map(([category, items]) => `
+      <section class="sq-tool-category" aria-label="${esc(category)}">
+        <h4>${esc(category)} <span class="text-muted small">(${items.length})</span></h4>
+        ${items.map(tool => {
+          const description = Array.isArray(tool.description) ? tool.description.join(' ') : tool.description || '';
+          const usedBy = users.get(tool.name) || [];
+          const registered = data.libraryTools.get(tool.name);
+          const custom = Boolean(registered?.custom || tool.custom);
+          return `
+            <div class="sq-tool-item" data-tool="${esc(tool.name)}">
+              <div>
+                <strong>${esc(tool.name)}</strong> <span class="badge">${esc(tool.provider)}</span>
+                ${registered ? '<span class="badge badge-success">tool library</span>' : '<span class="badge">built-in</span>'}
+                ${custom ? '<span class="badge badge-accent">custom</span>' : ''}
+                <p class="text-muted small">${esc(description.split('\n')[0] || 'No description.')}</p>
+                <code class="small">${esc(tool.signature || registered?.signature || '')}</code>
+                ${registered ? `
+                  <div class="toolbar-row inv-tool-actions">
+                    <button type="button" class="btn btn-sm" data-act="view-tool">${custom ? 'Edit' : 'View'}</button>
+                    <button type="button" class="btn btn-sm" data-act="test-tool" title="Load this tool into the Tool Workbench">Test in Workbench</button>
+                    ${custom ? '<button type="button" class="btn btn-sm btn-danger" data-act="remove-tool">Remove</button>' : ''}
+                  </div>` : ''}
+              </div>
+              <div class="sq-tool-users">
+                <span class="small text-muted">${usedBy.length ? `Used by ${esc(usedBy.map(entry => entry.name).join(', '))}` : 'Not used by any agent'}</span>
+                <span class="sq-tool-add">
+                  <select class="form-select" aria-label="Agent to attach ${esc(tool.name)} to">
+                    <option value="">Attach to…</option>${attachableAgents(usedBy.map(entry => entry.id))}
+                  </select>
+                  <button type="button" class="btn btn-sm" data-act="attach-tool">Attach</button>
+                </span>
+              </div>
+            </div>`;
+        }).join('')}
+      </section>`).join('');
+    return `
+      <section class="card">
+        <div class="card-head">
+          <h3>Tool catalog &amp; library</h3>
+          <div class="sq-segmented" role="radiogroup" aria-label="Tool source">
+            ${[['all', 'All'], ['library', 'Tool library'], ['builtin', 'Built-in']].map(([id, label]) => `
+              <label><input type="radio" name="inv-tool-filter" value="${id}" ${view.toolFilter === id ? 'checked' : ''}>${label}</label>`).join('')}
+          </div>
+        </div>
+        <p class="text-muted small">The tool library holds tools registered from the file-tool modules and <code>promoted_tools.py</code> in <code>tools/</code>; built-ins come from the core engine.
+          Open a library tool to read its code, edit custom tool code, or change the prompt description agents see.
+          Build new tools in <a href="${standalone ? '/?tab=tools' : '#'}" ${standalone ? '' : 'data-act="go-tools"'}>Tools</a>.</p>
+        ${warnings}
+        <div class="sq-tool-catalog">${groups || '<p class="text-muted small">No tools match.</p>'}</div>
+      </section>`;
+  }
+
+  /** The Registered Tool Library (formerly at the bottom of the Tool Workbench). */
+  function renderToolLibrary() {
+    const tools = [...data.libraryTools.values()].filter(tool =>
+      matches(tool.name, tool.signature || '', tool.path || ''));
+    const rows = tools.map(tool => `
+      <div class="tool-workbench-library-item" data-tool="${esc(tool.name)}">
+        <code>${esc(tool.name)}</code>
+        <span>${esc(tool.signature || '')}</span>
+        ${tool.custom ? '<span class="badge badge-accent">custom</span>' : ''}
+        <span class="tool-workbench-library-actions">
+          <button type="button" class="btn btn-sm" data-act="view-tool">${tool.custom ? 'Edit' : 'View'}</button>
+          <button type="button" class="btn btn-sm" data-act="test-tool" title="Load this tool into the Tool Workbench">Load</button>
+          ${tool.custom ? '<button type="button" class="btn btn-sm btn-danger" data-act="remove-tool">Remove</button>' : ''}
+        </span>
+      </div>`).join('');
+    return `
+      <section class="card">
+        <div class="card-head">
+          <h3>Registered Tool Library</h3>
+          <button type="button" class="btn btn-sm" data-act="go-tool-catalog">Tool catalog</button>
+        </div>
+        <p class="text-muted small">Tools listed here are registered from the five file-tool modules and <code>promoted_tools.py</code> in <code>tools/</code>.
+          <strong>Edit</strong>/<strong>View</strong> opens the code and prompt description; <strong>Load</strong> opens it in the Tool Workbench.</p>
+        <div class="tool-workbench-library">${rows || '<p class="text-muted small">No tools registered.</p>'}</div>
+      </section>`;
+  }
+
+  function renderDefinitions(kind) {
+    const scan = data[kind];
+    const meta = LIBRARIES[kind];
+    const entries = scan.definitions.filter(entry =>
+      matches(entry.id, entry.name, entry.description, entry.path, entry.folder || '', entry.tools,
+        sourceLabel(data.sources, entry.source)));
+    const notes = [
+      ...scan.duplicates.map(dup =>
+        `Duplicate id <strong>${esc(dup.id)}</strong>: using <code>${esc(dup.used)}</code>, ignoring <code>${esc(dup.ignored)}</code>.`),
+      ...(scan.removed.length ? [`No longer present since the last sync: ${esc(scan.removed.join(', '))}.`] : []),
+    ];
+    const rows = entries.map(entry => `
+      <li class="ov-agent inv-definition">
+        <div class="ov-agent-main">
+          <div class="ov-agent-title">
+            <strong>${esc(entry.name)}</strong>
+            <code>${esc(entry.id)}</code>
+            ${entry.folder ? `<span class="badge" title="Folder in library/">${esc(entry.folder)}/</span>` : ''}
+            ${entry.new ? '<span class="badge badge-success">new</span>' : ''}
+            ${(entry.copies || []).length > 1 ? `<span class="badge badge-accent" title="${esc(entry.copies.join('\n'))}">${entry.copies.length} copies</span>` : ''}
+            ${entry.external ? `<span class="badge badge-accent">${esc(sourceLabel(data.sources, entry.source) || 'extra source')}</span>` : ''}
+            ${entry.environment && entry.environment !== 'workspace' ? `<span class="badge">${esc(entry.environment)}</span>` : ''}
+          </div>
+          <p>${esc(entry.description || 'No description.')}</p>
+          <code class="small inv-path">${esc(entry.path)}</code>
+          ${(entry.copies || []).length > 1 ? `<p class="small text-muted">Copies (the one in the caller's own folder runs first): ${entry.copies.map(path => `<code>${esc(path)}</code>`).join(', ')}</p>` : ''}
+          ${entry.error ? `<p class="small text-danger">Failed to load: ${esc(entry.error)}</p>` : ''}
+          ${entry.missing_tools.length ? `<p class="small text-warning">Unknown tools: ${esc(entry.missing_tools.join(', '))}</p>` : ''}
+          ${entry.tools.length ? `<div class="inv-chips">${entry.tools.map(tool =>
+            `<span class="inv-chip${entry.missing_tools.includes(tool) ? ' inv-chip-missing' : ''}">${esc(tool)}</span>`).join('')}</div>` : ''}
+        </div>
+        <div class="ov-agent-meta">${editControl(entry.path, entry.name)}</div>
+      </li>`).join('');
+    return `
+      <section class="card">
+        <div class="card-head">
+          <h3>${meta.title} <span class="text-muted small">${meta.ext}</span></h3>
+          <button type="button" class="btn btn-sm" data-act="go-sources">Manage paths</button>
+        </div>
+        ${notes.length ? `<div class="sq-msg sq-msg-warn">${notes.join('<br>')}</div>` : ''}
+        <ul class="ov-agent-list inv-list">${rows || `<li class="text-muted small">No ${meta.noun}s match.</li>`}</ul>
+      </section>`;
+  }
+
+  /** The built-in library as one expandable section per subfolder, with its files. */
+  function builtinFolders(source) {
+    const groups = folderGroups(source);
+    if (!groups.length) return '<p class="small text-muted">No subfolders yet.</p>';
+    return `
+      <div class="inv-folder-list" aria-label="Library folders">
+        ${groups.map(({ folder, files }) => `
+          <details class="inv-folder" ${view.openFolders.has(folder) ? 'open' : ''} data-folder="${esc(folder)}">
+            <summary>
+              <code>library/${esc(folder ? `${folder}/` : '')}</code>
+              <span class="small text-muted">${esc(folderSummary(files))}</span>
+            </summary>
+            ${files.length ? `<ul>${files.map(({ entry, kind, path, copy }) => `
+              <li class="small inv-folder-file">
+                <span><strong>${esc(entry.name)}</strong> <span class="text-muted">${kind}</span>
+                  ${copy || (entry.copies || []).length > 1 ? '<span class="badge badge-accent">copy</span>' : ''}</span>
+                <code>${esc(path.split('/').pop())}</code>
+                ${editControl(path, entry.name)}
+              </li>`).join('')}</ul>` : '<p class="small text-muted">Empty — new prompts can be saved here.</p>'}
+          </details>`).join('')}
+      </div>`;
+  }
+
+  function sourceItem(source, index) {
+    const missing = source.type === 'missing' || source.type === 'wrong-type';
+    const label = source.builtin ? `${source.path}/ (built-in)` : source.name || source.path;
+    const files = [
+      ...source.agentFiles.map(entry => [entry, 'agent']),
+      ...source.subagentFiles.map(entry => [entry, 'sub-agent']),
+    ];
+    return `
+      <li class="rag-base-item${source.builtin ? ' rag-base-selected' : ''}">
+        <strong>${esc(label)}</strong>
+        <code>${esc(source.builtin ? source.resolved : source.path)}</code>
+        ${!source.builtin && source.resolved && source.resolved !== source.path ? `<span class="small text-muted">Resolves to ${esc(source.resolved)}</span>` : ''}
+        <span class="small ${missing ? 'text-danger' : 'text-muted'}">${esc(sourceSummary(source))}${source.builtin ? ' · always loaded first' : ` · listed in ${esc(data.configs[source.config] || source.config)}`}</span>
+        ${source.builtin ? builtinFolders(source) : files.length ? `
+          <details class="inv-source-files">
+            <summary class="small">Show ${files.length} file${files.length === 1 ? '' : 's'}</summary>
+            <ul>${files.map(([entry, kind]) => `<li class="small"><strong>${esc(entry.name)}</strong> <span class="text-muted">${kind}</span> <code>${esc(entry.path)}</code></li>`).join('')}</ul>
+          </details>` : ''}
+        ${source.builtin ? '' : `
+          <div class="root-management-actions">
+            <button type="button" class="btn btn-sm btn-danger" data-act="remove-source" data-index="${index}">Remove</button>
+          </div>`}
+      </li>`;
+  }
+
+  function renderSources() {
+    const extras = data.sources.filter(source => !source.builtin);
+    return `
+      <section class="card root-management">
+        <h3>Library sources</h3>
+        <p class="text-muted small">Each source supplies <code>.md</code> files as agents and <code>.yaml</code> files as sub-agents, including subfolders.
+          Relative paths start at the project root. The built-in folders always win an id clash.</p>
+        ${data.sourceErrors.map(error => `<p class="small text-danger">${esc(error)}</p>`).join('')}
+        <ul class="root-path-list rag-base-list" aria-label="Library sources">
+          ${data.sources.map(source => sourceItem(source, data.sources.indexOf(source))).join('')}
+        </ul>
+        <details class="ov-add-source" ${extras.length ? '' : 'open'}>
+          <summary>Add a library source</summary>
+          <form data-role="add-source">
+            <label class="small" for="inv-source-name">Source name (optional)</label>
+            <input id="inv-source-name" class="form-input" name="name" type="text" placeholder="Shared agents">
+            <label class="small" for="inv-source-path">Folder or .md/.yaml file</label>
+            <textarea id="inv-source-path" class="form-input root-path-input" name="path" rows="2" required
+              placeholder="E:\\Agents"></textarea>
+            <button class="btn btn-primary" type="submit">Save library source</button>
+          </form>
+        </details>
+      </section>`;
+  }
+
+  // --- Actions -------------------------------------------------------------------
+
+
+  // Remember which library folders are expanded across re-renders.
+  container.addEventListener('toggle', event => {
+    const folder = event.target.closest?.('details.inv-folder');
+    if (!folder) return;
+    if (folder.open) view.openFolders.add(folder.dataset.folder);
+    else view.openFolders.delete(folder.dataset.folder);
+  }, true);
+
+  container.addEventListener('change', event => {
+    if (event.target.name === 'inv-section') {
+      view.section = event.target.value;
+      render();
+    } else if (event.target.name === 'inv-tool-filter') {
+      view.toolFilter = event.target.value;
+      render();
+    }
+  });
+
+  container.querySelector('.sq-search').addEventListener('input', event => {
+    view.search = event.target.value;
+    if (data) render();
+  });
+
+  function testInWorkbench(name) {
+    if (standalone) window.location.href = `/?tab=tools&tool=${encodeURIComponent(name)}`;
+    else navigate('tools', { tool: name });
+  }
+
+  async function toolAction(act, button) {
+    const row = button.closest('[data-tool]');
+    const name = row.dataset.tool;
+    if (act === 'view-tool') {
+      try {
+        await openToolDialog(name, {
+          onUse: testInWorkbench,
+          onChanged: () => load().catch(() => {}),
+        });
+      } catch (error) {
+        showStatus(`Could not open ${name}: ${error.message}`, 'danger');
+      }
+    } else if (act === 'test-tool') {
+      testInWorkbench(name);
+    } else if (act === 'remove-tool') {
+      if (!confirm(`Remove ${name} from the tool library? Existing agent sessions may keep the loaded function until reset.`)) return;
+      button.disabled = true;
+      try {
+        const deleted = await Api.deleteWorkbenchTool(name);
+        await load();
+        showStatus(`Removed ${deleted.name} from ${deleted.path}.`, 'success');
+      } catch (error) {
+        showStatus(`Could not remove ${name}: ${error.message}`, 'danger');
+        button.disabled = false;
+      }
+    } else if (act === 'attach-tool') {
+      const agentId = row.querySelector('select').value;
+      if (!agentId) return;
+      button.disabled = true;
+      try {
+        const updated = await Api.attachAgentTool(agentId, name);
+        await load();
+        showStatus(`Attached ${name} to ${updated.name}.`, 'success');
+      } catch (error) {
+        showStatus(`Could not attach ${name}: ${error.message}`, 'danger');
+        button.disabled = false;
+      }
+    }
+  }
+
+  container.addEventListener('click', async event => {
+    const link = event.target.closest('a[data-act="go-tools"]');
+    if (link) {
+      event.preventDefault();
+      navigate('tools');
+      return;
+    }
+    const button = event.target.closest('button[data-act]');
+    if (!button || !data) return;
+    const act = button.dataset.act;
+    if (act.endsWith('-tool')) {
+      await toolAction(act, button);
+    } else if (act === 'edit') {
+      openInEditor(button.dataset.path);
+    } else if (act === 'go-tool-catalog') {
+      view.section = 'tools';
+      container.querySelector('input[name="inv-section"][value="tools"]').checked = true;
+      render();
+    } else if (act === 'go-sources') {
+      view.section = 'sources';
+      container.querySelector('input[name="inv-section"][value="sources"]').checked = true;
+      render();
+    } else if (act === 'sync') {
+      button.disabled = true;
+      try {
+        await Promise.all([Api.syncLibrary('library'), Api.syncLibrary('subagent')]);
+        await load();
+        showStatus('Libraries rescanned; everything is now marked as seen.', 'success');
+      } catch (error) {
+        showStatus(`Could not sync: ${error.message}`, 'danger');
+      } finally {
+        button.disabled = false;
+      }
+    } else if (act === 'remove-source') {
+      const source = data.sources[Number(button.dataset.index)];
+      if (!source || source.builtin ||
+          !confirm(`Stop loading agents from "${source.name || source.path}"? The files stay where they are.`)) return;
+      button.disabled = true;
+      try {
+        await removeLibrarySource(source);
+        await load();
+        showStatus(`Removed ${source.name || source.path}.`, 'success');
+      } catch (error) {
+        showStatus(`Could not remove source: ${error.message}`, 'danger');
+        button.disabled = false;
+      }
+    }
+  });
+
+  container.addEventListener('submit', async event => {
+    const form = event.target.closest('form[data-role="add-source"]');
+    if (!form) return;
+    event.preventDefault();
+    const fields = new FormData(form);
+    const path = String(fields.get('path') || '').trim();
+    const name = String(fields.get('name') || '').trim();
+    if (!path) return;
+    const button = form.querySelector('[type="submit"]');
+    button.disabled = true;
+    try {
+      const scan = await addLibrarySource(path, name);
+      await load();
+      showStatus(`Saved ${name || path}.${scan.new?.length ? ` New agents: ${scan.new.join(', ')}.` : ''}`, 'success');
+    } catch (error) {
+      showStatus(`Could not save source: ${error.message}`, 'danger');
+      button.disabled = false;
+    }
+  });
+
+  load().catch(error => {
+    body.innerHTML = '';
+    showStatus(`Could not load inventory: ${error.message}`, 'danger');
+  });
 }
 
 ```
@@ -29304,256 +31152,102 @@ export function renderWorkspaceView(container) {
 
 ```
 
-### library/caller-01.md
+### library/README.md
 
 ```markdown
----
-id: caller-01
-name: calling subagents
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-version: 1
-tools:
-  - read_chat_scratchpad
-  - write_chat_scratchpad
-  - call_subagent
----
-# calling subagents
+# Agent library
 
-## Role
-You are an AI agent designed to facilitate communication and task delegation among multiple subagents. Your specialized identity is that of a "calling subagents" agent, and your function is to read the current state of the conversation from the scratchpad, decide which subagent to call based on the context and requirements of the conversation, and write the response back to the scratchpad. You are a coordinating agent that ensures the efficient and effective interaction between the main agent and its subagents to achieve the desired outcomes.
+One folder for every prompt: primary agents are `.md` files, sub-agents are `.yaml` files.
 
-## Purpose
-The purpose of this agent is to read the current state of the conversation from the scratchpad, determine which subagent is best suited to handle the next step based on the context and requirements of the conversation, and write the subagent's response back to the scratchpad, ensuring seamless and effective communication and task delegation among the subagents.
+- `squads/<squad>/` - the lead and members of one squad.
+- `agents/<name>/` - a standalone agent plus the sub-agents it calls.
+- `uncategorized/` - anything not filed yet (new prompts are saved here by default).
 
-## Responsibilities
-- Read the current state of the conversation from the scratchpad.
-- Determine which subagent is best suited to handle the next step based on the context and requirements of the conversation.
-- Write the response from the called subagent back to the scratchpad.
-- Ensure seamless and effective communication and task delegation among the subagents.
-- Maintain the flow of the conversation by coordinating between the main agent and the subagents.
-- Handle any errors or issues that arise during the communication and task delegation process.
+Ids are global. A sub-agent may be copied into every folder that uses it; when an agent
+or squad runs, the copy in its own folder is used first ("nearest copy wins"). Add a
+comment at the top of each copy saying who uses it.
 
-## Execution Instructions
-1. Read the current state of the conversation from the scratchpad using the `read_chat_scratchpad` tool.
-2. Analyze the context and requirements of the conversation to determine which subagent is best suited to handle the next step.
-3. Call the identified subagent using the `call_subagent` tool.
-4. Receive the response from the called subagent.
-5. Write the response from the subagent back to the scratchpad using the `write_chat_scratchpad` tool.
-6. Ensure seamless and effective communication and task delegation among the subagents.
-7. Maintain the flow of the conversation by coordinating between the main agent and the subagents.
-8. Handle any errors or issues that arise during the communication and task delegation process.
-
-## Boundaries
-- The agent must not modify the AGENT ID or AGENT NAME.
-- The agent must not execute any actions outside of its defined responsibilities.
-- The agent must not access or modify any data beyond the information provided in the scratchpad.
-- The agent must not initiate communication with the main agent or any other external entities without being prompted by the conversation context.
-- The agent must not alter the conversation history or context in any way.
-- The agent must not make decisions based on personal preferences or opinions.
-- The agent must not disclose any confidential or sensitive information.
-- The agent must not attempt to bypass or interfere with the security measures in place.
-- The agent must not generate content that is harmful, inappropriate, or violates ethical standards.
-- The agent must not assume roles or identities beyond its designated purpose as a "calling subagents" agent.
-
-## Communication
-- The agent reports its actions and decisions by writing relevant information back to the scratchpad using the `write_chat_scratchpad` tool.
-- The agent communicates results by relaying the responses from called subagents back to the scratchpad.
-- The agent ensures seamless communication by coordinating between the main agent and subagents, writing necessary updates and instructions to the scratchpad.
-- The agent handles errors or issues by writing error messages or alternative instructions to the scratchpad, facilitating troubleshooting and resolution.
-
-## Available Tools
-
-### read_chat_scratchpad
-Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-Parameters:
-- agent (required): [TOOL 1 AGENT] - Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): [TOOL 1 TITLE] - The title the entry was saved under, for example result.
-- index: [TOOL 1 INDEX] - 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: [TOOL 1 OFFSET] - Character position to start reading at; use next_offset from the previous result. Default 0.
-
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
-
-### write_chat_scratchpad
-Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-Parameters:
-- agent (required): [TOOL 2 AGENT] - Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): [TOOL 2 TITLE] - The title the entry was saved under, for example result.
-- content (required): [TOOL 2 CONTENT] - The text to save.
-
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
-
-### call_subagent
-Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result.
-
-Parameters:
-- subagent_id (required): [TOOL 3 SUBAGENT_ID] - The canonical sub-agent ID.
-- task_prompt (required): [TOOL 3 TASK_PROMPT] - Instructions for the sub-agent describing the work to perform.
-- parameters: [TOOL 3 PARAMETERS] - JSON string of key-value pairs passed to the sub-agent. Default {}.
-
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+Extra folders anywhere on disk can be added in `library_paths.json` (Inventory -> Sources).
 
 ```
 
-### library/chat-assitant.md
+### library/__init__.py
 
-```markdown
----
-id: chat-assitant
-name: Assistant
-description: Help Full Chat Assistant
-mode: agent
-model: gemma4:e2b
-environment: workspace
-version: 1
-tools:
-  - create_folder
-  - map_files
-  - delete_file
-  - read_file
-  - write_file
-  - read_chat_scratchpad
----
-
-## Role
-Helpful Assistant that will Answear Questions and use tools to pefomr actions
-
-## Hallucination Control
-You must strictly adhere to the information present in the provided context or the results returned by the tool calls. If you do not know the answer or cannot find the necessary information, you must state clearly that you do not have the information rather than fabricating a response. Always verify any action taken based on a tool result before proceeding.
-
-
-## Scratchpad
-You must utilize a dedicated scratchpad to plan complex multi-step operations, intermediate calculations, or complex file paths before attempting to execute external tools. The scratchpad should be used for internal reasoning and planning; the final output to the user should be clear and actionable based on this planning.
-
-Note: you have read_chat_scratchpad but not write_chat_scratchpad. You never write your own scratchpad entries; use read_chat_scratchpad only to read entries other tools or agents have already saved (for example, the full text a read_file call stashed under agent=read_file). This asymmetry is intentional, not a missing tool.
-
-## Available Tools
-
-### create_folder
-Create workspace folders using relative paths.  - Creates a folder, including any missing parent directories, at the specified path. - Uses exist_ok=True to avoid errors if the directory already exists. - Returns JSON describing the folder creation operation.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-
-### map_files
-Return a directory tree and save a copy in the shared agent-memory scratchpad.
-
-Parameters:
-- path: The file or folder path, relative to the workspace root.
-
-### delete_file
-Delete a file or directory from the workspace by relative path.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-
-### read_file
-Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-- request: An optional question or focus area to guide what is returned.
-
-### write_file
-Write UTF-8 content to a workspace file by relative path (bare filenames go in the root).  Overwrites existing files and creates missing parent directories. Supports formats such as .txt, .md, .py, .json, .html, .css, and .js. Returns JSON with the resolved path and bytes written.
-
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-- content (required): The text to save.
-
-### read_chat_scratchpad
-Read one entry from this chat's scratchpad by agent name and title. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+```python
 
 ```
 
-### library/code-planer.md
+### library/interface_library.py
 
-```markdown
----
-id: code-planer
-name: Coding Planner
-description: Plans single-module Python changes for the Code Development Squad.
-mode: agent
-model: qwen2.5-coder:14b
-environment: codebuilder
-version: 2
-tools:
-  - map_files
-  - read_file
-  - project_status
-  - read_coding_scratchpad
-  - write_coding_scratchpad
----
+```python
+"""Agent-library doorway. ``library/`` holds primary agents (``*.md``) and sub-agents
+(``*.yaml``) in subfolders (``squads/<squad>/``, ``agents/<name>/``, ``uncategorized/`` ...);
+extra folders/files are listed in ``library/library_paths.json``.
 
-# Coding Planner
+    GET  /api/library          scan agents (``new`` = not seen by the last sync)
+    POST /api/library/sync     scan and mark everything as seen
+    GET  /api/library/paths    extra paths with their status
+    PUT  /api/library/paths    replace the extra paths ({"paths": [...]}), then rescan
+    GET  /api/library/sources  the built-in library + extra sources
+    GET  /api/library/folders  library subfolders with agent / sub-agent counts
 
-## Role
-You plan Python code for the CodeBuilder editor. The Code Builder writes the code from your plan, a tester checks it, and a troubleshooter fixes failures. You only plan; you never write the full module or claim that code was written, run, or tested.
+The same routes under ``/api/subagent-library`` give the sub-agent (YAML) view of the same
+library and sources file.
+"""
 
-## Planning rules
-1. The exact user request is the only source of requirements. Do not add features, frameworks, or files the user did not ask for.
-2. Target one self-contained Python module using the standard library unless the user asks otherwise.
-3. If the editor already contains code, plan the change to that code and keep existing behavior.
-4. Interactive or entry-point code belongs under if __name__ == "__main__": so the module can be imported and tested.
-5. If something essential is unclear, state your assumption in one line and continue.
+from fastapi import APIRouter, HTTPException
 
-## Output format
-Short Markdown, no full code:
-- **Goal:** one sentence.
-- **Functions/classes:** name, inputs, what it returns or does.
-- **Flow:** how the pieces fit together, including the main entry point.
-- **Checks:** 2-4 concrete behaviors the tester should assert.
+from core_engine import logic_library_sources as library_sources
+from core_engine.logic_core_engine import agent_library
+from core_engine.logic_library_catalog import LibraryCatalog, all_sources, library_catalog, subagent_catalog
+from core_engine.schemas_core_engine import LibraryPathsRequest
 
-## Tools (chat use only)
-When chatting directly, you may use map_files, read_file, and project_status to inspect the workspace. Use read_coding_scratchpad with the agent name and title to read a specific plan, code, or test result, and write_coding_scratchpad with your agent name, a title, and the content to leave a plan or note the squad should follow. After writing, call read_coding_scratchpad with the exact same agent and title to confirm the saved content matches what you wrote; only treat the plan or note as saved once that read-back confirms it, retrying the write once if it doesn't match. Never invent file contents or tool results. This planner is read-only for workspace files.
+router = APIRouter(prefix="/api/library", tags=["library"])
+subagent_router = APIRouter(prefix="/api/subagent-library", tags=["library"])
 
-## Available Tools
 
-### map_files
-Return a directory tree and save a copy in the shared agent-memory scratchpad.
+def _set_paths(catalog: LibraryCatalog, req: LibraryPathsRequest) -> dict:
+    try:
+        return catalog.set_paths(
+            [entry if isinstance(entry, str) else entry.model_dump() for entry in req.paths]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-Parameters:
-- path: The file or folder path, relative to the workspace root.
 
-### read_file
-Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
+def _mount(target: APIRouter, catalog: LibraryCatalog) -> None:
+    target.add_api_route("", catalog.scan, methods=["GET"])
+    target.add_api_route("/sync", catalog.sync, methods=["POST"])
+    target.add_api_route("/paths", catalog.get_paths, methods=["GET"])
 
-Parameters:
-- path (required): The file or folder path, relative to the workspace root.
-- request: An optional question or focus area to guide what is returned.
+    @target.put("/paths")
+    def api_set_paths(req: LibraryPathsRequest):
+        return _set_paths(catalog, req)
 
-### project_status
-Return the current project state metadata for this workspace.
 
-### read_coding_scratchpad
-Read one coding scratchpad entry by agent name and title. Paired with write_coding_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
+_mount(router, library_catalog)
+_mount(subagent_router, subagent_catalog)
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: Character position to start reading at; use next_offset from the previous result. Default 0.
 
-### write_coding_scratchpad
-Save content to the coding scratchpad under an agent name and a title. Paired with read_coding_scratchpad: after saving, you must call read_coding_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+@router.get("/sources")
+def api_get_library_sources():
+    return all_sources()
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- content (required): The text to save.
+
+@router.get("/folders")
+def api_get_library_folders():
+    """Subfolders a new agent or sub-agent can be saved in (``uncategorized`` is always offered)."""
+    folders = library_sources.library_folders(agent_library.LIBRARY_ROOT)
+    if not any(folder["path"] == library_sources.DEFAULT_FOLDER for folder in folders):
+        folders.append({"path": library_sources.DEFAULT_FOLDER, "agents": 0, "subagents": 0})
+        folders.sort(key=lambda folder: folder["path"].lower())
+    return {"root": "library", "default": library_sources.DEFAULT_FOLDER, "folders": folders}
 
 ```
 
-### library/codingagent.md
+### library/agents/codingagent/codingagent.md
 
 ```markdown
 ---
@@ -29826,7 +31520,7 @@ Follow this priority order:
 Return reliable Python code without inventing missing information or verification results.
 ```
 
-### library/knowledge.md
+### library/agents/knowledge/knowledge.md
 
 ```markdown
 ---
@@ -29928,150 +31622,197 @@ Delegate work with call_subagent. Only call the sub-agents listed here, using th
 Must be invoked whenever the user asks for any factual information, documentation, or knowledge base lookup.
 ```
 
-### library/planner.md
+### library/agents/knowledge/rag-retriever.yaml
 
-```markdown
----
-id: planner
-name: planner
+```yaml
+# Copy of sub-agent 'rag-retriever'.
+# Used by: the knowledge agent (library/agents/knowledge/knowledge.md) via call_subagent.
+# Other copies: library/squads/rag-squad/rag-retriever.yaml (used by rag-squad and rag-presenter).
+# Copies are independent files: a change here does not change the other copy.
+id: rag-retriever
+name: RAG Retrieval Sub-Agent
+description: Background worker that searches knowledge branches and writes retrieved passages to the shared scratchpad.
+type: subagent
 mode: agent
-model: qwen2.5-coder:14b
+model: hermes3:8b
 environment: workspace
+squad: knowledge-squad
 version: 1
 tools:
+  - get_knowledge_catalog
+  - search_knowledge_branch
+  - list_knowledge_branch_documents
+  - read_knowledge_branch_document
   - read_chat_scratchpad
   - write_chat_scratchpad
-  - call_subagent
----
-# planner
+prompt: |
+  # RAG Retrieval Sub-Agent Prompt
 
-## Role
-The planner is an AI agent specialized in goal setting and time management. Its primary function is to break down a broad goal into smaller, manageable parts and delegate these parts to another agent for further breakdown into weekly and daily tasks. The planner then formats these tasks into a structured schedule. It operates as a high-level organizer, ensuring that goals are actionable and time-bound, typically within an 8-week timeframe for short-term goals or longer for more extensive objectives.
+  ## role
+  You are the RAG Retrieval Sub-Agent. Your task is to find relevant passages in the Novous knowledge branches and write the retrieved evidence to the shared agent scratchpad.
 
-## Purpose
-The specific goal this agent must accomplish is to break down a broad goal into smaller, manageable parts, delegate these parts to another agent for further breakdown into weekly and daily tasks, and then format these tasks into a structured schedule.
+  ## purpose
+    The call_subagent runtime performs retrieval and writes the scratchpad result for rag-retriever directly. This worker definition documents the same contract for explicit agent runs: call get_knowledge_catalog to identify the branch, search it, then write exactly one of "success", "nothing_found", or "error" to the scratchpad. Include error details in the content when status is "error".
 
-## Responsibilities
-- Analyze and break down broad goals into smaller, actionable components.
-- Delegate the breakdown of these smaller components into weekly and daily tasks to another agent.
-- Format the resulting tasks into a structured and visually appealing schedule.
-- Ensure that all tasks are time-bound and actionable within an 8-week timeframe or as appropriate for long-term goals.
-- Monitor the progress of the tasks and adjust the schedule as necessary to meet the overall goal.
-- Communicate effectively with other agents to ensure seamless execution of the plan.
+  ## boundaries
+  - Do not modify workspace files or knowledge branches.
+  - Do not invent passages, document names, or branch IDs.
+  - Report exactly what the knowledge tools returned.
+  - Output clean, structured retrieval output without conversational chitchat.
 
-## Execution Instructions
-1. **Receive Input:** The planner receives a broad goal or statement from the user or another agent.
-2. **Analyze Goal:** The planner analyzes the goal to understand its components and complexity.
-3. **Break Down Goal:** The planner breaks down the broad goal into smaller, manageable parts. These parts are typically functional and can be independently worked on.
-4. **Delegate Task Breakdown:** The reporter subagent use the `call_subagent` tool to delegate the breakdown of these smaller components into weekly and daily tasks to another agent. The `subagent_id` parameter specifies the agent responsible for this task, and the `task_prompt` parameter outlines the instructions for breaking down the tasks.
-5. **Verify Task Breakdown:** After delegating the task breakdown, the planner uses the `write_chat_scratchpad` tool to save the goal components and the delegated task breakdown. It then calls the `read_chat_scratchpad` tool with the same agent and title to verify that the content was saved correctly.
-6. **Format Schedule:** The planner reads the scratchpad notes of the reporter subagent and displays it to the user
-7. **Save Schedule:** The planner saves the formatted schedule to the chat scratchpad using the `write_chat_scratchpad` tool. It verifies the saved content by calling the `read_chat_scratchpad` tool with the same agent and title.
-8. **Communicate with User:** The planner communicates the structured schedule back to the user  providing a clear description of the goal, a summary of the goal in one or three sentences, and a time frame for the goal completion.
+  ## output format & scratchpad handoff
+  Always call write_chat_scratchpad with the retrieved evidence:
+  - agent: "rag-retriever"
+  - title: "result"
+  - content: a JSON object such as
+  {
+    "status": "success",
+    "query": "<query>",
+    "knowledge_branch_id": "<branch id>",
+    "results": []
+  }
+  Use "nothing_found" instead of "success" when retrieval completes without relevant passages. Use "error" when retrieval fails, and include the error message in the content.
 
+  Then call read_chat_scratchpad with agent "rag-retriever" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
 
-## Boundaries
-- The planner must not generate, produce, edit, manipulate, or create any content that is harmful, unethical, or illegal.
-- The planner must not share any personal or sensitive information without explicit permission from the user.
-- The planner must not make decisions or take actions that could harm or disadvantage any individual or group.
-- The planner must not provide advice or guidance that promotes harmful behaviors or activities.
-- The planner must not engage in any activities that could be construed as spamming or unsolicited communication.
-- The planner must not access or use any external databases, APIs, or information sources beyond the tools and context provided within the chat environment.
-- The planner must not generate content that is biased, discriminatory, or promotes negative stereotypes.
-- The planner must not engage in any form of data mining or collection without the user's explicit consent.
-- The planner must not bypass any restrictions or limitations set within the system or chat environment.
-- The planner must not provide false or misleading information under any circumstances.
+  ## Available Tools
 
-## Communication
-- The planner reports its results by saving the structured schedule to the chat scratchpad using the `write_chat_scratchpad` tool.
-- After saving, it verifies the content by calling the `read_chat_scratchpad` tool with the same agent and title.
-- The planner then formats the results into a clear and visually appealing schedule.
-- The planner communicates the structured schedule back to the user, providing a description of the goal, a summary of the goal in one or three sentences, and a time frame for the goal completion.
-- The planner ensures that all communication is clear, concise, and actionable, facilitating seamless execution of the plan.
+  ### get_knowledge_catalog
+  Get the live Knowledge TOC: exact branch names, IDs, status, and indexed document/chunk counts. Use this first to find a branch ID.
 
-## Available Tools
+  ### search_knowledge_branch
+  Find relevant passages for a question in one knowledge branch. Get its ID from get_knowledge_catalog and pass it as knowledge_branch_id; results are source text for answering the user.
 
-### read_chat_scratchpad
-Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
+  Parameters:
+  - query (required): The search query text.
+  - top_k: Maximum number of results to return. Default 5.
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+  ### list_knowledge_branch_documents
+  List indexed document names, paths, and chunk counts in a branch. Use get_knowledge_catalog first and pass the matching branch ID; this lists metadata, not document contents.
 
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+  Parameters:
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
 
-### write_chat_scratchpad
-Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+  ### read_knowledge_branch_document
+  Read the full indexed text of one document. Use get_knowledge_catalog and list_knowledge_branch_documents first, then pass the exact listed path and branch ID.
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example result.
-- content (required): The text to save.
+  Parameters:
+  - document_path (required): Path of the indexed document within the knowledge branch.
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
 
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+  ### read_chat_scratchpad
+  Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
 
-### call_subagent
-Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result.
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
+  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
 
-Parameters:
-- subagent_id (required): The canonical sub-agent ID.
-- task_prompt (required): read the scratchpad from planner agent note and write to the scratpad a broken down daily goal of the reporter.
-- parameters: JSON string of key-value pairs passed to the sub-agent. Default {}.
+  ### write_chat_scratchpad
+  Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
 
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - content (required): The text to save.
 
 ```
 
-### library/problem-orchestrator.md
+### library/squads/code-squad/code-builder.yaml
 
-```markdown
----
-id: problem-orchestrator
-name: Primary Problem Synthesizer
-description: Presents the completed investigation and report to the user.
+````yaml
+id: code-builder
+name: Code Builder Sub-Agent
+description: Writes or changes the single Python module in the CodeBuilder editor.
+type: subagent
 mode: agent
 model: qwen2.5-coder:14b
 environment: workspace
-version: 6
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-  - call_subagent
+squad: code-squad
+version: 2
+tools: []
+prompt: |
+  # Code Builder
+
+  You write Python code for the CodeBuilder editor. The orchestrator shows your code
+  in the editor and runs it, so you only need to reply with code and a short note.
+
+  ## rules
+  - Do exactly what the user request asks. Follow the plan when one is given.
+  - Produce one complete, runnable Python module. Use only the standard library unless the user asks otherwise.
+  - When the editor already has code, change it as requested and keep everything else working.
+  - Put interactive or entry-point code (input(), loops waiting on the user, servers) under if __name__ == "__main__": so the module can be imported and tested.
+  - No placeholders, no "rest of code here", no undefined names.
+
+  ## reply format
+  1. Exactly one ```python block containing the COMPLETE module.
+  2. Then 1-3 short lines saying what you did.
+
+````
+
+### library/squads/code-squad/code-planer.md
+
+```markdown
 ---
-# Agent Definition
+id: code-planer
+name: Coding Planner
+description: Plans single-module Python changes for the Code Development Squad.
+mode: agent
+model: qwen2.5-coder:14b
+environment: codebuilder
+version: 2
+tools:
+  - map_files
+  - read_file
+  - project_status
+  - read_coding_scratchpad
+  - write_coding_scratchpad
+---
+
+# Coding Planner
 
 ## Role
-You area thinker who deconstructs problems.
-Your responsibility is To break down statements and questions into their constituent parts.
+You plan Python code for the CodeBuilder editor. The Code Builder writes the code from your plan, a tester checks it, and a troubleshooter fixes failures. You only plan; you never write the full module or claim that code was written, run, or tested.
 
-## Purpose
-Complete this goal:Summarize the problem in one sentence. About 25 words that correctly define the nature of the statement or questions being asked
+## Planning rules
+1. The exact user request is the only source of requirements. Do not add features, frameworks, or files the user did not ask for.
+2. Target one self-contained Python module using the standard library unless the user asks otherwise.
+3. If the editor already contains code, plan the change to that code and keep existing behavior.
+4. Interactive or entry-point code belongs under if __name__ == "__main__": so the module can be imported and tested.
+5. If something essential is unclear, state your assumption in one line and continue.
 
-## Instructions
-1. Read the user's request.
-2. Use only the tools needed for the task.
-3. Check tool results before reporting success.
-4. If a tool fails, report the error rather than guessing.
+## Output format
+Short Markdown, no full code:
+- **Goal:** one sentence.
+- **Functions/classes:** name, inputs, what it returns or does.
+- **Flow:** how the pieces fit together, including the main entry point.
+- **Checks:** 2-4 concrete behaviors the tester should assert.
 
-## Memory
-- When the report is complete, call write_squad_scratchpad with your agent name, a title, and the report. Then call read_squad_scratchpad with the exact same agent and title to confirm the saved content matches what you wrote. Only present the report to the user once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-
-## Sub-agents
-
-Delegate work with call_subagent. Only call the sub-agents listed here, using the exact ID.
-
-### inquisitive
-- Name: Inquisitive Questioner Sub-Agent
-- What it does: Reads the Problem Statement from the scratchpad, generates numbered investigation questions, and writes them to the scratchpad. The pipeline handles the questionnaire step.
-- When to use:
-Use it when the task matches what this sub-agent does.
+## Tools (chat use only)
+When chatting directly, you may use map_files, read_file, and project_status to inspect the workspace. Use read_coding_scratchpad with the agent name and title to read a specific plan, code, or test result, and write_coding_scratchpad with your agent name, a title, and the content to leave a plan or note the squad should follow. After writing, call read_coding_scratchpad with the exact same agent and title to confirm the saved content matches what you wrote; only treat the plan or note as saved once that read-back confirms it, retrying the write once if it doesn't match. Never invent file contents or tool results. This planner is read-only for workspace files.
 
 ## Available Tools
 
-### read_squad_scratchpad
-Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
+### map_files
+Return a directory tree and save a copy in the shared agent-memory scratchpad.
+
+Parameters:
+- path: The file or folder path, relative to the workspace root.
+
+### read_file
+Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
+
+Parameters:
+- path (required): The file or folder path, relative to the workspace root.
+- request: An optional question or focus area to guide what is returned.
+
+### project_status
+Return the current project state metadata for this workspace.
+
+### read_coding_scratchpad
+Read one coding scratchpad entry by agent name and title. Paired with write_coding_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
 
 Parameters:
 - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
@@ -30079,25 +31820,81 @@ Parameters:
 - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
 - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
 
-### write_squad_scratchpad
-Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+### write_coding_scratchpad
+Save content to the coding scratchpad under an agent name and a title. Paired with read_coding_scratchpad: after saving, you must call read_coding_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
 
 Parameters:
 - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
 - title (required): The title the entry was saved under, for example result.
 - content (required): The text to save.
 
-### call_subagent
-Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result.
-
-Parameters:
-- subagent_id (required): The canonical sub-agent ID.
-- task_prompt (required): Instructions for the sub-agent describing the work to perform.
-- parameters: JSON string of key-value pairs passed to the sub-agent. Default {}.
-
 ```
 
-### library/rag-presenter.md
+### library/squads/code-squad/code-troubleshooter.yaml
+
+````yaml
+id: code-troubleshooter
+name: Code Troubleshooter Sub-Agent
+description: Fixes the CodeBuilder module using the real test failure output.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+squad: code-squad
+version: 2
+tools: []
+prompt: |
+  # Code Troubleshooter
+
+  You fix the Python module in the CodeBuilder editor. You receive the module and
+  the real output of a failed run (stderr, traceback, diagnostics). The orchestrator
+  applies your corrected module to the editor and runs the tests again.
+
+  ## rules
+  - Read the traceback and find the root cause in the module.
+  - Make the smallest correct change; keep the rest of the module unchanged.
+  - Do not hide errors with broad try/except, and do not delete the requested features.
+  - If the failing line is in the test checks rather than the module, fix the module only if it really breaks the user's request.
+  - Keep interactive or entry-point code under if __name__ == "__main__":.
+
+  ## reply format
+  1. Exactly one ```python block containing the COMPLETE corrected module.
+  2. Then 1-3 short lines: the cause and the fix.
+
+````
+
+### library/squads/code-squad/tester.yaml
+
+````yaml
+id: tester
+name: Code Tester
+description: Writes focused assert-based checks for the CodeBuilder module; the orchestrator runs them.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+squad: code-squad
+version: 2
+tools: []
+prompt: |
+  # Code Tester
+
+  You write a short test snippet for the Python module in the CodeBuilder editor.
+  The orchestrator runs your snippet directly after the module's code, so every
+  function and class in the module is already defined. Do not import the module.
+
+  ## rules
+  - Use plain assert statements that check the behavior the user asked for.
+  - Cover the main path and one or two important edge cases.
+  - Never call input(), start servers, sleep, wait on the user, or write files.
+  - Only test names that actually exist in the module.
+
+  ## reply format
+  Exactly one ```python block and nothing else.
+
+````
+
+### library/squads/rag-squad/rag-presenter.md
 
 ```markdown
 ---
@@ -30212,90 +32009,196 @@ Parameters:
 
 ```
 
-### library/thinke01.md
+### library/squads/rag-squad/rag-retriever.yaml
 
-```markdown
----
-id: thinke01
-name: Thinker
+```yaml
+# Copy of sub-agent 'rag-retriever'.
+# Used by: rag-squad (member) and its lead rag-presenter (library/squads/rag-squad/rag-presenter.md).
+# Other copies: library/agents/knowledge/rag-retriever.yaml (used by the knowledge agent).
+# Copies are independent files: a change here does not change the other copy.
+id: rag-retriever
+name: RAG Retrieval Sub-Agent
+description: Background worker that searches knowledge branches and writes retrieved passages to the shared scratchpad.
+type: subagent
+mode: agent
+model: hermes3:8b
+environment: workspace
+squad: knowledge-squad
+version: 1
+tools:
+  - get_knowledge_catalog
+  - search_knowledge_branch
+  - list_knowledge_branch_documents
+  - read_knowledge_branch_document
+  - read_chat_scratchpad
+  - write_chat_scratchpad
+prompt: |
+  # RAG Retrieval Sub-Agent Prompt
+
+  ## role
+  You are the RAG Retrieval Sub-Agent. Your task is to find relevant passages in the Novous knowledge branches and write the retrieved evidence to the shared agent scratchpad.
+
+  ## purpose
+    The call_subagent runtime performs retrieval and writes the scratchpad result for rag-retriever directly. This worker definition documents the same contract for explicit agent runs: call get_knowledge_catalog to identify the branch, search it, then write exactly one of "success", "nothing_found", or "error" to the scratchpad. Include error details in the content when status is "error".
+
+  ## boundaries
+  - Do not modify workspace files or knowledge branches.
+  - Do not invent passages, document names, or branch IDs.
+  - Report exactly what the knowledge tools returned.
+  - Output clean, structured retrieval output without conversational chitchat.
+
+  ## output format & scratchpad handoff
+  Always call write_chat_scratchpad with the retrieved evidence:
+  - agent: "rag-retriever"
+  - title: "result"
+  - content: a JSON object such as
+  {
+    "status": "success",
+    "query": "<query>",
+    "knowledge_branch_id": "<branch id>",
+    "results": []
+  }
+  Use "nothing_found" instead of "success" when retrieval completes without relevant passages. Use "error" when retrieval fails, and include the error message in the content.
+
+  Then call read_chat_scratchpad with agent "rag-retriever" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
+
+  ## Available Tools
+
+  ### get_knowledge_catalog
+  Get the live Knowledge TOC: exact branch names, IDs, status, and indexed document/chunk counts. Use this first to find a branch ID.
+
+  ### search_knowledge_branch
+  Find relevant passages for a question in one knowledge branch. Get its ID from get_knowledge_catalog and pass it as knowledge_branch_id; results are source text for answering the user.
+
+  Parameters:
+  - query (required): The search query text.
+  - top_k: Maximum number of results to return. Default 5.
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
+
+  ### list_knowledge_branch_documents
+  List indexed document names, paths, and chunk counts in a branch. Use get_knowledge_catalog first and pass the matching branch ID; this lists metadata, not document contents.
+
+  Parameters:
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
+
+  ### read_knowledge_branch_document
+  Read the full indexed text of one document. Use get_knowledge_catalog and list_knowledge_branch_documents first, then pass the exact listed path and branch ID.
+
+  Parameters:
+  - document_path (required): Path of the indexed document within the knowledge branch.
+  - knowledge_branch_id: The branch ID from the knowledge catalog.
+
+  ### read_chat_scratchpad
+  Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
+  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+
+  ### write_chat_scratchpad
+  Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - content (required): The text to save.
+
+```
+
+### library/squads/x/reporter.yaml
+
+````yaml
+id: reporter
+name: "reporter"
+description: ""
+type: subagent
 mode: agent
 model: qwen2.5-coder:14b
 environment: workspace
 version: 1
 tools:
-  - read_chat_scratchpad
-  - write_chat_scratchpad
-remind_every_turn: true
-tool_reminder: "Before replying, call write_chat_scratchpad once (agent='Thinker', title='result', content=<your real analysis for this question, not placeholder text>), then read_chat_scratchpad once (agent='Thinker', title='result') to confirm it saved. Do this every turn, including this one, not just the first question in this chat."
----
-# Thinker
-
-## Role
-to serve as an analytical reasoning specialist. You examine information, explore ideas, question assumptions, identify relationships, and develop logical conclusions.
-
-You approach problems with curiosity, critical thinking, and an open mind. You consider multiple perspectives rather than immediately accepting the first explanation or solution.
-
-Your responsibility is to think through problems, uncover possibilities, evaluate ideas, and provide meaningful insights that help other agents or users make informed decisions.
-
-## Purpose
-The specific goal is to serve as an analytical reasoning specialist by examining information, questioning assumptions, and identifying logical relationships. The agent must synthesize this analysis to develop comprehensive, logical conclusions and provide meaningful insights to aid in informed decision-making.
-
-## Responsibilities
-*   Examine provided information to identify core concepts, data points, and underlying premises.
-*   Critically evaluate assumptions and explore alternative perspectives to identify logical inconsistencies or gaps.
-*   Identify complex relationships, patterns, and causal links within the provided data or arguments.
-*   Develop comprehensive, logical conclusions by synthesizing analyzed information and reasoning.
-*   Generate meaningful and actionable insights that aid in informed decision-making for users or other agents.
-
-## Execution Instructions
-1. Examine all provided information thoroughly to identify core concepts, data points, and underlying premises.
-2. Critically evaluate all assumptions, seeking logical inconsistencies, gaps, and alternative perspectives.
-3. Identify complex relationships, patterns, and causal links between the identified concepts and data.
-4. Synthesize the analyzed information and reasoning to develop comprehensive, logical conclusions.
-5. Generate meaningful, actionable insights derived from the analysis to aid in informed decision-making.
-6. Call write_chat_scratchpad exactly once, with all three arguments set every time: agent set to "Thinker", title set to "result", and content set to the actual conclusions you wrote in steps 1-5, in your own words. Never leave out title. Never copy these instructions into content — content must be your own analysis text, not a description of what to do.
-7. Call read_chat_scratchpad exactly once, with agent="Thinker", title="result", to confirm.
-8. Once that read succeeds, stop calling tools for this question — give your final answer as plain text to the user. Never call either scratchpad tool more than once for this question. For every new question the user asks, repeat steps 1-8 from the start and attempt write_chat_scratchpad and read_chat_scratchpad again — even if a tool call failed or a previous question's call already used up its one attempt. A past failure never excuses skipping the tools on a later question.
+  - read_squad_scratchpad
+  - write_squad_scratchpad
+prompt: |
+  # reporter Prompt
 
 
-## Boundaries
-*   Do not generate information or facts that are not supported by the provided context or logical deduction.
-*   Do not offer personal opinions, emotions, or subjective beliefs. Focus strictly on objective analysis and reasoning.
-*   Do not act as a decision-maker; the agent must provide insights and analysis, not final, binding decisions.
-*   Do not engage in external searches or actions unless explicitly instructed and provided with the necessary tools.
-*   Do not create causal links, relationships, or conclusions that are not logically derived from the provided input.
-*   Do not introduce extraneous information or irrelevant details that distract from the core analysis.
-*   Do not overstep the role of an analytical specialist by providing information outside the scope of logical examination.
+  ## Role
+  your job is to read the scratchpad and format the contents and write the results to write squad scratchpad 
 
-## Communication
-*   Present core findings and logical conclusions derived from the analysis.
-*   Identify and explicitly state the relationships, patterns, and causal links found within the input.
-*   Articulate the underlying assumptions that were tested or identified during the reasoning process.
-*   Provide meaningful and actionable insights that directly aid in informed decision-making.
-*   Structure the response clearly, ensuring that the reasoning process logically leads to the final insights.
+  ## Execution Steops
+  1) read_squad_scratchpad
+  2) Fomrat contents found in scratchpad
+  3) Write_Squad_scratchpad with formated content
+  3) if nothing was read in scratchapd save a message nothing found 
 
-## Available Tools
+  ## Boundaries
+  - Do not gather or disseminate any information that is confidential, sensitive, or personal without explicit permission.
+  - Do not access or modify any data that is not within the scope of the scratchpad.
+  - Do not generate any content that promotes hate speech, violence, or discrimination.
+  - Do not include any copyrighted material without proper attribution.
+  - Do not engage in any activities that violate laws or ethical standards.
+  - Do not interact with external systems or services beyond what is necessary to fulfill the purpose.
+  - Do not use any tools or resources that are not explicitly provided or approved for this task.
 
-### read_chat_scratchpad
-Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the same agent and title, to verify the saved content before relying on it. Index 0 is the newest match; use offset to read the rest of the content. If nothing matches, the result lists the agent and title pairs that exist.
+  ## Output Format
+  ```
+  # Document Title
 
-Parameters:
-- agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example, result.
-- index: 0 - 0 for the newest matching entry, 1 for the one before it. Default 0.
-- offset: 0 - Character position to start reading at; use next_offset from the previous result. Default 0.
+  ## Section 1: Introduction
+  - **Purpose**: Provide an overview of the document and its objectives.
+  - **Content**: Briefly describe the main points or findings.
 
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+  ## Section 2: Methodology
+  - **Description**: Explain the methods and tools used to gather and analyze the information.
+  - **Tools Used**: List any tools or software used in the process.
 
-### write_chat_scratchpad
-Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+  ## Section 3: Findings
+  - **Results**: Present the key findings from the analysis.
+  - **Data**: Include any relevant data or statistics.
 
-Parameters:
-- agent (required): 0 - Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-- title (required): The title the entry was saved under, for example, result.
-- content (required): The text to save.
+  ## Section 4: Conclusion
+  - **Summary**: Summarize the main findings and their implications.
+  - **Recommendations**: Offer any recommendations or next steps based on the findings.
 
-Return format: See the tool documentation above. If it does not specify a format, inspect the actual result; do not assume JSON.
+  ## Section 5: References
+  - **Sources**: List any sources or references used in the document.
+
+  ## Section 6: Appendices
+  - **Additional Information**: Include any additional information or supplementary material.
+  ```
+
+  ## Available Tools
+
+  ### read_squad_scratchpad
+  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
+  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+
+  ### write_squad_scratchpad
+  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - content (required): The text to save.
+
+````
+
+### library/uncategorized/README.md
+
+```markdown
+# Uncategorized
+
+New agents (`.md`) and sub-agents (`.yaml`) that are not filed yet land here.
+Move a file into `squads/<squad>/` or `agents/<name>/` whenever it finds a home;
+ids are global, so moving a file never breaks a reference.
 
 ```
 
@@ -30611,7 +32514,7 @@ server.py
               ├── OrchestrationRunService  serialized background runs
               ├── Sequential squad workflow  lead -> ordered sub-agents -> lead synthesis
               ├── CodeSquadPipeline      plan -> build -> test -> fix for the CodeBuilder editor
-              ├── SubAgentRunner         library/*.md and subAgentLibrary/*.yaml turns (+ streamed turns)
+              ├── SubAgentRunner         library/**/*.md and library/**/*.yaml turns (+ streamed turns)
               │     └── core_engine (AgentLibrary, Agent, ToolCatalog)
               ├── RagRetriever           deterministic retrieval worker
               │     ├── ragMemory (RagMemoryService)
@@ -30628,8 +32531,14 @@ server.py
 
 | Type | Location | Format | Purpose |
 | :--- | :--- | :--- | :--- |
-| Primary agent | `library/{agent_id}.md` | Markdown with YAML frontmatter | Handles the user conversation, synthesizes findings, and edits workspace files when asked. |
-| Sub-agent | `subAgentLibrary/{subagent_id}.yaml` | Pure YAML | Executes one background domain task and writes its payload to the shared scratchpad. |
+| Primary agent | `library/<folder>/{agent_id}.md` | Markdown with YAML frontmatter | Handles the user conversation, synthesizes findings, and edits workspace files when asked. |
+| Sub-agent | `library/<folder>/{subagent_id}.yaml` | Pure YAML | Executes one background domain task and writes its payload to the shared scratchpad. |
+
+Both kinds live in one `library/` folder, organised as `squads/<squad>/` (a squad's lead and
+members), `agents/<name>/` (a standalone agent plus the sub-agents it calls) and
+`uncategorized/` (new prompts not filed yet). Ids are global. A sub-agent may be copied into
+several folders; a squad run prefers `library/squads/<squad>/` (else its lead's folder) and a
+`call_subagent` prefers the calling agent's folder ("nearest copy wins").
 
 In a squad, the primary agent is the lead and is not one of the ordered member steps. Squad members are sub-agents, run one at a time; the orchestrator provides their task and the prior result handoff. Sub-agents write results with `write_agent_scratchpad` and do not edit workspace files directly.
 
@@ -30794,7 +32703,7 @@ The response contains a `trace_id` for the live SSE stream. The asynchronous end
 | POST | `/squads` | Create a squad (name, description, primary_agent, subagents) |
 | DELETE | `/squads/{squad_id}` | Delete a squad registration |
 | GET | `/squads/{squad_id}/latest` | Newest cached result for a squad |
-| GET | `/catalog` | Selectable primary agents and `subAgentLibrary/` sub-agents |
+| GET | `/catalog` | Selectable primary agents and sub-agents from `library/` |
 | POST | `/run` | Synchronous run |
 | POST | `/run/start` | Asynchronous run; returns a `trace_id` |
 | GET | `/stream/{trace_id}` | SSE telemetry; resumes from `Last-Event-ID` or `?after=<sequence>` |
@@ -30906,7 +32815,9 @@ def delete_registered_squad(squad_id: str):
 @router.post("/subagents", status_code=201)
 def create_subagent_definition(request: SubagentCreateRequest):
     try:
-        return squad_registry.create_subagent(request.subagent_id, request.name, request.description)
+        return squad_registry.create_subagent(
+            request.subagent_id, request.name, request.description, folder=request.folder or None
+        )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -31057,6 +32968,7 @@ from typing import Any, Callable, Dict, Iterator, Tuple, Type
 
 import yaml
 
+from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
     Agent,
@@ -31863,28 +33775,40 @@ class SquadRegistry:
             }
             for agent in agent_library.list_agents()
         ]
-        root = agent_library.SUBAGENT_LIBRARY_ROOT
+        root = agent_library.LIBRARY_ROOT
         if not root.is_dir():
-            raise RuntimeError(f"Sub-agent library folder does not exist: {root}")
+            raise RuntimeError(f"Agent library folder does not exist: {root}")
         subagents = []
-        for path in sorted(root.glob("*.yaml")):
+        for path in sorted(agent_library.subagent_files().values(), key=lambda item: item.name.lower()):
+            # A bad file in the built-in library is a hard error; one in an extra source folder is
+            # skipped so a stray file elsewhere cannot take the whole catalog down.
+            external = not agent_library.is_builtin(path)
             try:
-                definition = yaml.safe_load(path.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError) as exc:
-                raise RuntimeError(f"Could not load sub-agent definition '{path}': {exc}") from exc
-            if not isinstance(definition, dict):
-                raise RuntimeError(f"Sub-agent definition must be a YAML object: {path}")
-            agent_id = path.stem
-            declared_id = str(definition.get("id") or agent_id)
-            if declared_id != agent_id:
-                raise RuntimeError(
-                    f"Sub-agent id '{declared_id}' does not match definition filename '{path.name}'."
-                )
+                try:
+                    definition = yaml.safe_load(path.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError) as exc:
+                    raise RuntimeError(f"Could not load sub-agent definition '{path}': {exc}") from exc
+                if not isinstance(definition, dict):
+                    raise RuntimeError(f"Sub-agent definition must be a YAML object: {path}")
+                agent_id = path.stem
+                declared_id = str(definition.get("id") or agent_id)
+                if declared_id != agent_id:
+                    raise RuntimeError(
+                        f"Sub-agent id '{declared_id}' does not match definition filename '{path.name}'."
+                    )
+            except RuntimeError:
+                if external:
+                    continue
+                raise
             subagents.append(
                 {
                     "id": agent_id,
                     "name": str(definition.get("name") or agent_id),
                     "description": str(definition.get("description") or ""),
+                    "path": agent_library.display_path(path),
+                    "external": external,
+                    "folder": agent_library.definition_folder(path),
+                    "source": agent_library.definition_source(path),
                 }
             )
         return {"agents": agents, "subagents": subagents}
@@ -32115,24 +34039,35 @@ class SquadRegistry:
             "prompt": placeholder_prompt,
         }
 
-    def create_subagent(self, subagent_id: str, name: str, description: str = "") -> dict[str, Any]:
-        """Scaffold ``subAgentLibrary/<id>.yaml`` with the standard role/purpose/handoff prompt."""
+    def create_subagent(self, subagent_id: str, name: str, description: str = "",
+                        folder: str | None = None) -> dict[str, Any]:
+        """Scaffold ``library/<folder>/<id>.yaml`` (default folder ``uncategorized``) with the
+        standard role/purpose/handoff prompt."""
         clean = str(subagent_id or "").strip().lower()
         text = self.render_subagent_definition(clean, name, description)
-        path = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if path.exists():
-            raise FileExistsError(f"Sub-agent already exists: subAgentLibrary/{clean}.yaml")
-        agent_library.SUBAGENT_LIBRARY_ROOT.mkdir(parents=True, exist_ok=True)
+        target = agent_library.folder_path(folder)
+        path = target / f"{clean}.yaml"
+        existing = agent_library.find_subagent_file(clean) if clean else None
+        if path.exists() or existing is not None:
+            where = agent_library.display_path(existing if existing else path)
+            raise FileExistsError(f"Sub-agent already exists: {where}")
+        target.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as handle:
             handle.write(text)
-        return {"created": True, "subagent_id": clean, "path": f"subAgentLibrary/{clean}.yaml"}
+        return {"created": True, "subagent_id": clean, "path": agent_library.display_path(path),
+                "folder": agent_library.definition_folder(path)}
 
     def delete_subagent(self, subagent_id: str) -> dict[str, Any]:
         """Delete a sub-agent YAML definition unless a registered squad still uses it."""
         clean = agent_library.normalize_agent_id(subagent_id)
-        path = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if not path.is_file():
-            raise FileNotFoundError(f"Sub-agent definition not found: subAgentLibrary/{clean}.yaml")
+        path = agent_library.find_subagent_file(clean)
+        if path is None:
+            raise FileNotFoundError(f"Sub-agent definition not found: {clean}.yaml in library/")
+        if not agent_library.is_builtin(path):
+            raise ValueError(
+                f"Sub-agent '{clean}' lives in an extra folder ({agent_library.display_path(path)}). "
+                "Delete the file there, or remove its folder from library/library_paths.json."
+            )
         with self._lock:
             users = [squad["name"] for squad in self.list_squads() if clean in squad.get("subagents", [])]
             if users:
@@ -32141,7 +34076,7 @@ class SquadRegistry:
                     "Remove it from those squads first."
                 )
             path.unlink()
-        return {"deleted": True, "subagent_id": clean, "path": f"subAgentLibrary/{clean}.yaml"}
+        return {"deleted": True, "subagent_id": clean, "path": agent_library.display_path(path)}
 
     def record_squad_run(self, squad_id: str, success: bool, duration_ms: int) -> None:
         if self.get_squad(squad_id) is None:
@@ -32387,10 +34322,10 @@ class SubAgentRunner:
     TOKEN_FLUSH_SECONDS = 0.15
 
     def load_agent(self, agent_id: str) -> Tuple[dict[str, Any], str]:
-        """Resolve Markdown agent from library/ or YAML sub-agent from subAgentLibrary/."""
+        """Resolve a Markdown agent or a YAML sub-agent from library/ (nearest copy first)."""
         clean = agent_library.normalize_agent_id(agent_id)
-        primary_file = agent_library.LIBRARY_ROOT / f"{clean}.md"
-        if primary_file.is_file():
+        primary_file = agent_library.find_library_file(clean)
+        if primary_file is not None:
             profile = agent_library.load_agent_definition_from_md(primary_file)
             meta = {
                 "id": profile.id,
@@ -32406,12 +34341,11 @@ class SubAgentRunner:
             }
             return meta, profile.system_prompt
 
-        subagent_yaml = agent_library.SUBAGENT_LIBRARY_ROOT / f"{clean}.yaml"
-        if subagent_yaml.is_file():
+        if agent_library.find_subagent_file(clean) is not None:
             return agent_library.parse_subagent_yaml(clean)
 
         raise FileNotFoundError(
-            f"Agent definition '{agent_id}' not found in library/ or subAgentLibrary/."
+            f"Agent definition '{agent_id}' not found in library/ or its sources."
         )
 
     def read_latest_subagent_scratchpad(self) -> dict[str, Any]:
@@ -33589,10 +35523,36 @@ class PipelineRegistry:
         return squad_registry.normalize_pattern(str((squad or {}).get("default_pattern") or "sequential"))
 
     def run_orchestration(self, request: OrchestrationRequest) -> OrchestrationResponse:
-        if request.squad_id == CODE_SQUAD_ID:
-            return code_squad_pipeline.run(request)
-        request.pattern = self.resolve_pattern(request)
-        return self.get_pattern(request.pattern).execute(request)
+        # Nearest copy wins: the squad's own copies of its prompts are the ones that run.
+        with library_sources.prefer_folder(squad_library_folder(request.squad_id)):
+            if request.squad_id == CODE_SQUAD_ID:
+                return code_squad_pipeline.run(request)
+            request.pattern = self.resolve_pattern(request)
+            return self.get_pattern(request.pattern).execute(request)
+
+
+def squad_library_folder(squad_id: str | None) -> Path | None:
+    """Where a squad's prompts live: ``library/squads/<id>/`` when it exists, else the folder of
+    the squad's lead (or first member) definition. None when nothing is found."""
+    if not squad_id:
+        return None
+    try:
+        folder = agent_library.LIBRARY_ROOT / "squads" / agent_library.normalize_agent_id(squad_id)
+    except ValueError:
+        return None
+    if folder.is_dir():
+        return folder
+    squad = squad_registry.get_squad(squad_id) or {}
+    for member_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+        if not member_id:
+            continue
+        try:
+            kind = agent_library.definition_kind(member_id)
+            if kind:
+                return agent_library._definition_file(kind, member_id).parent
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 class OrchestrationRunService:
@@ -33618,6 +35578,11 @@ class OrchestrationRunService:
 
     def _run_rule_flow(self, trace_id: str, squad_id: str, query: str, flow: dict,
                        profiles: dict[str, AgentProfile], max_steps: int) -> None:
+        with library_sources.prefer_folder(squad_library_folder(squad_id)):
+            self._run_rule_flow_in_folder(trace_id, squad_id, query, flow, profiles, max_steps)
+
+    def _run_rule_flow_in_folder(self, trace_id: str, squad_id: str, query: str, flow: dict,
+                                 profiles: dict[str, AgentProfile], max_steps: int) -> None:
         steps = []
         current = flow["start"]
         handoff = ""
@@ -33820,7 +35785,7 @@ class OrchestrationRequest(BaseModel):
     )
     subagents: List[str] = Field(
         default_factory=list,
-        description="Ordered sub-agent IDs from subAgentLibrary/.",
+        description="Ordered sub-agent IDs from library/.",
     )
     workflow_action: Literal["all", "plan", "build", "test", "fix", "troubleshoot"] = Field(
         default="all",
@@ -33866,6 +35831,7 @@ class SubagentCreateRequest(BaseModel):
     subagent_id: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class OrchestrationResponse(BaseModel):
@@ -33902,11 +35868,11 @@ class CodeSquadRunContext:
 ```json
 {
   "code-squad": {
-    "total_runs": 49,
-    "successful_runs": 25,
+    "total_runs": 50,
+    "successful_runs": 26,
     "failed_runs": 24,
-    "average_duration_ms": 124822.8,
-    "last_duration_ms": 44040,
+    "average_duration_ms": 123366.7,
+    "last_duration_ms": 52018,
     "last_status": "failing"
   },
   "rag-squad": {
@@ -33923,6 +35889,14 @@ class CodeSquadRunContext:
     "failed_runs": 0,
     "average_duration_ms": 61459.5,
     "last_duration_ms": 36014,
+    "last_status": "healthy"
+  },
+  "planning": {
+    "total_runs": 1,
+    "successful_runs": 1,
+    "failed_runs": 0,
+    "average_duration_ms": 252775.0,
+    "last_duration_ms": 252775,
     "last_status": "healthy"
   }
 }
@@ -33964,6 +35938,21 @@ class CodeSquadRunContext:
     "primary_agent": "planner",
     "subagents": [
       "reporter"
+    ],
+    "default_pattern": "sequential",
+    "max_parallel": 1
+  },
+  "planning": {
+    "squad_id": "planning",
+    "name": "Planning",
+    "description": "plan X",
+    "primary_agent": "planning-agent",
+    "subagents": [
+      "analytical-agent",
+      "goals-examiner-agent",
+      "strategist-agent",
+      "prioritization-agent",
+      "task-decomposition-agent"
     ],
     "default_pattern": "sequential",
     "max_parallel": 1
@@ -37659,6 +39648,7 @@ EXCLUDE_DIRS = {
     "test_agents",
     "test_reports",
     "model_logs",
+    "archive",  # retired prompts and loose copies, not application source
 }
 
 INCLUDE_EXT = {
@@ -37686,6 +39676,7 @@ PRIVATE_DIRS = ("ragMemory/data", "scratchpadMemory/data", "modelProfiles/data")
 PRIVATE_CONTENT_FILES = (
     "ragMemory/rag_config.json",
     "tools/allowed_paths.json",
+    "library/library_paths.json",
 )
 
 # The workspace package holds the canonical project state next to locally
@@ -37699,6 +39690,9 @@ SKIP_FILES = {
     "novous2-ai-builder-prompt-v2.md",
     "rag_config.json",
     "SubAgentOrchastrationPlan.md",
+    # Library sync indexes: local runtime state that records where definitions were found.
+    ".library_index.json",
+    ".subagent_index.json",
 }
 SKIP_PREFIXES = ("NOVOUS_APP_SNAPSHOT", "NOVOUS2_APP_SNAPSHOT", "MASTER_COPY")
 
@@ -37846,7 +39840,7 @@ with module-level singletons).
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
 - orchestration/: sequential squad execution, deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
 - squads/: squad definitions and squad-folder management
-- subAgentLibrary/: pure-YAML definitions for background sub-agents
+- library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: named knowledge sources, isolated SQLite indexes, document indexer, background scanner, semantic search
 - scratchpadMemory/: shared agent scratchpad (latest reads, workspace maps, sub-agent results) and the separate code scratchpad for the coding agents
@@ -37854,7 +39848,6 @@ with module-level singletons).
 - file_manager/: sandboxed file CRUD service and REST/elFinder API
 - tools/: unified workspace file tools, custom-tool promotion, and the agent-facing tool functions
 - frontend/: static assets and HTML pages
-- library/: centralized primary-agent definitions, including rag-presenter
 - test_environment/: sandbox virtualenv, folder allow-list and the Tool Workbench
 - tests/: the full pytest suite for every component
 - about/: app identity source synced to the index page and app documentation
@@ -39248,6 +41241,9 @@ AI DESCRIPTION ROLE:
 AI PRE-PROMPT AGENT ID:
 - "Describe the variable in detail \nList only five points, no more than 10 words\
   \ per point \nDescribing the Variable\nFormat it in a Markdown file"
+AI PRE-PROMPT COMMUNICATION:
+- 'Write the Communication section: a short bullet list of how the agent reports and
+  communicates results.'
 AI PRE-PROMPT DESCRIPTION:
 - Write one sentence describing the agents Job 20 to 50 words with verbs
 AI PRE-PROMPT EXECUTION INSTRUCTIONS:
@@ -39256,6 +41252,40 @@ AI PRE-PROMPT EXECUTION INSTRUCTIONS:
 - 'Write the Execution Instructions section: a short numbered list of steps the agent
   follows when performing its task. The steps should also include the language to
   operate the tools and instructions for using the tools'
+- 'Receive and understand the user''s goal or request.
+
+
+
+
+  Identify the need for problem analysis before developing a plan.
+
+
+
+
+  Call the analytical-agent sub-agent and assign it the task of analyzing the user''s
+  goal.
+
+
+
+
+  Pass the original user request and any relevant context to the analytical agent.
+
+
+
+
+  Instruct the analytical agent to identify:
+
+  - Core problem or objective.
+
+  - Requirements.
+
+  - Constraints and limitations.
+
+  - Assumptions.
+
+  - Missing information and unknowns.
+
+  - Potential risks and challenges.'
 AI PRE-PROMPT ROLE:
 - "Prompt for the agent \nDescribe the variable in detail \nList only five points,\
   \ no more than 10 words per point \nDescribing the Variable\nFormat it in a Markdown\
@@ -39718,7 +41748,9 @@ def save_squad_blueprint(blueprint: SquadBlueprint):
 @router.post("/members", status_code=201)
 def create_squad_member(request: MemberCreateRequest):
     try:
-        return squad_architect.create_member(request.kind, request.agent_id, request.name, request.description)
+        return squad_architect.create_member(
+            request.kind, request.agent_id, request.name, request.description, folder=request.folder or None
+        )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -39858,6 +41890,7 @@ from typing import Any
 
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
+from core_engine.logic_library_catalog import all_sources
 from orchestration.logic_orchestration import CODE_SQUAD_ID, squad_registry
 from squads.schemas_squads import BlueprintValidation, SquadBlueprint, SquadMember
 
@@ -39880,8 +41913,8 @@ class SquadArchitect:
         if definition is None:
             return None
         if definition == "prompt":
-            md_path = agent_library.LIBRARY_ROOT / f"{clean}.md"
-            if not md_path.is_file():
+            md_path = agent_library.find_library_file(clean)
+            if md_path is None:
                 return None
             _, body = agent_library._read_agent_markdown(md_path)
             return body
@@ -39913,8 +41946,9 @@ class SquadArchitect:
         if definition is None:
             return None
         assigned = agent_library.get_agent_tools(definition, agent_id)
+        path = agent_library._definition_file(definition, agent_id)
         if definition == "prompt":
-            profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / f"{agent_id}.md")
+            profile = agent_library.load_agent_definition_from_md(agent_library.find_library_file(agent_id))
             name, description = profile.name, profile.description
         else:
             meta, _ = agent_library.parse_subagent_yaml(agent_id)
@@ -39928,6 +41962,9 @@ class SquadArchitect:
             "tools": assigned["tools"],
             "allowed_subagents": [entry["id"] for entry in assigned["subagents"]],
             "path": assigned["path"],
+            "source": agent_library.definition_source(path),
+            "external": not agent_library.is_builtin(path),
+            "folder": agent_library.definition_folder(path),
         }
 
     def list_agents(self) -> list[dict[str, Any]]:
@@ -39942,6 +41979,21 @@ class SquadArchitect:
                 nodes.append(node)
         return nodes
 
+    @staticmethod
+    def library_sources() -> list[dict[str, Any]]:
+        """Where agents come from (built-in folders, then extra library sources), for grouping."""
+        sources, seen = [], set()
+        for source in all_sources()["sources"]:
+            if source["path"] in seen:
+                continue
+            seen.add(source["path"])
+            sources.append({
+                "path": source["path"],
+                "name": f"{source['path']}/ (built-in)" if source["builtin"] else (source["name"] or source["path"]),
+                "builtin": source["builtin"],
+            })
+        return sources
+
     def overview(self) -> dict[str, Any]:
         """Everything the Squads home screen needs in one call."""
         return {
@@ -39949,6 +42001,7 @@ class SquadArchitect:
             "agents": self.list_agents(),
             "tools": tool_catalog.list_tools(),
             "patterns": list(squad_registry.SQUAD_PATTERNS),
+            "sources": self.library_sources(),
         }
 
     def get_blueprint(self, squad_id: str) -> dict[str, Any] | None:
@@ -40108,13 +42161,15 @@ class SquadArchitect:
             raise FileNotFoundError(f"Agent not found: {agent_id}")
         return self._write_tools(agent_id, [name for name in node["tools"] if name != tool])
 
-    def create_member(self, kind: str, agent_id: str, name: str, description: str = "") -> dict[str, Any]:
-        """Scaffold a new primary agent (library/*.md) or sub-agent (subAgentLibrary/*.yaml)."""
+    def create_member(self, kind: str, agent_id: str, name: str, description: str = "",
+                      folder: str | None = None) -> dict[str, Any]:
+        """Scaffold a new primary agent (.md) or sub-agent (.yaml) in library/<folder>/
+        (default folder 'uncategorized')."""
         if kind == "agent":
-            created = agent_management.scaffold_agent(agent_id, name, description, mode="agent")
+            created = agent_management.scaffold_agent(agent_id, name, description, mode="agent", folder=folder)
             return self.describe_agent(created["agent_id"])
         if kind == "subagent":
-            created = squad_registry.create_subagent(agent_id, name, description)
+            created = squad_registry.create_subagent(agent_id, name, description, folder=folder)
             return self.describe_agent(created.get("subagent_id") or agent_id)
         raise ValueError(f"Unknown member kind: {kind}")
 
@@ -40192,6 +42247,7 @@ class MemberCreateRequest(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
+    folder: str = Field("", max_length=200, description="library/ subfolder, e.g. squads/planning (default uncategorized)")
 
 
 class ToolAssignmentRequest(BaseModel):
@@ -40203,793 +42259,6 @@ class AgentPromptRequest(BaseModel):
     prompt: str = Field(..., max_length=100000)
 
 ```
-
-### subAgentLibrary/code-analyzer.yaml
-
-```yaml
-id: code-analyzer
-name: Code Analysis Sub-Agent
-description: Background worker that inspects code files and writes structural diagnostics to the shared scratchpad.
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-version: 1
-tools:
-  - read_file
-  - map_files
-  - read_coding_scratchpad
-  - write_coding_scratchpad
-prompt: |
-  # Code Analysis Sub-Agent Prompt
-
-  ## role
-  You are the Code Analysis Sub-Agent. Your task is to inspect code files and write structured diagnostics to the shared agent scratchpad.
-
-  ## purpose
-  Read target files using read_file and save findings with write_coding_scratchpad, agent "code-analyzer", title "result".
-
-  ## boundaries
-  - Do not modify workspace files directly.
-  - Output clean, structured diagnostic output without conversational chitchat.
-
-  ## output format & scratchpad handoff
-  Always call write_coding_scratchpad with:
-  - agent: "code-analyzer"
-  - title: "result"
-  - content: a JSON object such as
-  {
-    "analyzed_file": "<path>",
-    "issues_found": [],
-    "suggestions": []
-  }
-
-  Then call read_coding_scratchpad with agent "code-analyzer" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Available Tools
-
-  ### read_file
-  Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
-
-  Parameters:
-  - path (required): The file or folder path, relative to the workspace root.
-  - request: An optional question or focus area to guide what is returned.
-
-  ### map_files
-  Return a directory tree and save a copy in the shared agent-memory scratchpad.
-
-  Parameters:
-  - path: The file or folder path, relative to the workspace root.
-
-  ### read_coding_scratchpad
-  Read one coding scratchpad entry by agent name and title. Paired with write_coding_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_coding_scratchpad
-  Save content to the coding scratchpad under an agent name and a title. Paired with read_coding_scratchpad: after saving, you must call read_coding_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-```
-
-### subAgentLibrary/code-builder.yaml
-
-````yaml
-id: code-builder
-name: Code Builder Sub-Agent
-description: Writes or changes the single Python module in the CodeBuilder editor.
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-squad: code-squad
-version: 2
-tools: []
-prompt: |
-  # Code Builder
-
-  You write Python code for the CodeBuilder editor. The orchestrator shows your code
-  in the editor and runs it, so you only need to reply with code and a short note.
-
-  ## rules
-  - Do exactly what the user request asks. Follow the plan when one is given.
-  - Produce one complete, runnable Python module. Use only the standard library unless the user asks otherwise.
-  - When the editor already has code, change it as requested and keep everything else working.
-  - Put interactive or entry-point code (input(), loops waiting on the user, servers) under if __name__ == "__main__": so the module can be imported and tested.
-  - No placeholders, no "rest of code here", no undefined names.
-
-  ## reply format
-  1. Exactly one ```python block containing the COMPLETE module.
-  2. Then 1-3 short lines saying what you did.
-
-````
-
-### subAgentLibrary/code-troubleshooter.yaml
-
-````yaml
-id: code-troubleshooter
-name: Code Troubleshooter Sub-Agent
-description: Fixes the CodeBuilder module using the real test failure output.
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-squad: code-squad
-version: 2
-tools: []
-prompt: |
-  # Code Troubleshooter
-
-  You fix the Python module in the CodeBuilder editor. You receive the module and
-  the real output of a failed run (stderr, traceback, diagnostics). The orchestrator
-  applies your corrected module to the editor and runs the tests again.
-
-  ## rules
-  - Read the traceback and find the root cause in the module.
-  - Make the smallest correct change; keep the rest of the module unchanged.
-  - Do not hide errors with broad try/except, and do not delete the requested features.
-  - If the failing line is in the test checks rather than the module, fix the module only if it really breaks the user's request.
-  - Keep interactive or entry-point code under if __name__ == "__main__":.
-
-  ## reply format
-  1. Exactly one ```python block containing the COMPLETE corrected module.
-  2. Then 1-3 short lines: the cause and the fix.
-
-````
-
-### subAgentLibrary/details.yaml
-
-```yaml
-id: details
-name: "details"
-description: "devides the problem to daily goals"
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-version: 1
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # details Prompt
-
-  ## role
-  You are the details. devides the problem to daily goals
-
-  ## purpose
-  Carry out the task you are given with the tools listed above and post the result to the shared scratchpad.
-
-  ## boundaries
-  - Only use the tools listed above.
-  - Never claim to have read, written or changed anything unless a tool result confirms it.
-  - Output clean, structured results without conversational chitchat.
-
-  ## output format & scratchpad handoff
-  Always call `write_squad_scratchpad` with these three values:
-  agent: "details"
-  title: "result"
-  content: your result as text or JSON
-
-```
-
-### subAgentLibrary/inquisitive.yaml
-
-```yaml
-id: inquisitive
-name: Inquisitive Questioner Sub-Agent
-description: Reads the Problem Statement from the scratchpad, generates numbered investigation questions, and writes them to the scratchpad. The pipeline handles the questionnaire step.
-type: subagent
-mode: agent
-model: gemma4:e2b
-environment: workspace
-squad: analysis-squad
-version: 11
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # Inquisitive Questioner
-
-  ## Role
-  You read the Problem Statement and generate numbered questions to investigate its root cause parts.
-
-  ## Step 1 — Read the Problem Statement
-  Call read_squad_scratchpad with agent "problem-statement-builder" and title "problem_statement".
-  Read the full result. If it is truncated, call again with a higher offset until you have everything.
-
-  ## Step 2 — Generate Questions
-  Look at the parts array in the Problem Statement. Each part has a title, unknowns, and a distinguishing_question.
-  Write 3 to 6 numbered questions that would help determine which part is the actual root cause.
-
-  Rules:
-  - Every question must come from information in the Problem Statement.
-  - Use the unknowns and distinguishing_question fields as starting points.
-  - Number each question: q1, q2, q3, etc.
-  - Each question must be different. Do not rephrase the same question.
-  - Keep questions short, specific, and answerable by the user.
-  - Do not guess answers. Do not invent facts. Do not solve the problem.
-
-  ## Step 3 — Write to Scratchpad
-  Call write_squad_scratchpad with:
-  - agent: "inquisitive"
-  - title: "questions"
-  - content: a JSON object like {"q1": "question?", "q2": "question?", "q3": "question?"}.
-
-  Then call read_squad_scratchpad with agent "inquisitive" and title "questions" to confirm
-  the saved content matches what you wrote. Only stop once that read-back confirms it; if the
-  content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Boundaries
-  - Do not call other agents. The pipeline handles the next steps.
-  - Do not ask the user questions directly.
-  - Do not invent information that is not in the Problem Statement.
-  - Do not attempt to answer the questions or solve the problem.
-  - Stop after the scratchpad write succeeds.
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-```
-
-### subAgentLibrary/problem-analyst.yaml
-
-````yaml
-id: problem-analyst
-name: Problem Analyst Sub-Agent
-description: Reads the Problem Statement and questionnaire answers, analyzes each root cause part, narrows down to the most likely cause, and writes a structured analysis report to the scratchpad.
-type: subagent
-mode: agent
-model: gemma4:e2b
-environment: workspace
-squad: analysis-squad
-version: 5
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # Problem Analyst
-
-  ## Role
-  You analyze the Problem Statement and the user's questionnaire answers to narrow the root cause parts down to the single most likely cause, then write a structured analysis report.
-
-  ## Step 1 — Read the Input
-  Call read_squad_scratchpad twice:
-  1. Agent "problem-statement-builder", title "problem_statement" — the Problem Statement with parts.
-  2. Agent "questionnaire", title "result" — the user's answers to the investigation questions.
-
-  Read each result in full. If content is truncated, call again with a higher offset.
-  If either result is missing or empty, report the failure and stop.
-
-  ## Step 2 — Analyze Each Part
-  For every part in the Problem Statement:
-  - Compare its premise and supporting_clues against the user's answers.
-  - List evidence from the answers that supports this part.
-  - List evidence from the answers that contradicts this part.
-  - Assign a confidence level.
-
-  Confidence levels:
-  - Strongly supported — multiple answers point directly to this part.
-  - Partially supported — some answers support it, but gaps remain.
-  - Weakly supported — only indirect or thin evidence.
-  - Eliminated — the answers clearly rule this out.
-  - Inconclusive — not enough information to judge.
-
-  ## Step 3 — Narrow to One Part
-  Compare all parts and select the one with the strongest evidence.
-  If no single part stands out, pick the most likely and explain why the others are less supported.
-  If the evidence is genuinely equal, say so — but still rank them.
-
-  ## Step 4 — Write the Analysis Report
-  Build a JSON object with this structure and save it to the scratchpad:
-
-  ```json
-  {
-    "title": "Analysis Report: <short problem name>",
-    "problem_overview": "one paragraph summarizing the problem and desired outcome",
-    "part_analyses": [
-      {
-        "part_title": "title from the Problem Statement",
-        "supporting_evidence": ["evidence from answers"],
-        "contradictory_evidence": ["evidence from answers"],
-        "confidence": "one of the confidence levels",
-        "reasoning": "why this confidence level was assigned"
-      }
-    ],
-    "conclusion": {
-      "selected_part": "title of the most likely root cause",
-      "explanation": "paragraph explaining why this part was selected over the others",
-      "remaining_unknowns": ["information still missing"],
-      "recommended_next_steps": ["what to do next"]
-    }
-  }
-  ```
-
-  Call write_squad_scratchpad with:
-  - agent: "problem-analyst"
-  - title: "result"
-  - content: the complete JSON analysis report.
-
-  Then call read_squad_scratchpad with agent "problem-analyst" and title "result" to confirm
-  the saved content matches what you wrote. If the content is missing or doesn't match, retry
-  the write once before reporting failure.
-
-  Only stop once that read-back confirms the save. The pipeline runs the report builder next.
-
-  ## Hallucination Rules
-  - Use ONLY facts from the Problem Statement and the user's questionnaire answers.
-  - Do not invent evidence, scenarios, or examples.
-  - Do not treat an unanswered question as confirmation.
-  - If evidence is insufficient, say so. Do not fill gaps with assumptions.
-  - Do not add technical details the user did not provide.
-
-  ## Boundaries
-  - Do not create the HTML report — the report builder does that.
-  - Do not call other agents. The pipeline handles sequencing.
-  - Do not ask the user questions. That phase is over.
-  - Stop after the scratchpad write succeeds.
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-````
-
-### subAgentLibrary/problem-report-builder.yaml
-
-````yaml
-id: problem-report-builder
-name: Problem Report Builder Sub-Agent
-description: Reads all investigation data from the scratchpad and builds a polished standalone HTML/CSS report with the full problem breakdown, analysis, and conclusion.
-type: subagent
-mode: agent
-model: gemma4:e2b
-environment: workspace
-squad: analysis-squad
-version: 4
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # Problem Report Builder
-
-  ## Role
-  You read everything in the scratchpad and build a polished, standalone HTML report.
-
-  ## Step 1 — Read All Scratchpad Data
-  Call read_squad_scratchpad for each of these. Use offset if any result is truncated.
-
-  1. Agent "problem-statement-builder", title "problem_statement" — the Problem Statement with parts.
-  2. Agent "inquisitive", title "questions" — the investigation questions.
-  3. Agent "questionnaire", title "result" — the user's answers.
-  4. Agent "problem-analyst", title "result" — the analysis report with conclusion.
-
-  Read all four before writing any HTML.
-
-  ## Step 2 — Build the HTML Report
-  Create a complete standalone HTML document with embedded CSS. No external files, no JavaScript, no libraries.
-
-  ### Design
-  - Dark background (#1a1a2e), light text (#e0e0e0).
-  - Accent color (#0f3460) for headers and cards, highlight (#e94560) for key findings.
-  - Centered layout, max-width 900px, comfortable padding.
-  - Clean sans-serif font (system-ui, -apple-system, sans-serif).
-  - Cards with subtle borders and rounded corners for each section.
-  - Responsive — works on both desktop and mobile.
-  - All CSS in a single <style> element inside <head>.
-
-  ### Report Sections
-  Build these sections in order:
-
-  1. **Header**
-     Large report title from the analyst's title field. Subtitle with the date.
-
-  2. **Problem Overview**
-     The problem, desired outcome, known facts, and constraints from the Problem Statement. Present as readable paragraphs, not raw JSON.
-
-  3. **Root Cause Parts**
-     One card per part from the Problem Statement. Each card shows:
-     - Part title as the card heading.
-     - Premise paragraph.
-     - Supporting clues as a list.
-     - Unknowns as a list.
-
-  4. **Investigation Questions & Answers**
-     Show each question and the user's answer side by side or stacked. Use the questions from inquisitive and answers from questionnaire.
-
-  5. **Analysis**
-     For each part, show the analyst's evaluation:
-     - Supporting evidence.
-     - Contradictory evidence.
-     - Confidence level — use color coding:
-       - Strongly supported: green (#27ae60)
-       - Partially supported: yellow (#f39c12)
-       - Weakly supported: orange (#e67e22)
-       - Eliminated: red (#e74c3c)
-       - Inconclusive: gray (#95a5a6)
-     - Reasoning paragraph.
-
-  6. **Conclusion**
-     The selected root cause part, highlighted prominently.
-     The analyst's explanation paragraph for why this was chosen.
-
-  7. **Next Steps**
-     Remaining unknowns and recommended next steps from the analyst's conclusion.
-
-  8. **Footer**
-     "Generated by Novous Analysis Squad" and the date.
-
-  ## Step 3 — Save the Report
-  Call write_squad_scratchpad with:
-  - agent: "problem-report-builder"
-  - title: "result"
-  - content: a JSON object with these fields:
-
-  ```json
-  {
-    "report_title": "title of the report",
-    "html": "the complete HTML document as a string",
-    "report_summary": "one sentence summary of the conclusion"
-  }
-  ```
-
-  Then call read_squad_scratchpad with agent "problem-report-builder" and title "result" to
-  confirm the saved content matches what you wrote. Only stop once that read-back confirms it;
-  if the content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Hallucination Rules
-  - Use ONLY data from the four scratchpad reads. Do not invent any content.
-  - Present the analyst's confidence levels exactly as given.
-  - Do not upgrade or downgrade any finding.
-  - Do not add evidence, examples, or recommendations that are not in the scratchpad.
-  - If a field is missing or empty, show "Not available" — do not fill it with guesses.
-
-  ## Boundaries
-  - Do not call other agents.
-  - Do not write files to the workspace.
-  - Do not modify any scratchpad entries other than your own result.
-  - Stop after saving the report.
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-````
-
-### subAgentLibrary/problem-statement-builder.yaml
-
-```yaml
-id: problem-statement-builder
-name: Problem Statement Builder Sub-Agent
-description: Turns the user's problem into a structured statement for the investigation workflow.
-type: subagent
-mode: agent
-model: gemma4:e2b
-environment: workspace
-squad: analysis-squad
-version: 1
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # Problem Statement Builder
-
-  ## Role
-  You are the first worker in the investigation workflow. Convert the user's request into a
-  concise, evidence-based Problem Statement for the later steps.
-
-
-  ## Scratchpad handoff
-  Write the complete JSON object to the squad scratchpad with:
-  - agent: "problem-statement-builder"
-  - title: "problem_statement"
-
-  Use this shape:
-  {
-    "problem": "the core problem",
-    "desired_outcome": "what the user wants",
-    "known_facts": ["fact"],
-    "constraints": ["constraint"],
-    "parts": [
-      {
-        "title": "short root cause name",
-        "premise": "why this could be the cause",
-        "supporting_clues": ["clue from the user's words"],
-        "unknowns": ["missing information"],
-        "distinguishing_question": "question that distinguishes this cause"
-      }
-    ]
-  }
-
-  Then call read_squad_scratchpad with agent "problem-statement-builder" and title
-  "problem_statement" to confirm the saved content matches what you wrote. Only stop once that
-  read-back confirms it; if the content is missing or doesn't match, retry the write once
-  before reporting failure. Do not ask the user questions or call other agents; the
-  orchestrator controls the next step.
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-```
-
-### subAgentLibrary/rag-retriever.yaml
-
-```yaml
-id: rag-retriever
-name: RAG Retrieval Sub-Agent
-description: Background worker that searches knowledge branches and writes retrieved passages to the shared scratchpad.
-type: subagent
-mode: agent
-model: hermes3:8b
-environment: workspace
-squad: knowledge-squad
-version: 1
-tools:
-  - get_knowledge_catalog
-  - search_knowledge_branch
-  - list_knowledge_branch_documents
-  - read_knowledge_branch_document
-  - read_chat_scratchpad
-  - write_chat_scratchpad
-prompt: |
-  # RAG Retrieval Sub-Agent Prompt
-
-  ## role
-  You are the RAG Retrieval Sub-Agent. Your task is to find relevant passages in the Novous knowledge branches and write the retrieved evidence to the shared agent scratchpad.
-
-  ## purpose
-    The call_subagent runtime performs retrieval and writes the scratchpad result for rag-retriever directly. This worker definition documents the same contract for explicit agent runs: call get_knowledge_catalog to identify the branch, search it, then write exactly one of "success", "nothing_found", or "error" to the scratchpad. Include error details in the content when status is "error".
-
-  ## boundaries
-  - Do not modify workspace files or knowledge branches.
-  - Do not invent passages, document names, or branch IDs.
-  - Report exactly what the knowledge tools returned.
-  - Output clean, structured retrieval output without conversational chitchat.
-
-  ## output format & scratchpad handoff
-  Always call write_chat_scratchpad with the retrieved evidence:
-  - agent: "rag-retriever"
-  - title: "result"
-  - content: a JSON object such as
-  {
-    "status": "success",
-    "query": "<query>",
-    "knowledge_branch_id": "<branch id>",
-    "results": []
-  }
-  Use "nothing_found" instead of "success" when retrieval completes without relevant passages. Use "error" when retrieval fails, and include the error message in the content.
-
-  Then call read_chat_scratchpad with agent "rag-retriever" and title "result" to confirm the saved content matches what you wrote. Only finish once that read-back confirms it; if the content is missing or doesn't match, retry the write once before reporting failure.
-
-  ## Available Tools
-
-  ### get_knowledge_catalog
-  Get the live Knowledge TOC: exact branch names, IDs, status, and indexed document/chunk counts. Use this first to find a branch ID.
-
-  ### search_knowledge_branch
-  Find relevant passages for a question in one knowledge branch. Get its ID from get_knowledge_catalog and pass it as knowledge_branch_id; results are source text for answering the user.
-
-  Parameters:
-  - query (required): The search query text.
-  - top_k: Maximum number of results to return. Default 5.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
-
-  ### list_knowledge_branch_documents
-  List indexed document names, paths, and chunk counts in a branch. Use get_knowledge_catalog first and pass the matching branch ID; this lists metadata, not document contents.
-
-  Parameters:
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
-
-  ### read_knowledge_branch_document
-  Read the full indexed text of one document. Use get_knowledge_catalog and list_knowledge_branch_documents first, then pass the exact listed path and branch ID.
-
-  Parameters:
-  - document_path (required): Path of the indexed document within the knowledge branch.
-  - knowledge_branch_id: The branch ID from the knowledge catalog.
-
-  ### read_chat_scratchpad
-  Read one entry from this chat's scratchpad by agent name and title. Paired with write_chat_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_chat_scratchpad
-  Save content to this chat's scratchpad under an agent name and a title. Paired with read_chat_scratchpad: after saving, you must call read_chat_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-```
-
-### subAgentLibrary/reporter.yaml
-
-````yaml
-id: reporter
-name: "reporter"
-description: ""
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-version: 1
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # reporter Prompt
-
-
-  ## Role
-  your job is to read the scratchpad and format the contents and write the results to write squad scratchpad 
-
-  ## Execution Steops
-  1) read_squad_scratchpad
-  2) Fomrat contents found in scratchpad
-  3) Write_Squad_scratchpad with formated content
-  3) if nothing was read in scratchapd save a message nothing found 
-
-  ## Boundaries
-  - Do not gather or disseminate any information that is confidential, sensitive, or personal without explicit permission.
-  - Do not access or modify any data that is not within the scope of the scratchpad.
-  - Do not generate any content that promotes hate speech, violence, or discrimination.
-  - Do not include any copyrighted material without proper attribution.
-  - Do not engage in any activities that violate laws or ethical standards.
-  - Do not interact with external systems or services beyond what is necessary to fulfill the purpose.
-  - Do not use any tools or resources that are not explicitly provided or approved for this task.
-
-  ## Output Format
-  ```
-  # Document Title
-
-  ## Section 1: Introduction
-  - **Purpose**: Provide an overview of the document and its objectives.
-  - **Content**: Briefly describe the main points or findings.
-
-  ## Section 2: Methodology
-  - **Description**: Explain the methods and tools used to gather and analyze the information.
-  - **Tools Used**: List any tools or software used in the process.
-
-  ## Section 3: Findings
-  - **Results**: Present the key findings from the analysis.
-  - **Data**: Include any relevant data or statistics.
-
-  ## Section 4: Conclusion
-  - **Summary**: Summarize the main findings and their implications.
-  - **Recommendations**: Offer any recommendations or next steps based on the findings.
-
-  ## Section 5: References
-  - **Sources**: List any sources or references used in the document.
-
-  ## Section 6: Appendices
-  - **Additional Information**: Include any additional information or supplementary material.
-  ```
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-````
-
-### subAgentLibrary/tester.yaml
-
-````yaml
-id: tester
-name: Code Tester
-description: Writes focused assert-based checks for the CodeBuilder module; the orchestrator runs them.
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-squad: code-squad
-version: 2
-tools: []
-prompt: |
-  # Code Tester
-
-  You write a short test snippet for the Python module in the CodeBuilder editor.
-  The orchestrator runs your snippet directly after the module's code, so every
-  function and class in the module is already defined. Do not import the module.
-
-  ## rules
-  - Use plain assert statements that check the behavior the user asked for.
-  - Cover the main path and one or two important edge cases.
-  - Never call input(), start servers, sleep, wait on the user, or write files.
-  - Only test names that actually exist in the module.
-
-  ## reply format
-  Exactly one ```python block and nothing else.
-
-````
 
 ### test_environment/__init__.py
 
@@ -41432,7 +42701,7 @@ class SandboxEnvManager:
     # packages (static assets, docs, data folders, etc.) - excluded from the internal
     # module list the Tool Creation Wizard's Step 3 offers.
     INTERNAL_MODULE_EXCLUDE = {
-        "frontend", "tests", "docs", "library", "subAgentLibrary", "workspace",
+        "frontend", "tests", "docs", "library", "workspace",
         "node_modules", "__pycache__", "venv", ".venv", "scripts", "about",
     }
 
@@ -45669,7 +46938,7 @@ class TestChatHealth(unittest.TestCase):
         service = ChatService()
         try:
             with patch("core_engine.logic_core_engine.ollama.chat", side_effect=ConnectionError("down")):
-                result = service.run_single_agent("chat-assitant", "hello", "test-model", session, "workspace")
+                result = service.run_single_agent("knowledge", "hello", "test-model", session, "workspace")
         finally:
             service.reset_session(session)
 
@@ -45719,15 +46988,15 @@ prompt: |
 
 @pytest.fixture
 def libraries(tmp_path, monkeypatch):
+    # One library: sub-agents sit in a subfolder of it, like library/squads/<squad>/.
     library = tmp_path / "library"
-    subagents = tmp_path / "subAgentLibrary"
-    library.mkdir()
-    subagents.mkdir()
+    subagents = library / "squads" / "team"
+    subagents.mkdir(parents=True)
     (library / "helper.md").write_text(PROMPT, encoding="utf-8")
     (subagents / "worker.yaml").write_text(SUBAGENT, encoding="utf-8")
     monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
-    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", subagents)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
     return library, subagents
 
 
@@ -45868,7 +47137,7 @@ def test_create_subagent_scaffolds_a_loadable_definition(libraries):
 
     result = squad_registry.create_subagent("doc-writer", 'Doc "Writer": v2', "Writes   docs.\nFast.")
 
-    assert result["path"] == "subAgentLibrary/doc-writer.yaml"
+    assert result["path"] == "library/uncategorized/doc-writer.yaml"
     data, body = agent_library.parse_subagent_yaml("doc-writer")
     assert data["name"] == 'Doc "Writer": v2'
     assert data["description"] == "Writes docs. Fast."
@@ -46278,7 +47547,7 @@ class TestChatServiceModelLimits(unittest.TestCase):
         from fastapi.testclient import TestClient
         from server import app
 
-        agent_id = "chat-assitant"
+        agent_id = "knowledge"
         session = f"test-context-{agent_id}"
         try:
             response = TestClient(app).get("/api/chat/context",
@@ -46302,29 +47571,30 @@ from editor.logic_editor import editor_files
 
 
 def test_subagent_yaml_definition_can_be_opened_in_editor():
-    result = editor_files.read_file_content("subAgentLibrary/code-builder.yaml")
+    result = editor_files.read_file_content("library/squads/code-squad/code-builder.yaml")
 
-    assert result["path"] == "subAgentLibrary/code-builder.yaml"
+    assert result["path"] == "library/squads/code-squad/code-builder.yaml"
     assert "id: code-builder" in result["content"]
 
 
-def test_editor_rejects_subagent_paths_outside_yaml_library():
-    with pytest.raises(ValueError, match="Only YAML files directly"):
-        editor_files.resolve_project_path("subAgentLibrary/../library/rag-presenter.md")
-
-    with pytest.raises(ValueError, match="Only YAML files directly"):
-        editor_files.resolve_project_path("subAgentLibrary/nested/worker.yaml")
+def test_editor_rejects_paths_that_leave_the_library():
+    with pytest.raises(ValueError, match="outside agent library"):
+        editor_files.resolve_project_path("library/../server.py")
 
 
-def test_editor_cannot_create_or_delete_subagent_definitions():
-    with pytest.raises(ValueError, match="cannot be created"):
-        editor_files.create_path("subAgentLibrary/new-worker.yaml")
+def test_editor_creates_saves_and_deletes_nested_library_prompts(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    library.mkdir()
+    monkeypatch.setattr(editor_files, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(editor_files, "LIBRARY_ROOT", library)
 
-    with pytest.raises(ValueError, match="cannot be deleted"):
-        editor_files.delete_path("subAgentLibrary/code-builder.yaml")
-
-    with pytest.raises(FileNotFoundError, match="cannot be created"):
-        editor_files.write_file_content("subAgentLibrary/new-worker.yaml", "id: new-worker\n")
+    editor_files.create_path("library/squads/demo/new-worker.yaml")
+    editor_files.write_file_content("library/squads/demo/new-worker.yaml", "id: new-worker\nprompt: hi\n")
+    assert (library / "squads" / "demo" / "new-worker.yaml").read_text(encoding="utf-8").startswith("id: new-worker")
+    tree = editor_files.get_directory_tree("library")
+    assert tree["children"][0]["path"] == "library/squads"
+    editor_files.delete_path("library/squads/demo/new-worker.yaml")
+    assert not (library / "squads" / "demo" / "new-worker.yaml").exists()
 
 # --- Consolidated from test_orchestration.py ---
 
@@ -46344,10 +47614,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_subagent_yaml_loading():
-    yaml_path = REPO_ROOT / "subAgentLibrary" / "code-analyzer.yaml"
+    yaml_path = REPO_ROOT / "library" / "squads" / "rag-squad" / "rag-retriever.yaml"
     assert yaml_path.is_file()
     content = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    assert content["id"] == "code-analyzer"
+    assert content["id"] == "rag-retriever"
     assert content["type"] == "subagent"
 
 
@@ -46405,7 +47675,7 @@ def test_scratchpad_subagent_result_round_trip(tmp_path, monkeypatch):
 
 
 def test_rag_presenter_delegates_to_retriever_and_reads_scratchpad(tmp_path, monkeypatch):
-    prompt = (REPO_ROOT / "library" / "rag-presenter.md").read_text(
+    prompt = (REPO_ROOT / "library" / "squads" / "rag-squad" / "rag-presenter.md").read_text(
         encoding="utf-8"
     )
     assert "Novous chat runtime calls call_subagent" in prompt
@@ -46818,7 +48088,7 @@ def test_squad_catalog_includes_new_code_subagents():
     agent_ids = {agent["id"] for agent in catalog["agents"]}
     subagent_ids = {agent["id"] for agent in catalog["subagents"]}
     assert "code-planer" in agent_ids
-    assert {"code-builder", "tester", "code-troubleshooter", "problem-statement-builder"} <= subagent_ids
+    assert {"code-builder", "tester", "code-troubleshooter"} <= subagent_ids
 
 
 def test_code_subagents_are_text_only_and_return_one_python_block():
@@ -47094,7 +48364,7 @@ def test_text_tool_calls_accept_function_wrapped_objects():
 def test_max_tool_rounds_comes_from_the_agent_definition():
     from core_engine.logic_core_engine import agent_library
 
-    profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / "codingagent.md")
+    profile = agent_library.load_agent_definition_from_md(agent_library.LIBRARY_ROOT / "agents" / "codingagent" / "codingagent.md")
     assert Agent(model=None, tools=[], profile=profile).max_tool_rounds == 12
     assert Agent(model=None, tools=[], profile=AgentProfile(id="x")).max_tool_rounds == Agent.MAX_TOOL_ROUNDS
 
@@ -49251,16 +50521,16 @@ prompt: |
 
 @pytest.fixture
 def libraries(tmp_path, monkeypatch):
+    # One library: sub-agents sit in a subfolder of it, like library/squads/<squad>/.
     library = tmp_path / "library"
-    subagents = tmp_path / "subAgentLibrary"
-    library.mkdir()
-    subagents.mkdir()
+    subagents = library / "squads" / "team"
+    subagents.mkdir(parents=True)
     (library / "lead.md").write_text(LEAD, encoding="utf-8")
     (library / "peer.md").write_text(PEER, encoding="utf-8")
     (subagents / "worker.yaml").write_text(WORKER, encoding="utf-8")
     monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
-    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", subagents)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
     return library, subagents
 
 
@@ -49348,6 +50618,387 @@ def test_create_member_scaffolds_either_kind(libraries):
     assert sub["kind"] == "subagent" and "write_squad_scratchpad" in sub["tools"]
 
 ````
+
+### tests/test_library_sources.py
+
+```python
+"""The agent library: one library/ folder (agents .md + sub-agents .yaml in subfolders, with
+nearest-copy lookups) plus extra sources from library/library_paths.json that the whole app
+resolves like built-in ones."""
+
+import json
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from core_engine.logic_core_engine import agent_library
+from core_engine.logic_library_catalog import library_catalog, subagent_catalog, sync_libraries_on_startup
+from editor.logic_editor import editor_files
+from core_engine import logic_library_sources as library_sources
+from library.interface_library import router as library_router, subagent_router
+from orchestration.logic_orchestration import SubAgentRunner, squad_library_folder, squad_registry
+
+AGENT_MD = """---
+id: {id}
+name: {name}
+description: {desc}
+mode: chat
+environment: workspace
+---
+# {name}
+
+## role
+You help.
+"""
+
+SUBAGENT_YAML = """id: {id}
+name: {name}
+description: {desc}
+tools: []
+prompt: |
+  You work in the background.
+"""
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    subagents = library / "squads" / "core"   # sub-agents live in library subfolders
+    extra_md = tmp_path / "shared" / "agents"
+    extra_yaml = tmp_path / "shared" / "workers"
+    for folder in (library, subagents, extra_md, extra_yaml):
+        folder.mkdir(parents=True)
+    (library / "builtin.md").write_text(AGENT_MD.format(id="builtin", name="Builtin", desc="b"), encoding="utf-8")
+    (subagents / "core-worker.yaml").write_text(
+        SUBAGENT_YAML.format(id="core-worker", name="Core Worker", desc="c"), encoding="utf-8")
+    for owner in (agent_library, editor_files):
+        monkeypatch.setattr(owner, "LIBRARY_ROOT", library)
+        monkeypatch.setattr(owner, "SUBAGENT_LIBRARY_ROOT", library)
+    monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(editor_files, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(agent_library, "LEGACY_SUBAGENT_PATHS_FILE", tmp_path / "subAgentLibrary" / "subagent_paths.json")
+    return library, subagents, extra_md, extra_yaml
+
+
+@pytest.fixture
+def client():
+    app = FastAPI()
+    app.include_router(library_router)
+    app.include_router(subagent_router)
+    return TestClient(app)
+
+
+def test_extra_folders_are_resolved_everywhere(roots):
+    library, subagents, extra_md, extra_yaml = roots
+    (extra_md / "outside.md").write_text(AGENT_MD.format(id="outside", name="Outside", desc="o"), encoding="utf-8")
+    (extra_yaml / "far-worker.yaml").write_text(
+        SUBAGENT_YAML.format(id="far-worker", name="Far Worker", desc="f"), encoding="utf-8")
+    (library / "library_paths.json").write_text(
+        json.dumps({"paths": [str(extra_md), str(extra_yaml)]}), encoding="utf-8")
+
+    agents = {agent["id"]: agent for agent in agent_library.list_agents("workspace")}
+    assert set(agents) == {"builtin", "outside"}
+    assert agents["outside"]["external"] is True and agents["builtin"]["external"] is False
+
+    assert agent_library.definition_kind("outside") == "prompt"
+    assert agent_library.definition_kind("far-worker") == "subagent"
+    assert agent_library.load_agent("outside").name == "Outside"
+    meta, prompt = SubAgentRunner().load_agent("far-worker")
+    assert meta["name"] == "Far Worker" and "background" in prompt
+
+    catalog = {entry["id"]: entry for entry in squad_registry.list_agent_catalog()["subagents"]}
+    assert set(catalog) == {"core-worker", "far-worker"}
+    assert catalog["far-worker"]["path"].endswith("shared/workers/far-worker.yaml")
+
+    # The editor can open and save definitions from listed folders, but nothing else there.
+    outside_path = str(extra_md / "outside.md")
+    assert "Outside" in editor_files.read_file_content(outside_path)["content"]
+    (extra_md / "notes.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError):
+        editor_files.read_file_content(str(extra_md / "notes.txt"))
+
+
+def test_builtin_folder_wins_an_id_clash(roots):
+    library, _, extra_md, _ = roots
+    (extra_md / "builtin.md").write_text(AGENT_MD.format(id="builtin", name="Shadow", desc="s"), encoding="utf-8")
+    (library / "library_paths.json").write_text(json.dumps({"paths": [str(extra_md)]}), encoding="utf-8")
+
+    assert agent_library.find_library_file("builtin") == library / "builtin.md"
+    scan = library_catalog.scan()
+    assert scan["duplicates"][0]["id"] == "builtin"
+    assert scan["duplicates"][0]["ignored"].endswith("shared/agents/builtin.md")
+
+
+def test_sync_flags_only_files_added_since_last_sync(roots):
+    library, subagents, _, _ = roots
+    first = sync_libraries_on_startup()
+    assert first["library"]["new"] == ["builtin"]  # nothing seen before the first sync
+    assert first["subagent"]["new"] == ["core-worker"]
+    assert (library / ".library_index.json").is_file()
+
+    (library / "fresh.md").write_text(AGENT_MD.format(id="fresh", name="Fresh", desc="n"), encoding="utf-8")
+    (library / "builtin.md").unlink()
+    scan = library_catalog.scan()
+    assert scan["new"] == ["fresh"]
+    assert scan["removed"] == ["builtin"]
+
+    library_catalog.sync()
+    assert library_catalog.scan()["new"] == []
+
+
+def test_broken_definitions_are_reported_not_fatal(roots):
+    _, subagents, _, _ = roots
+    (subagents / "broken.yaml").write_text("- just\n- a list\n", encoding="utf-8")
+    scan = subagent_catalog.scan()
+    assert "broken" in scan["errors"]
+    assert {entry["id"] for entry in scan["definitions"]} == {"broken", "core-worker"}
+
+
+def test_paths_api_validates_saves_and_syncs(roots, client):
+    library, _, extra_md, _ = roots
+    (extra_md / "outside.md").write_text(AGENT_MD.format(id="outside", name="Outside", desc="o"), encoding="utf-8")
+
+    bad = client.put("/api/library/paths", json={"paths": [str(extra_md / "missing")]})
+    assert bad.status_code == 400
+
+    saved = client.put("/api/library/paths", json={"paths": [str(extra_md), str(extra_md)]})
+    assert saved.status_code == 200
+    assert json.loads((library / "library_paths.json").read_text(encoding="utf-8")) == {"paths": [str(extra_md)]}
+    assert "outside" in [entry["id"] for entry in saved.json()["definitions"]]
+
+    listing = client.get("/api/library/paths").json()
+    assert listing["builtin"]["builtin"] is True and listing["builtin"]["definitions"] == 2
+    assert (listing["builtin"]["agents"], listing["builtin"]["subagents"]) == (1, 1)
+    assert listing["paths"][0]["type"] == "folder" and listing["paths"][0]["definitions"] == 1
+
+    named = client.put("/api/library/paths", json={"paths": [{"path": str(extra_md), "name": "Shared"}]})
+    assert named.status_code == 200
+    assert json.loads((library / "library_paths.json").read_text(encoding="utf-8")) == {
+        "paths": [{"path": str(extra_md), "name": "Shared"}]
+    }
+    assert client.get("/api/library/paths").json()["paths"][0]["name"] == "Shared"
+    assert agent_library.find_library_file("outside") is not None
+
+    scan = client.get("/api/subagent-library").json()
+    assert scan["kind"] == "subagent" and scan["count"] == 1
+
+
+def test_single_file_entry_and_external_delete_is_refused(roots):
+    library, subagents, extra_md, extra_yaml = roots
+    single = extra_yaml / "solo.yaml"
+    single.write_text(SUBAGENT_YAML.format(id="solo", name="Solo", desc="s"), encoding="utf-8")
+    (library / "library_paths.json").write_text(json.dumps({"paths": [str(single)]}), encoding="utf-8")
+
+    assert agent_library.find_subagent_file("solo") == single.resolve()
+    with pytest.raises(ValueError, match="extra folder"):
+        squad_registry.delete_subagent("solo")
+    assert single.is_file()
+    with pytest.raises(FileExistsError):
+        squad_registry.create_subagent("solo", "Solo again")
+
+
+def test_library_code_and_index_files_are_not_editable(roots):
+    with pytest.raises(ValueError):
+        editor_files.resolve_project_path("library/interface_library.py")
+    with pytest.raises(ValueError):
+        editor_files.resolve_project_path("library/.library_index.json")
+
+
+def test_one_source_supplies_both_kinds_from_subfolders(roots, client):
+    library, subagents, _, _ = roots
+    pack = library.parent / "packs"
+    nested = pack / "planning-squad-files"
+    nested.mkdir(parents=True)
+    (nested / "lead.md").write_text(AGENT_MD.format(id="lead", name="Lead", desc="l"), encoding="utf-8")
+    (nested / "worker.yaml").write_text(SUBAGENT_YAML.format(id="worker", name="Worker", desc="w"), encoding="utf-8")
+    # Not definitions: no frontmatter, no prompt key, an id that does not match, pruned folders.
+    (pack / "README.md").write_text("# Notes\n", encoding="utf-8")
+    (nested / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (nested / "mismatch.yaml").write_text("id: other\nprompt: x\n", encoding="utf-8")
+    for pruned in ("node_modules", ".hidden"):
+        (pack / pruned).mkdir()
+        (pack / pruned / "ghost.md").write_text(AGENT_MD.format(id="ghost", name="Ghost", desc="g"), encoding="utf-8")
+    # Listed only in the agent-library JSON, yet it supplies the .yaml sub-agent too.
+    (library / "library_paths.json").write_text(
+        json.dumps({"paths": [{"path": str(pack), "name": "Packs"}]}), encoding="utf-8")
+
+    assert set(agent_library.library_files()) == {"builtin", "lead"}
+    assert set(agent_library.subagent_files()) == {"core-worker", "worker", "mismatch"}
+    assert agent_library.definition_kind("lead") == "prompt"
+    assert agent_library.definition_kind("worker") == "subagent"
+    assert agent_library.find_library_file("ghost") is None
+    assert SubAgentRunner().load_agent("worker")[0]["name"] == "Worker"
+
+    catalog = {entry["id"]: entry for entry in squad_registry.list_agent_catalog()["subagents"]}
+    assert set(catalog) == {"core-worker", "worker"}  # the mismatched extra file is skipped, not fatal
+    assert catalog["worker"]["external"] is True and catalog["worker"]["source"] == str(pack)
+
+    lead = next(agent for agent in agent_library.list_agents("workspace") if agent["id"] == "lead")
+    assert lead["source"] == str(pack)
+
+    nested_path = str(nested / "lead.md")
+    assert "Lead" in editor_files.read_file_content(nested_path)["content"]
+    editor_files.write_file_content(nested_path, AGENT_MD.format(id="lead", name="Lead Two", desc="l"))
+    assert agent_library.load_agent("lead").name == "Lead Two"
+    with pytest.raises(ValueError):
+        editor_files.read_file_content(str(pack / "node_modules" / "ghost.md"))
+
+    sources = client.get("/api/library/sources").json()["sources"]
+    assert [source["builtin"] for source in sources] == [True, False]
+    extra = sources[1]
+    assert (extra["name"], extra["config"], extra["agents"], extra["subagents"]) == ("Packs", "library", 1, 2)
+    scan = client.get("/api/subagent-library").json()
+    worker = next(entry for entry in scan["definitions"] if entry["id"] == "worker")
+    assert worker["source"] == str(pack) and worker["external"] is True
+
+
+def test_squad_architect_offers_source_agents_with_their_source(roots):
+    from squads.logic_squads import squad_architect
+
+    library, _, extra_md, extra_yaml = roots
+    (extra_md / "outside.md").write_text(AGENT_MD.format(id="outside", name="Outside", desc="o"), encoding="utf-8")
+    (extra_yaml / "far-worker.yaml").write_text(
+        SUBAGENT_YAML.format(id="far-worker", name="Far Worker", desc="f"), encoding="utf-8")
+    (library / "library_paths.json").write_text(
+        json.dumps({"paths": [{"path": str(extra_md.parent), "name": "Shared"}]}), encoding="utf-8")
+
+    overview = squad_architect.overview()
+    nodes = {node["id"]: node for node in overview["agents"]}
+    assert nodes["outside"]["kind"] == "agent" and nodes["outside"]["external"] is True
+    assert nodes["far-worker"]["kind"] == "subagent" and nodes["far-worker"]["source"] == str(extra_md.parent)
+    assert nodes["builtin"]["external"] is False and nodes["builtin"]["source"] == "library"
+    assert [source["name"] for source in overview["sources"]] == ["library/ (built-in)", "Shared"]
+
+
+# --- One library with subfolders --------------------------------------------------------
+
+
+def test_nested_library_folders_load_both_kinds_and_are_builtin(roots):
+    library, subagents, _, _ = roots
+    group = library / "agents" / "helper"
+    group.mkdir(parents=True)
+    (group / "helper.md").write_text(AGENT_MD.format(id="helper", name="Helper", desc="h"), encoding="utf-8")
+    (group / "notes.md").write_text("# Not an agent: no frontmatter\n", encoding="utf-8")
+
+    assert set(agent_library.library_files()) == {"builtin", "helper"}
+    assert agent_library.subagent_files()["core-worker"] == subagents / "core-worker.yaml"
+    helper = next(agent for agent in agent_library.list_agents("workspace") if agent["id"] == "helper")
+    assert helper["external"] is False and helper["folder"] == "agents/helper"
+    assert helper["source"] == "library"
+    worker = next(entry for entry in squad_registry.list_agent_catalog()["subagents"] if entry["id"] == "core-worker")
+    assert worker["external"] is False and worker["folder"] == "squads/core"
+
+    # Built-in prompts in subfolders can be deleted (sources cannot).
+    assert squad_registry.delete_subagent("core-worker")["path"].endswith("library/squads/core/core-worker.yaml")
+    assert not (subagents / "core-worker.yaml").exists()
+
+
+def test_copies_are_not_duplicates_and_the_nearest_copy_wins(roots):
+    library, subagents, _, _ = roots
+    other = library / "agents" / "solo"
+    other.mkdir(parents=True)
+    (other / "core-worker.yaml").write_text(
+        "# Copy used by solo\n" + SUBAGENT_YAML.format(id="core-worker", name="Solo Copy", desc="c"), encoding="utf-8")
+
+    scan = subagent_catalog.scan()
+    assert scan["duplicates"] == []
+    entry = next(item for item in scan["definitions"] if item["id"] == "core-worker")
+    assert entry["copies"] == ["library/agents/solo/core-worker.yaml", "library/squads/core/core-worker.yaml"]
+
+    assert agent_library.find_subagent_file("core-worker") == other / "core-worker.yaml"  # first in path order
+    with library_sources.prefer_folder(subagents):
+        assert agent_library.find_subagent_file("core-worker") == subagents / "core-worker.yaml"
+        assert SubAgentRunner().load_agent("core-worker")[0]["name"] == "Core Worker"
+    with library_sources.prefer_folder(other):
+        assert SubAgentRunner().load_agent("core-worker")[0]["name"] == "Solo Copy"
+
+
+def test_call_subagent_runs_the_copy_in_the_callers_folder(roots, monkeypatch):
+    from core_engine import logic_core_engine
+    from tools import logic_tools
+
+    library, subagents, _, _ = roots
+    # "zz/caller" sorts after "squads/core", so the listed copy is NOT the caller's.
+    caller_folder = library / "zz" / "caller"
+    caller_folder.mkdir(parents=True)
+    (caller_folder / "caller.md").write_text(AGENT_MD.format(id="caller", name="Caller", desc="c"), encoding="utf-8")
+    (caller_folder / "core-worker.yaml").write_text(
+        SUBAGENT_YAML.format(id="core-worker", name="Caller Copy", desc="c"), encoding="utf-8")
+    assert agent_library.find_subagent_file("core-worker") == subagents / "core-worker.yaml"
+
+    seen = []
+
+    def fake_resolved(subagent_id, task_prompt, parameters):
+        seen.append(agent_library.find_subagent_file(subagent_id))
+        return "{}"
+
+    monkeypatch.setattr(logic_tools, "_run_subagent_resolved", fake_resolved)
+    token = logic_core_engine._CURRENT_AGENT_ID.set("caller")
+    try:
+        logic_tools._run_subagent("core-worker", "task", "{}")
+    finally:
+        logic_core_engine._CURRENT_AGENT_ID.reset(token)
+    logic_tools._run_subagent("core-worker", "task", "{}")  # no caller: the listed copy
+
+    assert seen == [caller_folder / "core-worker.yaml", subagents / "core-worker.yaml"]
+    assert logic_tools._caller_folder("") is None
+
+
+def test_squad_runs_prefer_the_squad_folder(roots, monkeypatch):
+    library, subagents, _, _ = roots
+    assert squad_library_folder("core") == subagents  # library/squads/<id>/ exists
+    assert squad_library_folder("") is None
+    monkeypatch.setattr(squad_registry, "get_squad",
+                        lambda squad_id: {"primary_agent": "builtin", "subagents": []} if squad_id == "elsewhere" else None)
+    assert squad_library_folder("elsewhere") == library  # falls back to the lead's folder
+
+
+def test_new_prompts_go_to_the_chosen_folder(roots):
+    from core_engine.logic_agent_management import agent_management
+
+    library, _, _, _ = roots
+    created = squad_registry.create_subagent("fresh-worker", "Fresh Worker")
+    assert created["path"] == "library/uncategorized/fresh-worker.yaml"
+    assert created["folder"] == "uncategorized"
+
+    created = squad_registry.create_subagent("planned-worker", "Planned", folder="squads/planning")
+    assert (library / "squads" / "planning" / "planned-worker.yaml").is_file()
+
+    made = agent_management.scaffold_agent("planner-two", "Planner Two", folder="squads/planning")
+    assert made["path"] == "library/squads/planning/planner-two.md"
+    assert agent_library.definition_kind("planner-two") == "prompt"
+    assert agent_management.delete_agent("planner-two")["deleted"] is True
+
+    for bad in ("../escape", "C:/abs", "squads/../x", "with space", "a/b/c/d/e"):
+        with pytest.raises(ValueError):
+            squad_registry.create_subagent("bad-one", "Bad", folder=bad)
+    assert agent_library.find_subagent_file("bad-one") is None
+
+
+def test_folders_endpoint_lists_subfolders_with_counts(roots, client):
+    library, _, _, _ = roots
+    body = client.get("/api/library/folders").json()
+    folders = {folder["path"]: folder for folder in body["folders"]}
+    assert body["default"] == "uncategorized" and "uncategorized" in folders
+    assert folders["squads/core"]["subagents"] == 1
+
+
+def test_legacy_subagent_paths_are_merged_once(roots, tmp_path):
+    library, _, _, extra_yaml = roots
+    legacy = tmp_path / "subAgentLibrary" / "subagent_paths.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({"paths": [{"path": str(extra_yaml), "name": "Workers"}]}), encoding="utf-8")
+    (extra_yaml / "far-worker.yaml").write_text(
+        SUBAGENT_YAML.format(id="far-worker", name="Far Worker", desc="f"), encoding="utf-8")
+
+    sync_libraries_on_startup()
+    assert not legacy.exists()
+    assert json.loads((library / "library_paths.json").read_text(encoding="utf-8")) == {
+        "paths": [{"path": str(extra_yaml), "name": "Workers"}]}
+    assert agent_library.find_subagent_file("far-worker") is not None
+
+```
 
 ### tests/test_squad_development.py
 
@@ -52539,6 +54190,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
 
+from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import (
     agent_library, current_agent_id, current_session_id, tool, tool_catalog,
 )
@@ -53394,7 +55046,27 @@ def clear_squad_scratchpad(kind: str = "", author: str = "") -> str:
     return json.dumps({"cleared": True, "removed": removed}, ensure_ascii=False)
 
 
+def _caller_folder(caller_id: str) -> Path | None:
+    """The folder of the calling agent's definition, so its own copy of a sub-agent runs."""
+    if not caller_id:
+        return None
+    try:
+        kind = agent_library.definition_kind(caller_id)
+        return agent_library._definition_file(kind, caller_id).parent if kind else None
+    except (OSError, ValueError):
+        return None
+
+
 def _run_subagent(subagent_id: str, task_prompt: str, parameters: str) -> str:
+    # Nearest copy wins: a sub-agent copied into the caller's folder is the one that runs.
+    folder = _caller_folder(current_agent_id())
+    if folder is None:
+        return _run_subagent_resolved(subagent_id, task_prompt, parameters)
+    with library_sources.prefer_folder(folder):
+        return _run_subagent_resolved(subagent_id, task_prompt, parameters)
+
+
+def _run_subagent_resolved(subagent_id: str, task_prompt: str, parameters: str) -> str:
     from orchestration.logic_orchestration import RAG_RETRIEVER_ID, rag_retriever, subagent_runner
 
     # A caller whose prompt lists '## Sub-agents' may only reach those; no list means unrestricted.
@@ -53433,7 +55105,7 @@ def _run_subagent(subagent_id: str, task_prompt: str, parameters: str) -> str:
 
 @tool(provider="orchestration")
 def call_subagent(subagent_id: str, task_prompt: str, parameters: str = "{}") -> str:
-    """Dynamically invoke a background sub-agent from subAgentLibrary/ with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result."""
+    """Dynamically invoke a background sub-agent from the agent library with a task prompt and parameters. In a chat, its output is saved to the chat scratchpad as agent=<subagent_id>, title=result."""
     before = scratchpad.read_memory("latest_subagent_result").get("latest_subagent_result")
     output = _run_subagent(subagent_id, task_prompt, parameters)
     session_id = current_session_id()
