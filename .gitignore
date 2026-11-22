@@ -25,6 +25,9 @@ modelProfiles/data/
 # Saved test suite run history (suite definitions under workspace/saved_test_suites are tracked)
 workspace/saved_test_suites/results/
 
+# Extra library source folders: local paths on this computer
+library/library_paths.json
+
 # Library sync state (which definitions the last startup saw)
 library/.library_index.json
 library/.subagent_index.json

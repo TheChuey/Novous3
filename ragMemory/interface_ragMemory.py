@@ -22,6 +22,12 @@ Which implementation is used (first match wins):
 5. ``C:\\Rag-memory`` on port 8765.
 
 Set ``NOVOUS_RAG_AUTOSTART=0`` to never start a daemon from Novous.
+
+Lifetime: Novous registers itself as the local daemon's owner, so RAG-Memory stops about
+20 seconds after Novous stops (an auto-reload comes back sooner and keeps it running).
+Set ``NOVOUS_RAG_STOP_WITH_NOVOUS=0`` to leave RAG-Memory running after Novous exits.
+``stop_service`` / ``start_service`` (the Knowledge tab's Stop RAG / Start RAG buttons)
+stop it on demand; after a stop Novous does not auto-start it again until Start.
 """
 
 from __future__ import annotations
@@ -90,6 +96,10 @@ _client: httpx.Client | None = None
 _client_key: tuple | None = None
 _learned_instance: dict[str, str] = {}
 _startup_thread: threading.Thread | None = None
+_keeper_thread: threading.Thread | None = None
+_user_stopped = False  # Stop RAG was clicked: no auto-start until Start RAG.
+OWNER_GRACE_SECONDS = 20.0
+KEEPER_INTERVAL_SECONDS = 10.0
 
 
 # --- target resolution ---------------------------------------------------------------
@@ -332,6 +342,41 @@ def _spawn(target: RagTarget) -> int:
     return process.pid
 
 
+def _stops_with_novous(target: RagTarget) -> bool:
+    return target.kind == "local" and os.environ.get("NOVOUS_RAG_STOP_WITH_NOVOUS", "1") != "0"
+
+
+def _register_owner(target: RagTarget, health: dict[str, Any] | None) -> bool:
+    """Ask the local daemon to stop after this Novous process exits (no-op when already registered)."""
+    if not health or not _stops_with_novous(target):
+        return False
+    if any(int(owner.get("pid", 0)) == os.getpid() for owner in health.get("owners") or []):
+        return True
+    try:
+        response = _http(target).post("/api/rag/owner", timeout=5, json={
+            "pid": os.getpid(), "name": "Novous", "grace_seconds": OWNER_GRACE_SECONDS,
+        })
+    except httpx.HTTPError as exc:
+        LOGGER.debug("Could not register Novous as the RAG-Memory owner: %s", exc)
+        return False
+    return response.status_code == 200
+
+
+def _keep_ownership() -> None:
+    """Background: stay registered as owner (also after RAG-Memory was restarted elsewhere)."""
+    global _user_stopped
+    while True:
+        time.sleep(KEEPER_INTERVAL_SECONDS)
+        try:
+            target = resolve_target()
+            health = _health(target)
+            if health and not _identity_problem(target, health):
+                _user_stopped = False  # Someone started it again (e.g. from the manager).
+                _register_owner(target, health)
+        except Exception as exc:  # The keeper must never die.
+            LOGGER.debug("RAG-Memory ownership check failed: %s", exc)
+
+
 def ensure_running(timeout: float = 60.0) -> dict[str, Any]:
     """Connect to the target daemon, starting it (detached, at most once) when it is local and down.
 
@@ -344,7 +389,10 @@ def ensure_running(timeout: float = 60.0) -> dict[str, Any]:
         if problem:
             raise RuntimeError(problem)
         _learned_instance.setdefault(target.url, str(health.get("instance_id", "")))
+        _register_owner(target, health)
         return health
+    if _user_stopped:
+        raise RuntimeError("RAG-Memory was stopped from Novous. Click Start RAG on the Knowledge tab to start it.")
     if not _autostart_allowed(target):
         raise RuntimeError(f"RAG-Memory is not reachable at {target.url} ({target.name}).")
     with _LaunchLock(target):
@@ -363,7 +411,50 @@ def ensure_running(timeout: float = 60.0) -> dict[str, Any]:
     if problem:
         raise RuntimeError(problem)
     _learned_instance.setdefault(target.url, str(health.get("instance_id", "")))
+    _register_owner(target, health)
     return health
+
+
+def stop_service() -> dict[str, Any]:
+    """Stop the local RAG-Memory daemon (scans pause and resume on the next start).
+
+    Novous then leaves it stopped, without auto-starting, until ``start_service``.
+    """
+    global _user_stopped
+    target = resolve_target()
+    if target.kind != "local":
+        raise PermissionError(f"{target.name} runs on another computer; stop it there.")
+    health = _health(target)
+    if not health:
+        _user_stopped = True
+        return {"stopping": False, "running": False}
+    problem = _identity_problem(target, health)
+    if problem:
+        raise RuntimeError(problem)
+    response = _http(target).post("/api/rag/shutdown", timeout=10)
+    _raise_for(response)
+    _user_stopped = True
+    _stopping_pids.add(int(health.get("pid") or 0))
+    return {"stopping": True, "running": True, "pid": health.get("pid")}
+
+
+_stopping_pids: set[int] = set()
+
+
+def start_service() -> dict[str, Any]:
+    """Start (or reconnect to) RAG-Memory and resume normal auto-start behaviour."""
+    global _user_stopped
+    _user_stopped = False
+    target = resolve_target()
+    deadline = time.monotonic() + 30
+    # A daemon that was just told to stop may still be pausing its scan: let it finish first.
+    while time.monotonic() < deadline:
+        health = _health(target)
+        if not health or int(health.get("pid") or 0) not in _stopping_pids:
+            break
+        time.sleep(0.5)
+    _stopping_pids.clear()
+    return ensure_running()
 
 
 def start_document_scanner() -> bool:
@@ -380,12 +471,50 @@ def start_document_scanner() -> bool:
         except Exception as exc:  # Startup must never fail because RAG is unavailable.
             LOGGER.warning("RAG-Memory is unavailable: %s", exc)
 
+    global _keeper_thread
     with _lock:
+        if _keeper_thread is None or not _keeper_thread.is_alive():
+            _keeper_thread = threading.Thread(target=_keep_ownership, name="rag-memory-owner", daemon=True)
+            _keeper_thread.start()
         if _startup_thread and _startup_thread.is_alive():
             return False
         _startup_thread = threading.Thread(target=connect, name="rag-memory-connect", daemon=True)
         _startup_thread.start()
     return True
+
+
+def open_manager() -> dict[str, Any]:
+    """Open the RAG-Memory Manager window on this computer (what ``rag_manager.bat`` does).
+
+    The manager belongs to the local RAG-Memory install: the active implementation's
+    folder when it is local, otherwise ``DEFAULT_HOME``. Only the script named in that
+    folder's ``ragmemory.json`` (``manager_script``, default ``rag_manager.pyw``) is run;
+    no path comes from the caller. It starts detached, so closing Novous never closes it.
+    """
+    target = resolve_target()
+    folder = Path(target.folder) if target.kind == "local" and target.folder else DEFAULT_HOME
+    try:
+        manifest = json.loads((folder / "ragmemory.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    script = (folder / str(manifest.get("manager_script") or "rag_manager.pyw")).resolve()
+    if folder.resolve() not in script.parents or not script.is_file():
+        raise FileNotFoundError(f"No RAG-Memory Manager found in {folder} (expected {script.name}).")
+    python = Path((target.python if target.kind == "local" else "") or sys.executable)
+    windowless = python.with_name("pythonw.exe")
+    interpreter = str(windowless if os.name == "nt" and windowless.is_file() else python)
+    env = {key: value for key, value in os.environ.items() if key not in {"RAG_HOME", "PYTHONPATH"}}
+    kwargs: dict[str, Any] = {"cwd": str(folder), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                              "stderr": subprocess.DEVNULL, "close_fds": True, "env": env}
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            process = subprocess.Popen([interpreter, str(script)], creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+        except OSError:
+            process = subprocess.Popen([interpreter, str(script)], creationflags=flags, **kwargs)
+    else:
+        process = subprocess.Popen([interpreter, str(script)], start_new_session=True, **kwargs)
+    return {"opened": True, "pid": process.pid, "folder": str(folder), "script": script.name}
 
 
 def connection_info() -> dict[str, Any]:
@@ -398,6 +527,9 @@ def connection_info() -> dict[str, Any]:
         "health": health,
         "problem": problem,
         "mcp_url": f"{target.url}/mcp",
+        "stopped_by_user": _user_stopped,
+        "stops_with_novous": _stops_with_novous(target),
+        "can_control": target.kind == "local",
     }
 
 
@@ -494,6 +626,50 @@ _BLOCKED_PATHS = {"shutdown"}  # The daemon is stopped from its own manager, not
 @router.get("/api/rag/connection")
 def api_rag_connection():
     return connection_info()
+
+
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost"}
+
+
+@router.post("/api/rag/manager/open")
+def api_open_rag_manager(request: Request):
+    """Open the RAG-Memory Manager window; only for a browser on this same computer."""
+    if (request.client.host if request.client else "") not in _LOCAL_CLIENTS:
+        raise HTTPException(status_code=403, detail="The RAG-Memory Manager can only be opened from this computer.")
+    try:
+        return open_manager()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not start the RAG-Memory Manager: {exc}") from exc
+
+
+def _require_local_client(request: Request) -> None:
+    if (request.client.host if request.client else "") not in _LOCAL_CLIENTS:
+        raise HTTPException(status_code=403, detail="RAG-Memory can only be started or stopped from this computer.")
+
+
+@router.post("/api/rag/service/stop")
+def api_stop_rag_service(request: Request):
+    """Stop RAG-Memory (the Knowledge tab's Stop RAG button)."""
+    _require_local_client(request)
+    try:
+        return {**stop_service(), "connection": connection_info()}
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/rag/service/start")
+async def api_start_rag_service(request: Request):
+    """Start RAG-Memory (the Knowledge tab's Start RAG button)."""
+    _require_local_client(request)
+    try:
+        health = await run_in_threadpool(start_service)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"running": True, "health": health, "connection": connection_info()}
 
 
 def _forward(method: str, path: str, query: list[tuple[str, str]], body: bytes, content_type: str) -> Response:

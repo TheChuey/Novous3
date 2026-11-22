@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -21,12 +22,17 @@ from squad_developement.interface_agent_studio import router as agent_studio_rou
 from test_environment.interface_test_environment import router as test_router
 from tools.interface_tools import router as tools_router
 
-app = FastAPI(title="Novous AGENT FACTORY", version="4.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    migrate_sandbox_environment()
+    yield
 
 
-@app.on_event("startup")
+app = FastAPI(title="Novous AGENT FACTORY", version="4.0.0", lifespan=lifespan)
+
+
 def migrate_sandbox_environment():
-    """Move legacy state into place, then start the background workers."""
+    """Startup: move legacy state into place, then start the background workers."""
     import threading
 
     from core_engine.logic_library_catalog import sync_libraries_on_startup

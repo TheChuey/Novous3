@@ -154,6 +154,12 @@ export const Api = {
     return get(`/api/rag/documents${query}`);
   },
 
+  /** Every file in a source's folder beside its index: indexed, or not indexed and why. */
+  async getRagCoverage(baseId) {
+    const query = baseId ? `?base_id=${encodeURIComponent(baseId)}` : '';
+    return get(`/api/rag/coverage${query}`);
+  },
+
   async addRagText(title, text, baseId) {
     return send('POST', '/api/rag/documents', { title, text, base_id: baseId });
   },
@@ -727,6 +733,15 @@ export const Api = {
   },
   async getRagConnection() {
     return get('/api/rag/connection');
+  },
+  async openRagManager() {
+    return send('POST', '/api/rag/manager/open');
+  },
+  async stopRagService() {
+    return send('POST', '/api/rag/service/stop');
+  },
+  async startRagService() {
+    return send('POST', '/api/rag/service/start');
   },
 
 };

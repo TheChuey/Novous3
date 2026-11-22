@@ -12,7 +12,8 @@ interfaces, schemas, and service logic.
 | `orchestration/` | Squad runs, ordered execution, CodeBuilder pipeline, and telemetry |
 | `squads/` | Squad definitions and squad-folder management |
 | `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders |
-| `ragMemory/` | Knowledge-source indexing and retrieval |
+| `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): knowledge functions and `/api/rag/*` forwarded to its daemon |
+| `mcpServers/` | MCP client: tools found on MCP servers (such as RAG-Memory's) join the tool catalog |
 | `scratchpadMemory/` | General, coding, and run-scoped scratchpad data |
 | `codebuilder/` | Code editing, execution, and sandbox terminal |
 | `test_environment/` | Test environment and tool workbench |
@@ -80,6 +81,51 @@ UI for this yet; turn it on or off by hand-editing the agent's frontmatter,
 the same way `max_tool_rounds` is set today. It does not apply to sub-agents
 run through squads, which call `Agent.think` directly and bypass
 `prepare_agent_message`.
+
+## Knowledge
+
+Indexing, the vector database and search run in the standalone **RAG-Memory**
+app (`C:\Rag-memory`, with its own README). Novous starts it when needed and
+registers as its owner, so it stops about 20 seconds after Novous stops. See
+[the ragMemory guide](../ragMemory/README_ragMemory.md) for how Novous finds and
+starts it.
+
+The **Knowledge** tab has three parts:
+
+- **Indexing:** the one scan job that runs at a time, with Pause, Stop and
+  Resume, **Schedule resume** for a paused scan, and the Retry / Skip / Skip all
+  choices when a file fails.
+- **Sources** (the knowledge TOC): every source with its document and chunk
+  counts. Badges show the default source and a scan in progress, and ⚠ marks a
+  missing folder or warnings. Archived sources are grouped at the bottom.
+- **The viewed source:** clicking a source shows its folder, Branch ID,
+  warnings and file types. It has buttons for Make default, Index this source,
+  Open folder, Rename, Archive or Restore, Clear index and Delete branch, plus
+  the folder tree and **Add text to this source**.
+
+Viewing a source never changes the **default** source, which is the one
+searches use when no branch is named. RAG-Memory itself moves the default when a
+source is added or restored, and when the default source is deleted; the status
+line says when that happens. **Archive** keeps the folder and the index, but the
+source is no longer scanned and can't be the default. Agents can still search it
+by its ID. The Knowledge tab treats archived sources as read-only.
+
+The **folder tree**, shared by the Knowledge tab and the Chat Console's
+**Knowledge TOC** (`frontend/static/js/knowledge_tree.js`), shows every file in
+the source folder grouped by subfolder. It comes from RAG-Memory's folder report
+(`GET /api/rag/coverage?base_id=`). Each file is either indexed (type and chunk
+count) or not indexed, with a reason: not indexed yet, changed, failed or
+skipped in the last scan, no text, unsupported type, too large, or a Google Docs
+link. Pasted text is grouped under "Added text", and indexed files that left the
+folder are marked. A filter switches between All, Indexed and Not indexed, and
+folders with missed files start open. The Chat Console's copy is read-only. With
+an older RAG-Memory that has no folder report, the tree shows indexed documents
+only.
+
+RAG-Memory reads text and code files, `.pdf`, `.docx`, `.pptx`, `.odt` and
+`.xlsx` through Docling, and old `.doc` files by converting them to `.docx`
+with Microsoft Word when Word is installed. Other types are listed in the tree
+as not indexed, with what to do (for example, save an `.xls` as `.xlsx`).
 
 ## Agent library
 

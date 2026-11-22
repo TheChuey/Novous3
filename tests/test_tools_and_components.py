@@ -1508,6 +1508,87 @@ class TestRagCompatLayer(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(launched, [8790])
 
+    def test_open_manager_route_runs_only_the_installed_manager_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ragmemory.json").write_text('{"manager_script": "rag_manager.pyw"}', encoding="utf-8")
+            interface_ragMemory.configure(home=folder)
+            local = TestClient(interface_ragMemory_app(), client=("127.0.0.1", 50000))
+            self.assertEqual(local.post("/api/rag/manager/open").status_code, 404)  # not installed yet
+
+            (Path(folder) / "rag_manager.pyw").write_text("", encoding="utf-8")
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen:
+                popen.return_value.pid = 4321
+                opened = local.post("/api/rag/manager/open")
+            self.assertEqual(opened.status_code, 200, opened.text)
+            self.assertEqual(opened.json()["pid"], 4321)
+            command = popen.call_args.args[0]
+            self.assertEqual(Path(command[1]), (Path(folder) / "rag_manager.pyw").resolve())
+            self.assertEqual(popen.call_args.kwargs["cwd"], folder)
+
+            remote = TestClient(interface_ragMemory_app(), client=("203.0.113.9", 50000))
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen:
+                self.assertEqual(remote.post("/api/rag/manager/open").status_code, 403)
+            popen.assert_not_called()
+
+    def test_open_manager_refuses_a_script_outside_the_install(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ragmemory.json").write_text('{"manager_script": "..\\\\evil.pyw"}', encoding="utf-8")
+            interface_ragMemory.configure(home=folder)
+            with patch.object(interface_ragMemory.subprocess, "Popen") as popen, \
+                    self.assertRaises(FileNotFoundError):
+                interface_ragMemory.open_manager()
+            popen.assert_not_called()
+
+    def _local_fake(self, folder):
+        interface_ragMemory.configure(home=folder, transport=self.fake.transport)
+        self.fake.chunks = {}
+        return interface_ragMemory
+
+    def test_novous_registers_as_owner_so_rag_stops_with_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.object(rag, "_identity_problem", return_value=""):
+                rag.ensure_running()
+                rag.ensure_running()  # already registered: no second registration
+            self.assertEqual([(owner["pid"], owner["name"]) for owner in self.fake.owners], [(os.getpid(), "Novous")])
+            self.assertEqual(self.fake.owners[0]["grace_seconds"], rag.OWNER_GRACE_SECONDS)
+            self.assertEqual(sum(1 for _m, path, _p, _b in self.fake.calls if path == "/api/rag/owner"), 1)
+
+    def test_owner_registration_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.dict(os.environ, {"NOVOUS_RAG_STOP_WITH_NOVOUS": "0"}), \
+                    patch.object(rag, "_identity_problem", return_value=""):
+                rag.ensure_running()
+            self.assertEqual(self.fake.owners, [])
+
+    def test_stop_keeps_rag_off_until_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rag = self._local_fake(folder)
+            with patch.object(rag, "_identity_problem", return_value=""):
+                self.assertTrue(rag.stop_service()["stopping"])
+                self.assertFalse(self.fake.running)
+                with self.assertRaisesRegex(RuntimeError, "stopped from Novous"):
+                    rag.list_knowledge_sources()
+                self.assertTrue(rag.connection_info()["stopped_by_user"])
+
+                self.fake.running = True  # the daemon comes back (Start, or the manager)
+                self.fake.pid += 1
+                health = rag.start_service()
+            self.assertEqual(health["status"], "ok")
+            self.assertFalse(rag.connection_info()["stopped_by_user"])
+            self.assertEqual(rag.list_knowledge_sources(), [])
+
+    def test_service_routes_are_local_only_and_remote_targets_cannot_be_stopped(self):
+        remote = TestClient(interface_ragMemory_app(), client=("203.0.113.9", 50000))
+        self.assertEqual(remote.post("/api/rag/service/stop").status_code, 403)
+        self.assertEqual(remote.post("/api/rag/service/start").status_code, 403)
+        local = TestClient(interface_ragMemory_app(), client=("127.0.0.1", 50000))
+        stopped = local.post("/api/rag/service/stop")  # the default fake target is a URL, not local
+        self.assertEqual(stopped.status_code, 400)
+        self.assertIn("another computer", stopped.json()["detail"])
+        self.assertTrue(self.fake.running)
+
     def test_a_different_knowledge_base_on_the_port_is_refused(self):
         with tempfile.TemporaryDirectory() as home:
             interface_ragMemory.configure(home=home)

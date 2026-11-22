@@ -2,6 +2,7 @@ import { Api } from './api.js';
 import { createIcon, iconSvg } from './icons.js';
 import { appendMarkdown } from './markdown.js';
 import { ragWarningNodes } from './rag_warnings.js';
+import { loadKnowledgeCoverage, renderKnowledgeTree } from './knowledge_tree.js';
 import { setupScratchpadReader } from './scratchpad_reader.js';
 import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
 import { setupSidePanels } from './side_panels.js';
@@ -257,7 +258,7 @@ export function renderChatView(container) {
       <div class="scratchpad-dialog-head">
         <div>
           <h2>Knowledge TOC</h2>
-          <p class="text-muted small">Live catalog of saved knowledge branches. Expand a branch to see its indexed documents.</p>
+          <p class="text-muted small">Live catalog of saved knowledge branches. Expand a branch to see its folders, the documents indexed from each, and any files that were not indexed and why.</p>
         </div>
         <div class="root-management-actions">
           <button type="button" class="btn btn-sm" data-catalog-refresh>Refresh</button>
@@ -680,39 +681,26 @@ export function renderChatView(container) {
         const id = document.createElement('code');
         id.className = 'knowledge-catalog-id';
         id.textContent = `Branch ID: ${base.id}`;
-        const documents = document.createElement('ul');
-        documents.className = 'knowledge-catalog-documents';
+        // Folder tree of the branch: documents by subfolder, plus files that were not indexed and why.
+        const documents = document.createElement('div');
+        documents.className = 'knowledge-catalog-tree';
         let loaded = false;
         branch.addEventListener('toggle', async () => {
           if (!branch.open || loaded) return;
           loaded = true;
-          const loading = document.createElement('li');
+          const loading = document.createElement('p');
           loading.className = 'text-muted small';
-          loading.textContent = 'Loading indexed documents…';
+          loading.textContent = 'Checking the folder…';
           documents.replaceChildren(loading);
           try {
-            const overview = await Api.getRagDocuments(base.id);
-            documents.replaceChildren();
-            if (!overview.files?.length) {
-              const empty = document.createElement('li');
-              empty.className = 'text-muted small';
-              empty.textContent = 'No indexed documents.';
-              documents.appendChild(empty);
-            } else {
-              overview.files.forEach(file => {
-                const item = document.createElement('li');
-                item.textContent = `${file.name} · ${file.chunks} chunk(s)`;
-                item.title = file.path;
-                documents.appendChild(item);
-              });
-            }
+            const coverage = await loadKnowledgeCoverage(base.id);
+            renderKnowledgeTree(documents, { coverage, readOnly: true, state: {} });
           } catch (error) {
             loaded = false;
-            documents.replaceChildren();
-            const failure = document.createElement('li');
+            const failure = document.createElement('p');
             failure.className = 'text-danger small';
             failure.textContent = `Could not load documents: ${error.message}`;
-            documents.appendChild(failure);
+            documents.replaceChildren(failure);
           }
         });
         branch.append(summary, metadata, ...ragWarningNodes(base.warnings), id, documents);

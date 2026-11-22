@@ -29,6 +29,9 @@ class FakeRagDaemon:
         self.scan_job: dict[str, Any] = {"status": "idle"}
         self.calls: list[tuple[str, str, dict, Any]] = []
         self.opened: list[str] = []
+        self.owners: list[dict[str, Any]] = []
+        self.running = True  # False after /api/rag/shutdown: every request is refused
+        self.pid = 4242  # a restarted daemon is a new process: give it a new pid
         self.transport = httpx.MockTransport(self.handle)
 
     # --- convenience ------------------------------------------------------------------
@@ -62,12 +65,21 @@ class FakeRagDaemon:
         path = unquote(request.url.path)
         params = dict(request.url.params)
         body = json.loads(request.content) if request.content else None
+        if not self.running:
+            raise httpx.ConnectError("connection refused (fake daemon stopped)", request=request)
         self.calls.append((request.method, path, params, body))
         method = request.method
 
         if path == "/health":
-            return httpx.Response(200, json={"status": "ok", "name": "fake", "version": "test",
-                                             "instance_id": "fake-instance", "home": "fake-home"})
+            return httpx.Response(200, json={"status": "ok", "name": "fake", "version": "test", "pid": self.pid,
+                                             "instance_id": "fake-instance", "home": "fake-home",
+                                             "owners": self.owners})
+        if path == "/api/rag/shutdown":
+            self.running = False
+            return httpx.Response(200, json={"stopping": True, "pid": self.pid})
+        if path == "/api/rag/owner" and method == "POST":
+            self.owners = [owner for owner in self.owners if owner["pid"] != body["pid"]] + [body]
+            return httpx.Response(200, json={"owners": self.owners, "grace_seconds": body.get("grace_seconds")})
         if path == "/api/rag/bases" and method == "GET":
             return httpx.Response(200, json={"bases": [self._view(base) for base in self.bases]})
         if path == "/api/rag/bases" and method == "POST":
@@ -136,6 +148,7 @@ def install() -> FakeRagDaemon:
 
     CURRENT = FakeRagDaemon()
     interface_ragMemory.configure(url=URL, transport=CURRENT.transport)
+    _reset_lifecycle(interface_ragMemory)
     return CURRENT
 
 
@@ -144,4 +157,11 @@ def uninstall() -> None:
     from ragMemory import interface_ragMemory
 
     interface_ragMemory.configure(None)
+    _reset_lifecycle(interface_ragMemory)
     CURRENT = None
+
+
+def _reset_lifecycle(module) -> None:
+    module._user_stopped = False
+    module._stopping_pids.clear()
+    module._learned_instance.clear()

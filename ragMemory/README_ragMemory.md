@@ -15,6 +15,8 @@ The interface functions are `list_knowledge_sources`, `selected_source_id`,
 `search_knowledge`, `list_documents`, `read_document`, `add_text`, `add_source`,
 `start_scan` and `scan_status`. They now go over REST to the RAG-Memory daemon. The
 `/api/rag/*` routes are proxied to the same daemon, so the Knowledge tab works unchanged.
+New RAG-Memory routes pass through too; for example, `GET /api/rag/coverage?base_id=`
+gives the folder report behind the Knowledge tab's folder tree.
 `GET /api/rag/connection` shows which implementation Novous is using.
 
 ## Which implementation Novous uses
@@ -41,6 +43,28 @@ At startup, `server.py` calls `start_document_scanner()`. In the background, tha
 Set `NOVOUS_RAG_AUTOSTART=0` to never start the daemon from Novous. If RAG-Memory is
 unreachable, the tools raise a clear `RuntimeError` and the routes return 503. Novous
 itself keeps running.
+
+## Stopping with Novous
+
+Novous registers itself as the daemon's **owner** (`POST /api/rag/owner`) and checks the
+registration every 10 seconds.
+
+- **When Novous stops,** whether through Ctrl+C, closing the terminal or a crash,
+  RAG-Memory stops itself about **20 seconds** later.
+- **An auto-reload** (`reload=True`) re-registers within that time, so RAG keeps running.
+- **A scan in progress** pauses between files and resumes on the next start.
+- **To keep RAG-Memory running after Novous exits,** set `NOVOUS_RAG_STOP_WITH_NOVOUS=0`.
+
+## Knowledge tab buttons
+
+| Button | Route | What it does |
+|---|---|---|
+| **Start RAG** | `POST /api/rag/service/start` | Starts RAG-Memory, or reconnects to it. |
+| **Stop RAG** | `POST /api/rag/service/stop` | Stops RAG-Memory. Novous then leaves it off, without auto-starting, until Start RAG. |
+| **Open RAG Manager** | `POST /api/rag/manager/open` | Opens the RAG-Memory Manager window. |
+
+All three only work from a browser on the same computer. Under the heading, the tab shows
+which implementation Novous uses and whether it stops with Novous.
 
 ## MCP
 
