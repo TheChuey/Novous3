@@ -1,8 +1,8 @@
 # Novous — Master Copy
 
-Complete source copy of the Novous repository — 198 files.
-Date: 2026-11-22
-Commit: bb3719d
+Complete source copy of the Novous repository — 201 files.
+Date: 2026-11-27
+Commit: 1557a5e
 
 ## `README.md`
 ````markdown
@@ -89,7 +89,7 @@ fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
 websockets>=12.0
 pydantic>=2.6.0
-ollama>=0.1.7
+ollama>=0.4
 langchain-core>=0.1.30
 langgraph>=0.0.25
 docling>=1.0.0
@@ -148,11 +148,14 @@ def migrate_sandbox_environment():
     from orchestration.logic_orchestration import squad_registry
     from ragMemory.interface_ragMemory import start_document_scanner
     from scratchpadMemory.logic_scratchpadMemory import code_scratchpad, scratchpad
+    from squads.logic_squad_folders import squad_manager
     from test_environment.logic_test_environment import sandbox_env
 
     scratchpad.migrate_legacy()
     code_scratchpad.migrate_legacy()
     squad_registry.migrate_legacy()
+    # Squad folders moved from workspace/squads/ into library/squads/ (one squad.json each).
+    squad_manager.migrate_legacy()
     # Register library/ agents and sub-agents (all subfolders) plus the extra paths in library_paths.json.
     sync_libraries_on_startup()
     threading.Thread(target=sandbox_env.migrate_legacy, daemon=True).start()
@@ -2686,17 +2689,52 @@ SCRATCHPAD_WRITE_TOOLS = ("write_coding_scratchpad", "write_chat_scratchpad", "w
 SCRATCHPAD_TOOLS = frozenset(SCRATCHPAD_READ_TOOLS + SCRATCHPAD_WRITE_TOOLS)
 
 
+def _is_timeout(exc: BaseException) -> bool:
+    try:
+        import httpx
+
+        if isinstance(exc, httpx.TimeoutException):
+            return True
+    except ImportError:
+        pass
+    return isinstance(exc, TimeoutError)
+
+
+def _seconds(value: float) -> str:
+    return f"{value:.0f}" if value >= 10 else f"{value:.1f}"
+
+
 def serialized_ollama_chat(**kwargs):
-    """Serialize local model inference while allowing a stream to hold the lock until it ends."""
+    """Serialize local model inference while allowing a stream to hold the lock until it ends.
+
+    An optional ``timeout`` (seconds) bounds a non-streamed call: the wait for the shared
+    inference lock plus the request itself. Running out raises ``TimeoutError``. For a stream it
+    bounds the wait for each chunk. Without ``timeout`` the call waits as long as it takes."""
     client = importlib.import_module("ollama")
+    timeout = kwargs.pop("timeout", None)
     if kwargs.get("stream"):
+        chat = client.chat if timeout is None else client.Client(timeout=timeout).chat
+
         def stream():
             with MODEL_INFERENCE_LOCK:
-                yield from client.chat(**kwargs)
+                yield from chat(**kwargs)
 
         return stream()
-    with MODEL_INFERENCE_LOCK:
-        return client.chat(**kwargs)
+    if timeout is None:
+        with MODEL_INFERENCE_LOCK:
+            return client.chat(**kwargs)
+    started = time.monotonic()
+    if not MODEL_INFERENCE_LOCK.acquire(timeout=max(0.0, float(timeout))):
+        raise TimeoutError(f"Waited {_seconds(timeout)} s for the model while another request was running.")
+    try:
+        remaining = max(1.0, float(timeout) - (time.monotonic() - started))
+        return client.Client(timeout=remaining).chat(**kwargs)
+    except Exception as exc:
+        if _is_timeout(exc):
+            raise TimeoutError(f"The model did not answer within {_seconds(timeout)} s.") from exc
+        raise
+    finally:
+        MODEL_INFERENCE_LOCK.release()
 
 
 def serialized_ollama_embed(**kwargs):
@@ -3513,6 +3551,16 @@ class AgentLibrary:
 
 # --- Runtime -----------------------------------------------------------------------
 
+class AgentTurnStopped(Exception):
+    """A squad run stopped an agent turn at a round boundary. ``reason`` is 'cancelled' or
+    'timed_out'; ``partial`` is the agent's last reply text so far, if any."""
+
+    def __init__(self, reason: str, message: str, partial: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.partial = partial
+
+
 class Agent:
     MAX_TOOL_ROUNDS = 6
     MAX_TOOL_STATS = 20
@@ -3543,6 +3591,44 @@ class Agent:
         self.llm_calls = 0
         self.failures: dict[str, int] = {}
         self.recent_failures: List[dict] = []
+        # Set by squad runs (all off for chat): a stop check before each model call (cancel), a
+        # time.monotonic() deadline for the whole turn (timeouts), and a callback after each
+        # model call with that round's context use (the live gauge).
+        self.should_stop: Callable[[], bool] | None = None
+        self.deadline: float | None = None
+        self.on_round: Callable[[dict], None] | None = None
+
+    def _partial_reply(self) -> str:
+        return next((str(m.get("content") or "") for m in reversed(self.messages)
+                     if m.get("role") == "assistant" and m.get("content")), "")
+
+    def _guarded_chat(self, round_index: int, estimate: int, **kwargs):
+        """One model request from think(): honours should_stop and the deadline, records usage
+        and reports the round. Stopping raises AgentTurnStopped."""
+        if self.should_stop is not None and self.should_stop():
+            raise AgentTurnStopped("cancelled", "The run was cancelled.", self._partial_reply())
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise AgentTurnStopped("timed_out", "The agent ran out of time.", self._partial_reply())
+            kwargs["timeout"] = remaining
+        try:
+            res = serialized_ollama_chat(**kwargs)
+        except TimeoutError as exc:
+            raise AgentTurnStopped("timed_out", str(exc), self._partial_reply()) from exc
+        self._record_usage(res, estimate)
+        if self.on_round is not None:
+            measured = context_window.read_field(res, "prompt_eval_count")
+            try:
+                self.on_round({
+                    "round": round_index,
+                    "estimated_tokens": int(measured) if measured else round(estimate * self.calibration),
+                    "measured": bool(measured),
+                    "num_ctx": self.num_ctx,
+                })
+            except Exception:
+                pass  # a reporting failure must never break the agent's turn
+        return res
 
     def run_stats(self) -> dict[str, Any]:
         """What a run reports for this agent: window use, tool calls and failures, and a level."""
@@ -3875,23 +3961,23 @@ class Agent:
 
         if self.profile.mode == "chat" or not self.tools:
             estimate = context_window.estimate_request(self.messages, "")
-            res = serialized_ollama_chat(
-                model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
+            res = self._guarded_chat(
+                1, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
             )
-            self._record_usage(res, estimate)
             reply = self._format_rag_presenter_reply(res["message"]["content"])
             self.messages.append({"role": "assistant", "content": reply})
             return reply
 
-        for _ in range(self.max_tool_rounds):
+        for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
-            res = serialized_ollama_chat(
+            res = self._guarded_chat(
+                round_index,
+                estimate,
                 model=self.model,
                 messages=self.messages,
                 tools=[self._ollama_schema(t) for t in self.tools.values()],
                 options={"num_ctx": self.num_ctx}
             )
-            self._record_usage(res, estimate)
             msg = res["message"]
             self.messages.append(msg)
 
@@ -8360,17 +8446,23 @@ body.codebuilder-modal-open {
 .squad-scratchpad-note { margin: .75rem 0; }
 
 /* ---------- Run scratchpad layout ----------
- * One fixed window: header and controls stay put, only the entry list scrolls. */
+ * It fills the whole browser window: header and controls stay put, only the entries scroll. */
 .reader-dialog.squad-scratchpad-dialog[open] {
   display: flex;
   flex-direction: column;
   gap: .6rem;
-  width: min(1050px, 94vw);
-  height: min(88vh, 900px);
-  max-height: 94vh;
-  padding: 1rem 1.1rem;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  min-width: 0;
+  max-width: 100vw;
+  max-height: 100vh;
+  margin: 0;
+  padding: 1rem 1.25rem;
   overflow: hidden;
   resize: none;
+  border: none;
+  border-radius: 0;
 }
 .squad-scratchpad-dialog > * { flex: 0 0 auto; margin: 0; }
 .squad-scratchpad-dialog > .squad-scratchpad-header { align-items: center; padding-bottom: .5rem; border-bottom: 1px solid var(--sp-line, var(--border-color)); display: flex; flex-wrap: wrap; gap: .5rem; justify-content: space-between; }
@@ -8410,13 +8502,75 @@ body.codebuilder-modal-open {
 .squad-scratchpad-dialog .squad-scratchpad-note[open] { display: grid; gap: .5rem; padding-bottom: .7rem; }
 .squad-scratchpad-dialog .squad-scratchpad-note .form-input { width: 100%; }
 /* Entry cards inside the run scratchpad: readable header, clear body. */
-.squad-scratchpad-dialog .codebuilder-scratchpad-entry > summary { font-weight: 600; font-size: .9rem; line-height: 1.5; overflow-wrap: anywhere; }
-.squad-scratchpad-dialog .codebuilder-scratchpad-entry > p.text-muted { margin: .2rem 0 .5rem; font-size: .8rem; }
-.squad-scratchpad-dialog .prompt-rich-markdown { font-size: .9rem; line-height: 1.6; overflow-wrap: anywhere; }
+.squad-scratchpad-dialog .codebuilder-scratchpad-entry > summary { font-weight: 600; font-size: 1.0588em; line-height: 1.5; overflow-wrap: anywhere; }
+.squad-scratchpad-dialog .codebuilder-scratchpad-entry > p.text-muted { margin: .2rem 0 .5rem; font-size: .9412em; }
+.squad-scratchpad-dialog .prompt-rich-markdown { font-size: 1.0588em; line-height: 1.6; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
-  .reader-dialog.squad-scratchpad-dialog[open] { width: 96vw; height: 92vh; padding: .8rem; }
+  .reader-dialog.squad-scratchpad-dialog[open] { padding: .8rem; }
   .squad-scratchpad-dialog .squad-scratchpad-controls label { flex: 1 1 100%; }
   .squad-scratchpad-dialog .squad-scratchpad-controls .form-select { min-width: 0; width: 100%; }
+}
+
+/* ---------- Squad scratchpad: Context window view (Lead runs) ----------
+ * Left: one button per model call. Right: what that call was given (gauge, sections) and what
+ * came out of it (decision, result or final answer). */
+.squad-scratchpad-dialog .sp-live-badge { margin-left: .4rem; font-size: .7rem; vertical-align: middle; }
+.squad-scratchpad-dialog .sp-live-badge[hidden] { display: none; }  /* .badge sets display, which beats [hidden] */
+.squad-scratchpad-dialog .sp-view-toggle { display: flex; gap: 0; }
+.squad-scratchpad-dialog .sp-view-toggle .cb-btn { border-radius: 0; }
+.squad-scratchpad-dialog .sp-view-toggle .cb-btn:first-child { border-radius: 6px 0 0 6px; }
+.squad-scratchpad-dialog .sp-view-toggle .cb-btn:last-child { border-radius: 0 6px 6px 0; }
+.squad-scratchpad-dialog .sp-view-toggle .cb-btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: #fff; }
+.squad-scratchpad-dialog .sp-follow { align-self: center; }
+.squad-scratchpad-dialog .sp-follow[hidden] { display: none; }
+.sp-ctx { display: grid; grid-template-columns: minmax(11rem, 16rem) 1fr; gap: .75rem; height: 100%; min-height: 0; }
+.sp-ctx-timeline { list-style: none; margin: 0; padding: 0; display: grid; align-content: start; gap: .3rem; overflow: auto; }
+.sp-ctx-call { width: 100%; display: flex; justify-content: space-between; gap: .4rem; padding: .4rem .55rem; text-align: left;
+  background: var(--bg-card); color: var(--text-main); border: 1px solid var(--border-color); border-left: 3px solid var(--text-muted);
+  border-radius: 6px; cursor: pointer; font-size: .91em; }
+.sp-ctx-call:hover { background: var(--bg-elev); }
+.sp-ctx-call.is-selected { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.sp-ctx-call[data-status="success"], .sp-ctx-call[data-status="done"] { border-left-color: var(--success); }
+.sp-ctx-call[data-status="running"] { border-left-color: var(--primary); }
+.sp-ctx-call[data-status="rejected"], .sp-ctx-call[data-status="failed"],
+.sp-ctx-call[data-status="timed_out"], .sp-ctx-call[data-status="cancelled"] { border-left-color: var(--danger); }
+.sp-ctx-call-label { font-weight: 600; overflow-wrap: anywhere; }
+.sp-ctx-call-status { color: var(--text-muted); font-size: .88em; white-space: nowrap; }
+.sp-ctx-detail { min-width: 0; overflow: auto; display: grid; align-content: start; gap: .6rem; padding-right: .25rem; }
+.sp-ctx-detail h3 { margin: 0; font-size: 1.11em; }
+.sp-ctx-detail h4 { margin: .2rem 0; font-size: .98em; }
+.sp-ctx-detail > p { margin: 0; }
+.sp-ctx-gauge { display: grid; gap: .3rem; }
+.sp-ctx-bar { display: flex; height: .8rem; overflow: hidden; border-radius: 999px; background: var(--bg-elev); border: 1px solid var(--border-color); }
+.sp-ctx-seg { display: block; height: 100%; min-width: 2px; }
+.sp-ctx-seg-system { background: #8b5cf6; }
+.sp-ctx-seg-context { background: var(--primary); }
+.sp-ctx-seg-tools { background: #14b8a6; }
+.sp-ctx-seg-reply_reserve { background: var(--warning); }
+.sp-ctx-seg-free { background: transparent; }
+.sp-ctx-keys { display: flex; flex-wrap: wrap; gap: .3rem .8rem; margin: 0; color: var(--text-muted); }
+.sp-ctx-key { display: inline-flex; align-items: center; gap: .3rem; }
+.sp-ctx-swatch { display: inline-block; width: .65rem; height: .65rem; border-radius: 2px; border: 1px solid var(--border-color); }
+.sp-ctx-legend, .sp-ctx-live { margin: 0; color: var(--text-muted); }
+.sp-ctx-live { color: var(--primary); font-weight: 600; }
+.sp-ctx-sections { display: grid; gap: .35rem; }
+.sp-ctx-section { background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 6px; padding: .35rem .55rem; }
+.sp-ctx-section > summary { cursor: pointer; font-size: .94em; font-weight: 600; }
+.sp-ctx-section.is-changed { border-left: 3px solid var(--warning); }
+.sp-ctx-flag { margin-left: .4rem; font-size: .8em; font-weight: 500; }
+.sp-ctx-pre { margin: .4rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .89em; line-height: 1.5;
+  max-height: 45vh; overflow: auto; background: var(--bg-dark); border-radius: 4px; padding: .5rem; }
+.sp-ctx-outcome { display: grid; gap: .45rem; }
+.sp-ctx-decision { border: 1px solid var(--border-color); border-left: 3px solid var(--success); border-radius: 6px; padding: .45rem .6rem; background: var(--bg-card); }
+.sp-ctx-decision.is-rejected { border-left-color: var(--danger); }
+.sp-ctx-decision h5 { margin: 0 0 .25rem; font-size: .94em; }
+.sp-ctx-decision dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .6rem; margin: 0; font-size: .91em; }
+.sp-ctx-decision dt { color: var(--text-muted); }
+.sp-ctx-decision dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sp-ctx-error { margin: 0 0 .3rem; color: var(--danger); font-size: .91em; }
+@media (max-width: 720px) {
+  .sp-ctx { grid-template-columns: 1fr; }
+  .sp-ctx-timeline { grid-auto-flow: column; grid-auto-columns: minmax(8rem, 1fr); overflow-x: auto; }
 }
 
 ```
@@ -8889,6 +9043,7 @@ body.codebuilder-modal-open {
 .sd-starter-tool-picker-head h3, .sd-starter-tool-picker-panel > p { margin: 0; }
 .sd-starter-tool-picker-panel .editor-tools-list { flex: 1 1 auto; }
 .sd-starter-tool-picker-panel .workspace-save-actions { justify-content: flex-end; margin-top: .25rem; }
+.sd-starter-tool-picker-panel .workspace-save-actions .spacer { flex: 1; }
 .sd-starter-field-actions { display: flex; gap: .4rem; }
 .sd-starter-ai-dialog { width: min(760px, 92vw); max-height: 88vh; padding: 0; overflow: hidden; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-card); color: var(--text-main); }
 .sd-starter-ai-dialog[open] { display: flex; }
@@ -8973,6 +9128,7 @@ button[data-starter="ai-auto-toggle-response"].sd-starter-auto-active { backgrou
 /* --- Prompt Starter window controls --- */
 .sd-starter-window-controls { display: flex; align-items: center; gap: 2px; }
 .sd-wc-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 26px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-muted); cursor: pointer; transition: background .12s, color .12s; }
+.sd-wc-btn[hidden] { display: none; }
 .sd-wc-btn:hover { background: var(--bg-hover, rgba(255,255,255,.08)); color: var(--text-main); }
 .sd-wc-btn:active { background: var(--bg-active, rgba(255,255,255,.14)); }
 .sd-wc-close:hover { background: #e81123; color: #fff; }
@@ -9926,6 +10082,148 @@ body.sd-resizing iframe { pointer-events: none !important; }
 .sq-source-toolbar a.btn { text-decoration: none; }
 .sq-source-badge { font-size: 0.7rem; }
 .inv-tool-actions{margin-top:.45rem;flex-wrap:wrap;gap:.3rem}
+
+/* ---------- Squad folders: the squad builder ----------
+ * [ folders | pipeline canvas | inspector ]. Canvas nodes: the Lead (top), START/FINISH
+ * terminals, sub-agents; dashed edges are rework (back to an earlier step). */
+/* The builder uses the whole window; the bars between its panels resize them (--sf-left, --sf-right). */
+.sq-page.sf-page { max-width: none; }
+.sf-builder { display: grid; align-items: start; column-gap: 0; row-gap: .9rem;
+  grid-template-columns: min(var(--sf-left, 15rem), 40%) 12px minmax(0, 1fr) 12px min(var(--sf-right, 22rem), 60%); }
+.sf-splitter { position: relative; align-self: stretch; min-height: 3rem; cursor: col-resize; touch-action: none; }
+.sf-splitter::before { content: ''; position: absolute; top: .5rem; bottom: .5rem; left: 50%; width: 2px; transform: translateX(-50%);
+  background: var(--border-color); border-radius: 2px; transition: background .12s, width .12s; }
+.sf-splitter::after { content: '⋮'; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  padding: .3rem 0; color: var(--text-muted); font-size: .9rem; line-height: 1; background: var(--bg-dark); border-radius: 3px; }
+.sf-splitter:hover::before, .sf-splitter:focus-visible::before, .sf-splitter.is-dragging::before { width: 4px; background: var(--primary); }
+.sf-splitter:hover::after, .sf-splitter.is-dragging::after { color: var(--primary); }
+.sf-splitter:focus { outline: none; }
+body.sf-resizing { cursor: col-resize; user-select: none; }
+.sf-folders, .sf-stage, .sf-inspector { padding: .8rem; }
+.sf-folders-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .6rem; }
+.sf-new { display: grid; gap: .45rem; margin-bottom: .7rem; }
+.sf-new.hidden { display: none; }
+.sf-folder-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .35rem; }
+.sf-folder { display: flex; align-items: stretch; gap: .25rem; }
+.sf-folder-open { flex: 1; display: grid; gap: .1rem; text-align: left; padding: .45rem .55rem; color: var(--text-main);
+  background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 6px; cursor: pointer; }
+.sf-folder-open:hover { background: var(--bg-elev); }
+.sf-folder.is-selected .sf-folder-open { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.sf-folder-delete { width: 1.8rem; color: var(--text-muted); background: transparent; border: 1px solid var(--border-color); border-radius: 6px; cursor: pointer; }
+.sf-folder-delete:hover { color: var(--danger); border-color: var(--danger); }
+.sf-stage { display: grid; gap: .55rem; min-width: 0; }
+.sf-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.sf-title { font-size: 1rem; overflow-wrap: anywhere; }
+.sf-spacer { flex: 1 1 auto; }
+.sf-banner { margin: 0; padding: .5rem .7rem; font-size: .85rem; background: var(--bg-elev); border: 1px solid var(--border-color); border-left: 3px solid var(--primary); border-radius: 6px; }
+.sf-canvas { width: 100%; height: auto; aspect-ratio: 900 / 520; background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 8px; touch-action: none; user-select: none; }
+.sf-canvas:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.sf-empty { fill: var(--text-muted); font-size: 15px; }
+.sf-node { cursor: grab; }
+.sf-node:active { cursor: grabbing; }
+.sf-node rect { fill: var(--bg-card); stroke: var(--border-color); stroke-width: 1.5; }
+.sf-node-member rect { stroke: #64748b; stroke-dasharray: 5 3; }
+.sf-node-lead rect { fill: var(--bg-elev); stroke: var(--warning); stroke-width: 2; }
+.sf-node-terminal rect { fill: var(--bg-elev); stroke: var(--text-muted); }
+.sf-node-programmatic rect { stroke: #14b8a6; }
+.sf-node.is-selected rect { stroke: var(--primary); stroke-width: 2.5; stroke-dasharray: none; }
+.sf-node.is-connecting rect { stroke: var(--success); stroke-width: 2.5; stroke-dasharray: none; }
+.sf-node:focus-visible rect { stroke: var(--primary); stroke-width: 2.5; }
+.sf-node:focus { outline: none; }
+.sf-node-title { fill: var(--text-main); font-size: 13px; font-weight: 600; pointer-events: none; }
+.sf-node-sub { fill: var(--text-muted); font-size: 10.5px; pointer-events: none; }
+.sf-edge { fill: none; stroke: #94a3b8; stroke-width: 1.8; pointer-events: none; }
+.sf-edge.is-rework { stroke: var(--warning); stroke-dasharray: 6 4; }
+.sf-edge.is-selected { stroke: var(--primary); stroke-width: 2.6; }
+.sf-edge-hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
+.sf-arrow-head { fill: #94a3b8; }
+.sf-arrow-head.is-selected { fill: var(--primary); }
+.sf-lead-span { stroke: var(--warning); stroke-width: 1; stroke-dasharray: 3 5; opacity: .5; fill: none; }
+.sf-lead-note { fill: var(--text-muted); font-size: 11px; }
+.sf-checks { display: grid; gap: .2rem; }
+.sf-check { margin: 0; font-size: .82rem; padding-left: .55rem; border-left: 3px solid var(--border-color); }
+.sf-check.is-error { color: var(--danger); border-left-color: var(--danger); }
+.sf-check.is-warning { color: var(--warning); border-left-color: var(--warning); }
+.sf-check.is-ok { color: var(--success); border-left-color: var(--success); }
+.sf-status { margin: 0; min-height: 1.2em; }
+.sf-inspector { display: grid; gap: .55rem; align-content: start; max-height: calc(100vh - 9rem); overflow: auto; }
+.sf-inspector h3 { margin: 0; font-size: 1rem; }
+.sf-inspector h4 { margin: .3rem 0 0; font-size: .88rem; }
+.sf-inspector p { margin: 0; }
+.sf-inspector label { display: grid; gap: .2rem; }
+.sf-inspector .form-input, .sf-inspector .form-select { width: 100%; }
+.sf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .45rem; }
+.sf-tools { border: 1px solid var(--border-color); border-radius: 6px; padding: .35rem .55rem; }
+.sf-tools > summary { cursor: pointer; font-weight: 600; font-size: .85rem; }
+.sf-tools fieldset { border: 0; margin: .35rem 0 0; padding: 0; display: grid; gap: .15rem; }
+.sf-tools legend { color: var(--text-muted); margin-bottom: .1rem; }
+.sf-tool { display: flex !important; align-items: center; gap: .35rem; overflow-wrap: anywhere; }
+.sf-prompt-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .3rem; }
+.sf-prompt { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .8rem; line-height: 1.5; resize: vertical; min-height: 14rem; }
+.sf-inspector-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.sf-toggle { display: inline-flex; align-items: center; gap: .3rem; padding: 0 .3rem; color: var(--text-muted); cursor: pointer; white-space: nowrap; }
+.sf-tools > summary { display: flex; align-items: center; gap: .5rem; list-style: none; }
+.sf-tools > summary::-webkit-details-marker { display: none; }
+.sf-tools > summary::before { content: '▸'; color: var(--text-muted); }
+.sf-tools[open] > summary::before { content: '▾'; }
+.sf-tools-new { margin-left: auto; font-weight: normal; }
+.sf-tools-hint { margin: .3rem 0 0; }
+.sf-in-starter { margin: 0; padding: .35rem .55rem; background: var(--bg-elev); border-left: 3px solid var(--primary); border-radius: 4px; }
+.sf-prompt[readonly] { opacity: .75; cursor: default; }
+.sf-banner-draft { border-left-color: var(--warning); }
+/* The Tool Builder's wizard, opened from the builder for one agent */
+.sf-tool-dialog { width: min(1200px, 96vw); height: min(92vh, 1000px); max-width: 96vw; max-height: 92vh; padding: 0;
+  color: var(--text-main); background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 10px; }
+.sf-tool-dialog[open] { display: flex; flex-direction: column; }
+.sf-tool-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.sf-tool-dialog-head { display: flex; align-items: center; gap: .75rem; padding: .7rem 1rem; border-bottom: 1px solid var(--border-color); }
+.sf-tool-dialog-head h3 { margin: 0; font-size: 1rem; }
+.sf-tool-dialog-body { flex: 1; overflow: auto; padding: 1rem; }
+/* Canvas: connect handles, step numbers, the delete shortcut, the Lead placeholder and drop feedback */
+.sf-port { fill: var(--bg-card); stroke: var(--primary); stroke-width: 2; cursor: crosshair; opacity: .6; }
+.sf-node:hover .sf-port { opacity: 1; }
+.sf-port:hover { fill: var(--primary); opacity: 1; }
+.sf-step circle { fill: var(--primary); stroke: var(--bg-dark); stroke-width: 2; }
+.sf-step text { fill: #fff; font-size: 11px; font-weight: 700; pointer-events: none; }
+.sf-node-delete { cursor: pointer; }
+.sf-node-delete circle { fill: var(--danger); stroke: var(--bg-dark); stroke-width: 2; }
+.sf-node-delete path { stroke: #fff; stroke-width: 2; stroke-linecap: round; pointer-events: none; }
+.sf-node-placeholder { cursor: pointer; }
+.sf-node-placeholder rect { fill: transparent; stroke: var(--warning); stroke-width: 2; stroke-dasharray: 6 4; }
+.sf-node-placeholder:hover rect, .sf-node-placeholder:focus-visible rect { fill: var(--bg-elev); }
+.sf-node-placeholder .sf-node-title { fill: var(--warning); }
+.sf-node.is-link-target rect { stroke: var(--success); stroke-width: 3; stroke-dasharray: none; }
+.sf-node.is-link-refused rect { stroke: var(--danger); stroke-width: 2.5; stroke-dasharray: none; }
+.sf-link-preview { fill: none; stroke: var(--primary); stroke-width: 2; stroke-dasharray: 5 4; pointer-events: none; }
+.sf-edge.is-drop-target { stroke: var(--success); stroke-width: 4; stroke-dasharray: none; }
+/* Order of execution strip under the canvas */
+.sf-order { display: grid; gap: .35rem; }
+.sf-order:empty { display: none; }
+.sf-order-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; }
+.sf-order-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.sf-order-list > li { display: flex; align-items: center; gap: .35rem; }
+.sf-order-list > li + li::before { content: '→'; color: var(--text-muted); }
+.sf-chip { display: inline-flex; align-items: center; gap: .2rem; padding: .15rem .3rem; border: 1px solid var(--border-color); border-radius: 999px; background: var(--bg-card); font-size: .82rem; }
+.sf-order-terminal .sf-chip { padding: .15rem .6rem; color: var(--text-muted); background: var(--bg-elev); font-size: .72rem; font-weight: 600; }
+.sf-order-item[draggable="true"] .sf-chip { cursor: grab; }
+.sf-order-num { display: inline-grid; place-items: center; min-width: 1.3rem; height: 1.3rem; border-radius: 999px; background: var(--primary); color: #fff; font-size: .72rem; font-weight: 700; }
+.sf-order-name { padding: 0 .15rem; color: var(--text-main); background: none; border: 0; font: inherit; cursor: pointer; }
+.sf-order-name:hover { text-decoration: underline; }
+.sf-order-move { padding: 0 .3rem; line-height: 1.2; color: var(--text-muted); background: none; border: 1px solid transparent; border-radius: 4px; cursor: pointer; }
+.sf-order-move:hover:not(:disabled) { color: var(--text-main); border-color: var(--border-color); }
+.sf-order-move:disabled { opacity: .3; cursor: default; }
+.sf-order-item.is-drop-before .sf-chip { box-shadow: -4px 0 0 var(--success); }
+.sf-order-item.is-drop-after .sf-chip { box-shadow: 4px 0 0 var(--success); }
+.sf-order-note { margin: 0; }
+.sf-order-loose { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+@media (max-width: 1200px) {
+  .sf-builder { grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr); column-gap: .9rem; }
+  .sf-inspector { grid-column: 1 / -1; max-height: none; }
+  .sf-splitter { display: none; }  /* stacked layout: nothing side by side to resize */
+}
+@media (max-width: 760px) {
+  .sf-builder { grid-template-columns: 1fr; }
+}
 
 ```
 
@@ -11326,7 +11624,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .reader-dialog .codebuilder-scratchpad-entry-meta { color: var(--sp-muted); }
 .reader-dialog .scratchpad-section h3 {
   color: var(--text-main);
-  font-size: 0.98rem;
+  font-size: 1.09em;  /* follows A-/A+ */
   padding-bottom: 0.35rem;
   margin-bottom: 0.6rem;
   border-bottom: 1px solid var(--sp-line);
@@ -11372,7 +11670,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .reader-dialog .badge { font-weight: 700; }
 
 /* Entry headers: a readable kind chip instead of a bare outlined word. */
-.reader-dialog .codebuilder-scratchpad-entry { border-left-width: 4px; font-size: 0.85rem; }
+.reader-dialog .codebuilder-scratchpad-entry { border-left-width: 4px; font-size: 0.9444em; }  /* 0.85rem at the default size; follows A-/A+ */
 .reader-dialog .codebuilder-scratchpad-entry-meta { font-size: 0.8em; margin-bottom: 0.25rem; }
 .reader-dialog .codebuilder-scratchpad-entry-title { margin: 0.2rem 0 0.35rem; font-size: 0.95em; color: var(--sp-text); }
 .reader-dialog .codebuilder-scratchpad-kind {
@@ -12494,6 +12792,26 @@ export const Api = {
   async deleteSquad(name) {
     return send('POST', '/api/squads/delete', { name });
   },
+  // A squad folder (library/squads/<id>/) for the builder, and its one-call save.
+  async getSquadFolder(squadId) {
+    return get(`/api/squads/${encodeURIComponent(squadId)}`);
+  },
+  async saveSquadFolder(squadId, body) {
+    return send('PUT', `/api/squads/${encodeURIComponent(squadId)}`, body);
+  },
+  // The builder's unsaved work for a squad, restored when the squad is opened again. `keepalive`
+  // lets the last save finish while the page is being left.
+  async saveSquadDraft(squadId, data, base = '', { keepalive = false } = {}) {
+    const body = JSON.stringify({ data, base });
+    return fetch(`/api/squads/${encodeURIComponent(squadId)}/draft`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      keepalive: keepalive && body.length < 60_000,  // browsers refuse larger keepalive bodies
+      body,
+    }).then(jsonOrThrow);
+  },
+  async deleteSquadDraft(squadId) {
+    return send('DELETE', `/api/squads/${encodeURIComponent(squadId)}/draft`);
+  },
 
   // --- Testing & Prompt Builder ---
 
@@ -12629,7 +12947,7 @@ import { renderChatView } from './chat.js';
 import { leavePromptCreationView, renderPromptCreationView } from './prompt_creation.js';
 import { renderCodeBuilderView } from './codebuilder/codebuilder.js';
 import { AppState, esc, refreshAgents, refreshSquads, updateHealthBadge } from './shell.js';
-import { renderWorkspaceView } from './views/workspace_view.js';
+import { leaveSquadFolders, renderWorkspaceView } from './views/workspace_view.js';
 import { renderFileManagerView } from './views/file_manager_view.js';
 import { renderKnowledgeView } from './views/knowledge_view.js';
 import { renderMcpServersView } from './views/mcp_servers_view.js';
@@ -12668,6 +12986,7 @@ export function switchTab(tab, payload = null) {
   tab = TAB_ALIASES[tab] || tab;
   if (!Object.prototype.hasOwnProperty.call(views, tab)) tab = 'squads';
   if (AppState.activeTab === 'squad-development' && !leaveSquadDevelopment()) return;
+  if (AppState.activeTab === 'dashboard' && !leaveSquadFolders()) return;
   if (AppState.activeTab === 'prompt-creation') leavePromptCreationView();
   if (tab !== 'runs') stopRunStream();
   AppState.activeTab = tab;
@@ -17036,8 +17355,24 @@ import { Api } from './api.js';
 import { esc } from './shell.js';
 import { groupTools } from './tool_categories.js';
 import { chooseLibraryFolder, folderSegment } from './folder_picker.js';
+export { currentToolNames, replaceToolVariables, setFrontmatterFields } from './starter_draft.js';
+import { currentToolNames, replaceToolVariables, setFrontmatterFields, splitDraftDefinition, withDraftFrontmatter } from './starter_draft.js';
 
 const VARIABLE = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
+
+// Built-in templates: their key in /prompt-starter/defaults, label, and the kind of definition
+// each one creates (a Lead is an agent; a Lead squad sub-agent is a sub-agent).
+export const BUILTIN_TEMPLATES = {
+  agent: { label: 'Default (Novous Generic Prompt)', kind: 'agent', heading: 'Agent definition', loaded: 'Novous Generic Prompt' },
+  subagent: { label: 'Default (Novous Sub-agent YAML)', kind: 'subagent', heading: 'Sub-agent prompt', loaded: 'Novous sub-agent YAML' },
+  lead: { label: 'Lead (Novous Generic Lead Prompt)', kind: 'agent', heading: 'Lead definition', loaded: 'Novous Generic Lead Prompt' },
+  lead_subagent: { label: 'Lead squad sub-agent', kind: 'subagent', heading: 'Lead squad sub-agent prompt', loaded: 'Lead squad sub-agent prompt' },
+};
+
+/** 'agent' or 'subagent' for a template-select value (saved templates are agent definitions). */
+export function templateKind(value) {
+  return BUILTIN_TEMPLATES[value]?.kind || 'agent';
+}
 
 // What each standard agent-prompt variable means; sent to the LLM so generated
 // text and appended context are understood in their role within the prompt.
@@ -17058,6 +17393,20 @@ const STARTER_VARIABLE_DESCRIPTIONS = {
   'CONDITION': 'When the action should happen.',
   'TOOL REMINDER': "A short reminder appended to the end of the agent's user message every turn, "
     + 'telling it how to correctly use its tools (remind_every_turn in the frontmatter).',
+  'SQUAD NAME': 'The name of the squad this Lead coordinates.',
+  'SQUAD OBJECTIVE': 'What the squad as a whole must accomplish.',
+  'SQUAD AGENTS': "The squad's sub-agents, one line each: name, id, what it does and its tools. "
+    + 'It only mentions the agents; Novous starts them, so it never contains call syntax.',
+  'INSTRUCTIONS': 'Step-by-step instructions the sub-agent follows for the task the Lead assigns.',
+};
+
+// While the Lead template is open, these replace the generic chain-fill pre-prompts.
+const LEAD_VARIABLE_PREPROMPTS = {
+  'RESPONSIBILITIES': 'Write the Responsibilities section for a squad Lead: a bullet list of 3-6 duties for '
+    + 'coordinating the agents below toward the objective. Do not mention tools, function calls or how agents are invoked.',
+  'EXECUTION INSTRUCTIONS': "Write the Execution Instructions section for a squad Lead: a short numbered list describing "
+    + "how the Lead reviews each agent's result, chooses the next agent the pipeline allows or decides the objective is met, "
+    + 'and when to stop because it cannot be met. Do not mention tools, JSON or how agents are invoked.',
 };
 
 // Default pre-prompts the chain-fill wizard starts each variable with.
@@ -17070,6 +17419,8 @@ const STARTER_VARIABLE_PREPROMPTS = {
   'COMMUNICATION': 'Write the Communication section: a short bullet list of how the agent reports and communicates results.',
   'DESCRIPTION': 'Write a one-sentence description of what this agent does.',
   'OUTPUT FORMAT': 'Write the Output Format section: the exact format the agent must use for its final answer.',
+  'INSTRUCTIONS': 'Write the Instructions section: a short numbered list of steps this sub-agent follows to complete '
+    + 'the task the Lead assigns, using only its listed tools.',
   'TOOL REMINDER': 'Write ONE short, imperative reminder (1-2 sentences) telling the agent to correctly use '
     + 'its tools every turn, condensed from the Execution Instructions and tool descriptions in context below. '
     + 'Output only the reminder text — no preamble, no quotes, no heading.',
@@ -17088,92 +17439,6 @@ export function renderStarter(text, values) {
   });
 }
 
-// Finds the `tools:` block-list in YAML frontmatter, if any.
-// Returns { end, toolsIndex, blockEnd } where toolsIndex/blockEnd mark the
-// list items' line range, or null if there's no frontmatter, no `tools:`
-// key, or the field isn't a plain empty-list/block-list.
-function findToolsBlock(lines) {
-  if (lines[0]?.trim() !== '---') return null;
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) return null;
-  const toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
-  if (toolsIndex < 0) return { end, toolsIndex: -1, blockEnd: -1 };
-  const toolsLine = lines[toolsIndex].trim();
-  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) return { end, toolsIndex, blockEnd: toolsIndex + 1 };
-  if (!/^tools\s*:\s*$/.test(toolsLine)) return null;
-  let blockEnd = toolsIndex + 1;
-  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
-  if (blockEnd < end && /^\s/.test(lines[blockEnd])) return null;
-  return { end, toolsIndex, blockEnd };
-}
-
-// Reads the real tool names currently listed under YAML frontmatter `tools:`.
-// Tolerant: returns [] for missing/malformed frontmatter instead of throwing,
-// and drops any stale `[TOOL N]`-style bracket entry left over from a
-// template saved before tool names were written directly.
-export function currentToolNames(text) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  const found = findToolsBlock(lines);
-  if (!found || found.toolsIndex < 0) return [];
-  const names = [];
-  for (let i = found.toolsIndex + 1; i < found.blockEnd; i++) {
-    const match = lines[i].match(/^\s*-\s*"?([^"\r\n]*?)"?\s*$/);
-    const name = match?.[1]?.trim();
-    if (name && !/^\[.*\]$/.test(name)) names.push(name);
-  }
-  return names;
-}
-
-export function replaceToolVariables(text, toolNames) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  if (lines[0]?.trim() !== '---') throw new Error('Add tools only to an agent definition with YAML frontmatter.');
-  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
-  let toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
-  if (toolsIndex < 0) {
-    lines.splice(end, 0, toolNames.length ? 'tools:' : 'tools: []');
-    if (!toolNames.length) return lines.join('\n');
-    toolsIndex = end;
-    end += 1;
-  }
-  const toolsLine = lines[toolsIndex].trim();
-  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) {
-    if (!toolNames.length) return lines.join('\n');
-    lines[toolsIndex] = 'tools:';
-  } else if (!/^tools\s*:\s*$/.test(toolsLine)) {
-    throw new Error('The tools field must be an empty list or a block list before adding a tool.');
-  }
-  let blockEnd = toolsIndex + 1;
-  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
-  if (blockEnd < end && /^\s/.test(lines[blockEnd])) {
-    throw new Error('The tools field contains an unsupported YAML entry.');
-  }
-  lines.splice(toolsIndex + 1, blockEnd - toolsIndex - 1, ...toolNames.map(name => `  - ${name}`));
-  if (!toolNames.length) lines[toolsIndex] = 'tools: []';
-  return lines.join('\n');
-}
-
-// Sets or inserts top-level scalar fields (e.g. remind_every_turn, tool_reminder) in
-// YAML frontmatter. Updates an existing `key: ...` line in place, or appends a new
-// one just before the closing `---` when the key isn't present yet.
-export function setFrontmatterFields(text, fields) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  if (lines[0]?.trim() !== '---') throw new Error('This definition has no YAML frontmatter to update.');
-  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
-  for (const [key, rawValue] of fields) {
-    const line = `${key}: ${rawValue}`;
-    const existingIndex = lines.findIndex((entry, index) =>
-      index > 0 && index < end && new RegExp(`^${key}\\s*:`).test(entry));
-    if (existingIndex >= 0) {
-      lines[existingIndex] = line;
-    } else {
-      lines.splice(end, 0, line);
-      end += 1;
-    }
-  }
-  return lines.join('\n');
-}
 
 export function starterEditorText(node) {
   if (node.nodeType === 3) return node.nodeValue;
@@ -17263,8 +17528,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     <div class="sd-starter-template-bar">
       <label class="small" for="sd-starter-tpl-select">Template:</label>
       <select id="sd-starter-tpl-select" class="form-select form-select-sm" data-starter="tpl-select">
-        <option value="agent">Default (Novous Generic Prompt)</option>
-        <option value="subagent">Default (Novous Sub-agent YAML)</option>
+        ${Object.entries(BUILTIN_TEMPLATES).map(([key, tpl]) => `<option value="${key}">${esc(tpl.label)}</option>`).join('')}
       </select>
       <button type="button" class="btn btn-sm" data-starter="tpl-save" title="Save current editor as a reusable template">Save as Template</button>
       <button type="button" class="btn btn-sm" data-starter="tpl-delete" title="Delete the selected template" disabled>Delete</button>
@@ -17350,6 +17614,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
         <div class="editor-tools-list" data-starter="tool-options" role="group" aria-label="Available tools"></div>
         <p class="small text-danger" data-starter="tool-picker-error" role="alert"></p>
         <div class="workspace-save-actions">
+          <button type="button" class="btn" data-starter="tool-picker-new" hidden
+                  title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button>
+          <span class="spacer"></span>
           <button type="button" class="btn" data-starter="tool-picker-cancel">Cancel</button>
           <button type="button" class="btn btn-primary" data-starter="tool-picker-apply">Add selected tools</button>
         </div>
@@ -17552,6 +17819,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
               title="Save the finished prompt as a Markdown file">Save prompt</button>
       <span class="sd-starter-actions-sep"></span>
       <button type="button" class="btn btn-sm btn-primary" data-starter="apply-to-editor" hidden disabled>Apply to Editor</button>
+      <button type="button" class="btn btn-sm btn-primary" data-starter="apply-to-draft" hidden disabled
+              title="Save the whole squad. Your edits already reach the squad builder as you type.">Save squad</button>
       <button type="button" class="btn btn-sm btn-primary" data-starter="create-agent" disabled>Create Agent</button>
       <button type="button" class="btn btn-sm btn-primary" data-starter="create-squad" disabled>Create New Squad</button>
       <span class="small" role="status" data-starter="status"></span>
@@ -17562,7 +17831,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // Embedded panels have no modal/backdrop semantics or window chrome; these
   // helpers let the rest of the module call the same show/close/open points
   // regardless of whether `dialog` is a real <dialog> or a plain <div>.
-  function showHost() { if (!embed) dialog.showModal(); }
+  function showHost() { if (!embed && !dialog.open) dialog.showModal(); }
   function closeHost() { if (!embed) dialog.close(); }
   const fields = dialog.querySelector('[data-starter="fields"]');
   const editor = dialog.querySelector('[data-starter="editor"]');
@@ -17579,6 +17848,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const toolCount = dialog.querySelector('[data-starter="tool-count"]');
   const toolOptions = dialog.querySelector('[data-starter="tool-options"]');
   const toolPickerError = dialog.querySelector('[data-starter="tool-picker-error"]');
+  const toolPickerNewButton = dialog.querySelector('[data-starter="tool-picker-new"]');
   const error = dialog.querySelector('[data-starter="error"]');
   const status = dialog.querySelector('[data-starter="status"]');
   const tplSelect = dialog.querySelector('[data-starter="tpl-select"]');
@@ -17596,6 +17866,15 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const createAgentButton = dialog.querySelector('[data-starter="create-agent"]');
   const createSquadButton = dialog.querySelector('[data-starter="create-squad"]');
   const applyToEditorButton = dialog.querySelector('[data-starter="apply-to-editor"]');
+  const applyToDraftButton = dialog.querySelector('[data-starter="apply-to-draft"]');
+  // Draft mode (the squad-folder builder): { template, text, values, meta, onChange, onSave, onNewTool }.
+  // Edits are passed back to the builder as they happen; nothing is saved here.
+  let draftTarget = null;
+  // What the draft looked like when it was loaded or last handed back, to tell whether it changed since.
+  let draftBaseline = null;
+  // Edits flow back to the builder by themselves: this timer hands them back once they pause.
+  let handBackTimer = null;
+  let handBackPending = null;
   const setupDialog = dialog.querySelector('[data-starter="setup-dialog"]');
   const setupTitle = dialog.querySelector('#sd-setup-title');
   const setupKindSelect = dialog.querySelector('[data-starter="setup-kind"]');
@@ -17664,6 +17943,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   let preMaxRect = null;
   let popoutWindow = null;
   let catalogReady = false;
+  let catalogLoading = null;  // the tool/sub-agent catalog request while it is on its way
   let variablesKey = '';
   let pickerName = '';
   let toolInstructionsRequest = 0;
@@ -17789,13 +18069,87 @@ export function createPromptStarter(container, { embed = false } = {}) {
     popoutBtn.hidden = true;
     popoutControls.insertBefore(popinBtn, popoutControls.firstChild);
 
+    const ownWindow = popoutWindow;
     popoutWindow.addEventListener('beforeunload', () => {
-      if (disposed) return;
+      if (disposed || popoutWindow !== ownWindow) return;
+      // A squad-builder draft passes its last edits back and closes with its window; only when they
+      // cannot be passed back does it return to the page, so nothing is lost.
+      if (draftTarget && handBackDraft()) { closeDraftSession(); return; }
       doPopin();
     });
   }
 
-  function doPopin() {
+  /** Squad-builder draft session: the whole session ends (pop-out window closed, nothing shown here). */
+  function closeDraftSession() {
+    stopHandBack();
+    const target = draftTarget;
+    draftTarget = null;
+    draftBaseline = null;
+    if (popoutWindow) doPopin({ show: false });
+    else closeHost();
+    target?.onClose?.();
+  }
+
+  /**
+   * Squad builder: pass the draft's current state back (its prompt body, and the name, description and
+   * tools in its frontmatter) when it changed since the last hand-back. Returns false when the text
+   * cannot be split (an unclosed frontmatter), leaving the change to be passed back later.
+   */
+  function handBackDraft() {
+    if (!draftTarget?.onChange || disposed) return true;
+    const snapshot = draftSnapshot();
+    if (snapshot === draftBaseline) return true;
+    let result;
+    try {
+      result = splitDraftDefinition(finishedPrompt());
+    } catch (err) {
+      status.textContent = `Not passed back to the squad yet: ${err.message}`;
+      return false;
+    }
+    draftBaseline = snapshot;
+    try {
+      draftTarget.onChange(result);
+    } catch (err) {
+      showError(err);
+      return false;
+    }
+    if (status.textContent.startsWith('Not passed back')) status.textContent = '';
+    return true;
+  }
+
+  function startHandBack() {
+    stopHandBack();
+    handBackTimer = setInterval(() => {
+      if (!draftTarget || disposed) return;
+      const snapshot = draftSnapshot();
+      // Hand back once the text has stopped changing for one tick (about 0.7 s).
+      if (snapshot !== draftBaseline && snapshot === handBackPending) handBackDraft();
+      handBackPending = snapshot;
+    }, 700);
+  }
+
+  function stopHandBack() {
+    if (handBackTimer) clearInterval(handBackTimer);
+    handBackTimer = null;
+    handBackPending = null;
+  }
+
+  function draftSnapshot() {
+    const filled = Object.keys(values).sort().filter(key => String(values[key] || '').trim()).map(key => [key, values[key]]);
+    return `${editorText().replace(/\r\n/g, '\n')}\u0000${JSON.stringify(filled)}`;
+  }
+
+  function hasDraftChanges() {
+    return Boolean(draftTarget) && draftBaseline !== null && draftSnapshot() !== draftBaseline;
+  }
+
+  /** confirm() in the window the Prompt Starter is shown in, so a pop-out asks in front of the user. */
+  function ownerConfirm(message) {
+    const owner = popoutWindow && !popoutWindow.closed ? popoutWindow : window;
+    return owner.confirm(message);
+  }
+
+  function doPopin({ show = true } = {}) {
     if (!popoutWindow) return;
     closeHost();
     dialog.classList.remove('sd-starter-popout-mode');
@@ -17804,15 +18158,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const popoutBtn = dialog.querySelector('[data-starter="popout"]');
     if (popoutBtn) popoutBtn.hidden = false;
     container.append(dialog);
-    try { popoutWindow.close(); } catch {}
+    // Forget the window before closing it: Chromium runs its beforeunload handler inside close().
+    const closing = popoutWindow;
     popoutWindow = null;
+    try { closing.close(); } catch {}
     if (maximized) {
       maximized = false;
       dialog.classList.remove('sd-starter-maximized');
       dialog.style.removeProperty('border-radius');
       preMaxRect = null;
     }
-    showHost();
+    if (show) showHost();
   }
 
   function showError(err) { error.textContent = err.message || String(err); }
@@ -17946,7 +18302,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
   }
   function renderToolPickerOptions() {
     const query = toolFilter.value.trim().toLowerCase();
-    const grouped = groupTools(tools)
+    // Squad agents cannot delegate (Novous starts them), so the builder's drafts never offer call_subagent.
+    const grouped = groupTools(draftTarget ? tools.filter(tool => tool.name !== 'call_subagent') : tools)
       .map(([category, entries]) => [category, entries.filter(tool => [
         category, tool.name, tool.provider, tool.description,
       ].flat().join(' ').toLowerCase().includes(query))])
@@ -18012,6 +18369,16 @@ export function createPromptStarter(container, { embed = false } = {}) {
     updateToolPickerState();
   }
   function openToolPicker(trigger = addToolButton) {
+    if (!catalogReady && catalogLoading) {
+      // Opened a moment after the starter: wait for the tool list instead of refusing.
+      status.textContent = 'Loading the tool list…';
+      catalogLoading.catch(() => {}).then(() => {
+        if (status.textContent === 'Loading the tool list…') status.textContent = '';
+        if (catalogReady && !disposed) openToolPicker(trigger);
+        else if (!disposed) showError(new Error('The tool list could not be loaded. Close and reopen Prompt Starter to retry.'));
+      });
+      return;
+    }
     if (!catalogReady) {
       showError(new Error('The tool catalog is not available yet. Close and reopen Prompt Starter to retry.'));
       return;
@@ -18019,6 +18386,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     toolPickerSelection = new Set(currentToolNames(editorText()));
     toolPickerReturnFocus = trigger;
     toolPickerError.textContent = '';
+    toolPickerNewButton.hidden = !draftTarget?.onNewTool;
     toolFilter.value = '';
     renderToolPickerOptions();
     toolPicker.showModal();
@@ -18080,7 +18448,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // 'cancelled' if they backed out (caller falls back to its old behavior).
   function openSetupDialog() {
     setupError.textContent = '';
-    setupKindSelect.value = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
+    setupKindSelect.value = templateKind(tplSelect.value);
     setupKindSelect.disabled = Boolean(applyTarget);
     const presetName = applyTarget?.agentName || '';
     setupNameInput.value = presetName;
@@ -18106,7 +18474,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const kind = setupKindSelect.value === 'subagent' ? 'subagent' : 'agent';
     const id = applyTarget?.agentId || (normalizeAgentId(setupIdInput.value) || toAgentId(name));
     setupIdInput.value = id;
-    const currentKind = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
+    const currentKind = templateKind(tplSelect.value);
     if (kind !== currentKind) {
       tplSelect.value = kind;
       tplDeleteBtn.disabled = true;
@@ -18494,8 +18862,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // accepted section into the context of the next one. ---------------------
   let chainQueue = [];
   let chainTotal = 0;
-  const CHAIN_SEED_VARIABLES = ['AGENT NAME', 'AGENT ID', 'DESCRIPTION', 'SUB-AGENT NAME', 'SUB-AGENT ID'];
+  // Seeds are context for the chain and never generated; a squad's name, objective and agent
+  // list come from the squad itself.
+  const CHAIN_SEED_VARIABLES = ['AGENT NAME', 'AGENT ID', 'DESCRIPTION', 'SUB-AGENT NAME', 'SUB-AGENT ID',
+    'SQUAD NAME', 'SQUAD OBJECTIVE', 'SQUAD AGENTS'];
   function defaultPreprompt(name) {
+    if (tplSelect.value === 'lead' && LEAD_VARIABLE_PREPROMPTS[name]) return LEAD_VARIABLE_PREPROMPTS[name];
     const saved = (choices[aiPrepromptKey(name)] || []).slice(-1)[0];
     return saved || STARTER_VARIABLE_PREPROMPTS[name]
       || `Write the value for the ${name} section of this agent prompt.`;
@@ -18720,10 +19092,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // --- Template selector ---
   function renderTemplateSelect() {
     const current = tplSelect.value;
-    tplSelect.innerHTML = `<option value="agent">Default (Novous Generic Prompt)</option>`
-      + `<option value="subagent">Default (Novous Sub-agent YAML)</option>`
+    tplSelect.innerHTML = Object.entries(BUILTIN_TEMPLATES)
+      .map(([key, tpl]) => `<option value="${key}">${esc(tpl.label)}</option>`).join('')
       + templates.map(t => `<option value="template:${esc(t.name)}">${esc(t.name)}</option>`).join('');
-    if (current === 'agent' || current === 'subagent'
+    if (BUILTIN_TEMPLATES[current]
         || (current.startsWith('template:') && templates.some(t => t.name === current.slice(9)))) {
       tplSelect.value = current;
     } else {
@@ -18745,17 +19117,18 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const isCustom = name.startsWith('template:');
     const templateName = isCustom ? name.slice(9) : '';
     const tpl = isCustom ? templates.find(t => t.name === templateName) : null;
-    const kind = name === 'subagent' ? 'subagent' : 'agent';
+    const kind = templateKind(name);
+    const builtinKey = BUILTIN_TEMPLATES[name] ? name : kind;
     if (isCustom && !tpl) return;
     if (!isCustom) {
-      if (!starterDefaults) {
+      if (!starterDefaults?.[builtinKey]) {
         showError(new Error('Novous prompt defaults are not available yet.'));
         return;
       }
       createKindSelect.value = kind;
       updateCreateKindLabels();
     }
-    const body = tpl ? tpl.body : starterDefaults[kind].prompt;
+    const body = tpl ? tpl.body : starterDefaults[builtinKey].prompt;
     Object.keys(values).forEach(key => delete values[key]);
     variablesKey = '';
     picker.hidden = true;
@@ -18763,7 +19136,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     addToolButton.hidden = !body.trimStart().startsWith('---');
     toolInstructionsRequest += 1;
     renderEditor(body);
-    editorHeading.textContent = isCustom ? 'Prompt' : kind === 'subagent' ? 'Sub-agent prompt' : 'Agent definition';
+    editorHeading.textContent = isCustom ? 'Prompt' : BUILTIN_TEMPLATES[builtinKey].heading;
     renderFields();
     refreshToolInstructions();
   }
@@ -19078,7 +19451,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     applyTemplate(tplSelect.value);
     status.textContent = tplSelect.value.startsWith('template:')
       ? `Loaded template: ${tplSelect.value.slice(9)}`
-      : `Loaded ${tplSelect.value === 'subagent' ? 'Novous sub-agent YAML' : 'Novous Generic Prompt'} default.`;
+      : `Loaded ${BUILTIN_TEMPLATES[tplSelect.value]?.loaded || 'Novous Generic Prompt'} default.`;
   });
 
   // --- Auto-fill ID from name ---
@@ -19094,6 +19467,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
     error.textContent = '';
     status.textContent = '';
     if (action === 'close') {
+      if (draftTarget) {
+        // A squad-builder draft: its edits are already in the builder (the last ones are passed back
+        // now), so closing just ends it. A pop-out window closes instead of popping back in.
+        if (!handBackDraft() && !ownerConfirm(
+          `Close Prompt Starter? Your last edits cannot be passed back to the squad: ${status.textContent.replace(/^Not passed back to the squad yet: /, '')}`
+        )) return;
+        if (toolPicker.open) closeToolPicker();
+        if (maximized) { maximized = false; dialog.classList.remove('sd-starter-maximized'); dialog.style.borderRadius = ''; preMaxRect = null; }
+        closeDraftSession();
+        return;
+      }
       if (popoutWindow) { doPopin(); return; }
       if (!isUntouched() && !confirm(
         'Close Prompt Starter? This discards the current unfinished prompt (saved choices are kept).'
@@ -19495,6 +19879,29 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
 
+    // --- Use in squad (draft mode): hand the prompt back to the squad builder ---
+    // --- Save squad (draft mode): pass the last edits back, then the builder saves the whole squad ---
+    if (action === 'apply-to-draft') {
+      if (!draftTarget?.onSave || !handBackDraft()) return;
+      button.disabled = true;
+      status.textContent = 'Saving the squad…';
+      try {
+        const outcome = await draftTarget.onSave();
+        if (!disposed) status.textContent = outcome?.message || '';
+      } catch (err) {
+        if (!disposed) { status.textContent = ''; showError(err); }
+      } finally { button.disabled = false; }
+      return;
+    }
+    if (action === 'tool-picker-new') {
+      if (!draftTarget?.onNewTool) return;
+      closeToolPicker();
+      handBackDraft();
+      draftTarget.onNewTool();
+      if (popoutWindow) status.textContent = 'The Tool Builder opened in the Squad folders window.';
+      return;
+    }
+
     // --- Create Agent / Squad ---
     if (action === 'create-agent') {
       showCreateForm('agent');
@@ -19687,25 +20094,38 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // its kind — the signal used both by hasChanges() and by the Setup Dialog gating
   // below, since reopening an already-edited session must never re-show it.
   function isUntouched() {
-    const kind = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
-    const defaultPrompt = starterDefaults?.[kind]?.prompt || '';
+    const key = BUILTIN_TEMPLATES[tplSelect.value] ? tplSelect.value : templateKind(tplSelect.value);
+    const defaultPrompt = starterDefaults?.[key]?.prompt || '';
     return editorText().replace(/\r\n/g, '\n') === defaultPrompt
       && !Object.values(values).some(value => value.trim());
   }
 
   return {
+    /**
+     * Options: `applyTo` (the editor), or `draft` (the squad builder). `popout: true` shows the starter in
+     * its own browser window; it opens here, before any await, while the click still counts as a user
+     * gesture, and an open pop-out is reused (and raised unless `focus: false`).
+     */
     async open(options = {}) {
+      // Switching from one squad-builder agent to another: the last edits go back to the first one.
+      if (draftTarget) handBackDraft();
+      stopHandBack();
       error.textContent = '';
       status.textContent = '';
       hideCreateForm();
       container.querySelector('.sd-starter-minimized-bar')?.remove();
-      dialog.classList.remove('sd-starter-minimized', 'sd-starter-maximized', 'sd-starter-popout-mode');
+      const poppedOut = Boolean(popoutWindow && !popoutWindow.closed);
+      dialog.classList.remove('sd-starter-minimized', 'sd-starter-maximized', ...(poppedOut ? [] : ['sd-starter-popout-mode']));
       if (maximized) { maximized = false; preMaxRect = null; dialog.style.borderRadius = ''; }
       dialog.style.removeProperty('margin'); dialog.style.removeProperty('inset');
       dialog.style.removeProperty('top'); dialog.style.removeProperty('left');
       dialog.style.removeProperty('width'); dialog.style.removeProperty('height');
       dialog.style.removeProperty('max-width'); dialog.style.removeProperty('max-height');
+      if (options.popout && !embed && !poppedOut) doPopout();  // blocked pop-ups fall back to this window
+      else if (poppedOut && options.focus !== false) { try { popoutWindow.focus(); } catch { /* window gone */ } }
       applyTarget = options.applyTo || null;
+      draftTarget = options.draft || null;
+      draftBaseline = null;
       if (applyTarget) {
         createAgentButton.hidden = true;
         createSquadButton.hidden = true;
@@ -19715,8 +20135,42 @@ export function createPromptStarter(container, { embed = false } = {}) {
         createSquadButton.hidden = false;
         applyToEditorButton.hidden = true;
       }
+      applyToDraftButton.hidden = !draftTarget;
+      if (draftTarget) {
+        createAgentButton.hidden = true;
+        createSquadButton.hidden = true;
+        applyToEditorButton.hidden = true;
+      }
       let isFreshSession = false;
-      if (!starterDefaults) {
+      if (draftTarget) {
+        // The squad builder edits one node's prompt: its template, its current text and the
+        // squad's values (names, objective, agent list). No setup wizard, nothing saved here.
+        if (!starterDefaults) {
+          try {
+            starterDefaults = await Api.getStarterDefaults();
+            if (disposed) return;
+          } catch (err) {
+            if (!disposed) { showError(err); showHost(); }
+            return;
+          }
+        }
+        tplSelect.value = BUILTIN_TEMPLATES[draftTarget.template] ? draftTarget.template : 'lead';
+        tplDeleteBtn.disabled = true;
+        applyTemplate(tplSelect.value);
+        if (draftTarget.text && draftTarget.text.trim()) renderEditor(draftTarget.text);
+        // The agent's name, role and tools become frontmatter here, so "+ Add tools", the tool picker
+        // and the "## Available Tools" section work for every squad agent; they are split back out
+        // when the edits are passed back.
+        if (draftTarget.meta) renderEditor(withDraftFrontmatter(editorText(), draftTarget.meta));
+        addToolButton.hidden = !editorText().trimStart().startsWith('---');
+        Object.assign(values, draftTarget.values || {});
+        variablesKey = '';
+        renderFields();
+        Object.keys(draftTarget.values || {}).forEach(name => updateTokens(name));
+        refreshToolInstructions();
+        draftBaseline = draftSnapshot();
+        startHandBack();
+      } else if (!starterDefaults) {
         try {
           starterDefaults = await Api.getStarterDefaults();
           if (disposed) return;
@@ -19754,15 +20208,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
       // showHost() as before), so its "Add Required Tools" button has data to show.
       let catalogLoadError = null;
       try {
-        const [catalog, agents, saved] = await Promise.all([
+        catalogLoading = Promise.all([
           Api.getTools(), Api.getOrchestrationCatalog(), choiceRequest('GET'),
         ]);
+        const [catalog, agents, saved] = await catalogLoading;
         if (disposed) return;
         tools = catalog.tools || [];
         subagents = agents.subagents || [];
         choices = saved;
         catalogReady = true;
       } catch (err) { catalogLoadError = err; }
+      finally { catalogLoading = null; }
       if (disposed || (!embed && !dialog.open)) return;
       let setupOutcome = 'skipped';
       if (isFreshSession && !pendingSubagentCreation) {
@@ -19813,7 +20269,58 @@ export function createPromptStarter(container, { embed = false } = {}) {
     hasChanges() {
       return !isUntouched();
     },
+    /** Squad builder: whether the open draft changed since it was loaded or last handed back. */
+    draftChanged() {
+      return hasDraftChanges();
+    },
+    /** Squad builder: whether a draft is still on screen (here or in the pop-out window). */
+    isDraftOpen() {
+      return Boolean(draftTarget) && (embed || dialog.open);
+    },
+    isPoppedOut() {
+      return Boolean(popoutWindow && !popoutWindow.closed);
+    },
+    focus() {
+      if (popoutWindow && !popoutWindow.closed) { try { popoutWindow.focus(); } catch { /* window gone */ } }
+    },
+    /** Squad builder: pass any edits not yet handed back to the builder now. */
+    flush() {
+      return handBackDraft();
+    },
+    /**
+     * Squad builder: the inspector changed the agent's name, role or tools. Rewrite the draft's
+     * frontmatter to match and refresh the tool instructions; a tool this starter has not seen yet
+     * (one just made in the Tool Builder) reloads the tool catalog first.
+     */
+    async updateDraftMeta(meta) {
+      if (!draftTarget?.meta) return;
+      handBackDraft();  // edits made here first, so they are not mistaken for the inspector's
+      draftTarget.meta = { ...draftTarget.meta, ...meta };
+      const unknown = (draftTarget.meta.tools || []).filter(name => !tools.some(tool => tool.name === name));
+      if (unknown.length) {
+        try { tools = (await Api.getTools()).tools || tools; } catch { /* keep the catalog we have */ }
+        if (disposed || !draftTarget) return;
+      }
+      try {
+        renderEditor(withDraftFrontmatter(editorText(), draftTarget.meta));
+      } catch (err) {
+        showError(err);
+        return;
+      }
+      draftBaseline = draftSnapshot();  // the builder already has these values
+      variablesKey = '';
+      renderFields();
+      await refreshToolInstructions();
+    },
+    /** End a squad-builder draft; its last edits are passed back first. */
+    closeDraft() {
+      if (!draftTarget) return;
+      handBackDraft();
+      closeDraftSession();
+    },
     dispose() {
+      if (draftTarget) handBackDraft();
+      stopHandBack();
       disposed = true;
       if (popoutWindow) { try { popoutWindow.close(); } catch {} popoutWindow = null; }
       dialog.remove();
@@ -20888,6 +21395,119 @@ export function setupSidePanels({ shell, layout, prefsKey, centerMin = 280, pane
 
 ```
 
+## `frontend/static/js/squad_context_model.js`
+```javascript
+/**
+ * Context window model for Lead runs (orchestration/LEAD_ORCHESTRATION.md, section 14).
+ *
+ * Turns a squad scratchpad's entries into the list of model calls a Lead run made: each `context`
+ * entry (what the call was given) joined with what came out of it (Lead decisions, a member's task
+ * and result, or the final answer). Pure functions, no DOM, so they can be tested with node.
+ */
+
+const SEGMENTS = ['system', 'context', 'tools', 'reply_reserve', 'free'];
+
+export function parseJson(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Entries in posting order: by `seq` (older entries without one keep their timestamps' order). */
+export function chronological(entries) {
+  return [...(entries || [])].sort((a, b) =>
+    (a.seq ?? 0) - (b.seq ?? 0) || String(a.created_at).localeCompare(String(b.created_at)));
+}
+
+/** Add newly fetched entries to the known ones, without duplicates; returns newest first. */
+export function mergeEntries(existing, incoming) {
+  const byId = new Map((existing || []).map(entry => [entry.id, entry]));
+  for (const entry of incoming || []) byId.set(entry.id, entry);
+  return chronological([...byId.values()]).reverse();
+}
+
+function taskIdOf(title) {
+  const match = /^(T\d+)\b/.exec(String(title || ''));
+  return match ? match[1] : '';
+}
+
+function resultStatus(title) {
+  const match = /\((\w+)\)\s*$/.exec(String(title || ''));
+  return match ? match[1] : '';
+}
+
+/**
+ * The model calls of a Lead run, oldest first. Each call:
+ * { entryId, title, agent, kind: 'lead'|'member'|'consolidation', cycle, taskId, context,
+ *   decisions, task, result, answer, status, measured }
+ */
+export function buildCalls(entries) {
+  const ordered = chronological(entries);
+  const decisions = ordered.filter(entry => entry.kind === 'decision')
+    .map(entry => ({ entry, data: parseJson(entry.content) || {} }));
+  const tasks = new Map(ordered.filter(entry => entry.kind === 'task').map(entry => [taskIdOf(entry.title), entry]));
+  const results = new Map(ordered.filter(entry => entry.kind === 'result').map(entry => [taskIdOf(entry.title), entry]));
+  const answer = ordered.filter(entry => entry.kind === 'summary' && entry.title === 'Final answer').at(-1) || null;
+
+  return ordered.filter(entry => entry.kind === 'context').map(entry => {
+    const context = parseJson(entry.content);
+    const title = String(entry.title || '');
+    const kind = /consolidation context$/.test(title) ? 'consolidation'
+      : /member context$/.test(title) ? 'member' : 'lead';
+    const call = {
+      entryId: entry.id, title, agent: entry.author, kind,
+      cycle: context?.cycle ?? null, taskId: context?.task_id || taskIdOf(title),
+      context, decisions: [], task: null, result: null, answer: null, status: 'running', measured: null,
+    };
+    if (kind === 'lead') {
+      call.decisions = decisions.filter(item => item.data.cycle === call.cycle).map(item => ({
+        id: item.entry.id, valid: Boolean(item.data.valid), attempt: item.data.attempt ?? null,
+        decision: item.data.decision || {}, error: item.data.error || '',
+        measured: item.data.measured_prompt_tokens ?? null,
+      }));
+      const accepted = call.decisions.find(item => item.valid);
+      call.status = accepted ? 'success' : call.decisions.length ? 'rejected' : 'running';
+      const withTokens = [...call.decisions].reverse().find(item => item.measured);
+      call.measured = withTokens ? withTokens.measured : null;
+    } else if (kind === 'member') {
+      call.task = tasks.get(call.taskId) || null;
+      call.result = results.get(call.taskId) || null;
+      call.status = call.result ? (resultStatus(call.result.title) || 'done') : 'running';
+    } else {
+      call.answer = answer;
+      call.status = answer ? 'done' : 'running';
+    }
+    return call;
+  });
+}
+
+/** Short label for the timeline: "C3 lead", "T2 researcher", "Final answer". */
+export function callLabel(call) {
+  if (call.kind === 'consolidation') return 'Final answer';
+  if (call.kind === 'member') return `${call.taskId || 'T?'} ${call.agent}`;
+  return `C${call.cycle ?? '?'} lead`;
+}
+
+/** The gauge: each segment's token count and its share of the window (percent, 0-100). */
+export function gaugeSegments(context) {
+  const segments = context?.segments || {};
+  const window = Number(context?.num_ctx) || 0;
+  return SEGMENTS.map(name => {
+    const tokens = Number(segments[name]) || 0;
+    return { name, tokens, percent: window ? Math.min(100, Math.round(tokens / window * 1000) / 10) : 0 };
+  }).filter(segment => segment.tokens > 0);
+}
+
+/** Key under which CONTEXT_USAGE events for a call are kept: the task id, or the agent for Lead calls. */
+export function usageKey(agentId, taskId) {
+  return taskId ? `task:${taskId}` : `agent:${agentId}`;
+}
+
+```
+
 ## `frontend/static/js/squad_development.js`
 ```javascript
 /**
@@ -20902,6 +21522,7 @@ import { esc, navigate } from './shell.js';
 import { loadMonaco } from './codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from './studio_paste_markdown.js';
 import { createPromptStarter } from './prompt_starter.js';
+import { openSquadScratchpad } from './squad_scratchpad.js';
 
 const MIN_FONT = 11, MAX_FONT = 22, DEFAULT_FONT = 14, FONT_STEP = 1;
 const STORAGE_KEY = 'sd-test-queries';
@@ -21408,6 +22029,9 @@ export function renderSquadDevelopment(container) {
       eventSource.addEventListener('telemetry', async msg => {
         if (!container.isConnected) { eventSource.close(); return; }
         const event = JSON.parse(msg.data);
+        if (event.event_type === 'RUN_STARTED' && event.data?.pattern === 'lead') {
+          openSquadScratchpad(started.trace_id, { view: 'context' });  // follow the Lead run live
+        }
         if (event.event_type !== 'RUN_COMPLETE') {
           runStatus.textContent = `${event.sender || ''}: ${event.event_type || ''}`.trim();
           return;
@@ -21725,6 +22349,12 @@ import { Api } from './api.js';
 import { appendMarkdown } from './markdown.js';
 import { buildStandaloneHtml, setupScratchpadReader } from './scratchpad_reader.js';
 import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
+import {
+  buildCalls, callLabel, gaugeSegments, mergeEntries, parseJson, usageKey,
+} from './squad_context_model.js';
+
+// One squad scratchpad dialog at a time; opening another (e.g. for a new run) replaces it.
+let openDialog = null;
 
 async function request(path, options) {
   const response = await fetch(`/api/agent-memory/squad-scratchpads${path}`, options);
@@ -21771,12 +22401,159 @@ function markdown(run, entries) {
   return lines.join('\n');
 }
 
-/** Open a recoverable, run-scoped squad scratchpad. */
-export async function openSquadScratchpad(preferredRun = '') {
+// --- Context window view (Lead runs) -------------------------------------------------------
+
+const fmt = value => Number(value || 0).toLocaleString();
+
+function el(tag, className = '', text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function liveText(usage) {
+  return `Live · round ${usage.round}: ${fmt(usage.estimated_tokens)} tokens (${usage.percent}% of ${fmt(usage.num_ctx)})`;
+}
+
+function renderGauge(call, usage) {
+  const context = call.context || {};
+  const wrap = el('div', 'sp-ctx-gauge');
+  const bar = el('div', 'sp-ctx-bar');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', `Context window about ${context.percent ?? 0}% used, including the reply reserve`);
+  const keys = el('p', 'sp-ctx-keys small');
+  for (const segment of gaugeSegments(context)) {
+    const label = segment.name.replace('_', ' ');
+    const part = el('span', `sp-ctx-seg sp-ctx-seg-${segment.name}`);
+    part.style.width = `${segment.percent}%`;
+    part.title = `${label}: ${fmt(segment.tokens)} tokens`;
+    bar.append(part);
+    const key = el('span', 'sp-ctx-key');
+    key.append(el('span', `sp-ctx-swatch sp-ctx-seg-${segment.name}`), document.createTextNode(` ${label} ${fmt(segment.tokens)}`));
+    keys.append(key);
+  }
+  const measured = call.measured ? ` · measured prompt ${fmt(call.measured)}` : '';
+  wrap.append(bar, keys, el('p', 'sp-ctx-legend small',
+    `Estimated ${fmt(context.estimated_tokens)} tokens sent; ${context.percent ?? 0}% of ${fmt(context.num_ctx)} with the reply reserve${measured}`));
+  const live = el('p', 'sp-ctx-live small', usage ? liveText(usage) : '');
+  live.dataset.liveKey = usageKey(call.agent, call.kind === 'member' ? call.taskId : '');
+  live.hidden = !usage || call.status !== 'running';
+  wrap.append(live);
+  return wrap;
+}
+
+function renderSections(call) {
+  const box = el('div', 'sp-ctx-sections');
+  const context = call.context;
+  if (!context) {
+    box.append(el('p', 'text-muted', 'This context entry could not be read.'));
+    return box;
+  }
+  const system = el('details', 'sp-ctx-section');
+  system.append(el('summary', '', `System prompt · ${fmt(context.segments?.system)} tokens`),
+    el('pre', 'sp-ctx-pre', context.system_prompt || '(not recorded)'));
+  box.append(system);
+  for (const section of context.sections || []) {
+    const item = el('details', `sp-ctx-section${section.changed ? ' is-changed' : ''}`);
+    item.open = call.kind !== 'lead' || Boolean(section.changed);
+    const summary = el('summary', '', `${section.name.replace(/:$/, '')} · ${fmt(section.tokens)} tokens `);
+    if (call.kind === 'lead' && call.context?.sections?.some(row => 'changed' in row)) {
+      summary.append(el('span', `badge sp-ctx-flag${section.changed ? ' badge-warning' : ''}`, section.changed ? 'changed' : 'unchanged'));
+    }
+    item.append(summary, el('pre', 'sp-ctx-pre', section.text));
+    box.append(item);
+  }
+  if (context.truncated) box.append(el('p', 'small text-warning', 'Long sections were shortened to fit the scratchpad.'));
+  return box;
+}
+
+function markdownBlock(text) {
+  const body = el('div', 'prompt-rich-markdown');
+  appendMarkdown(body, text);
+  return body;
+}
+
+function renderOutcome(call) {
+  const box = el('div', 'sp-ctx-outcome');
+  if (call.kind === 'lead') {
+    box.append(el('h4', '', 'Lead decision'));
+    if (!call.decisions.length) box.append(el('p', 'text-muted', 'Waiting for the Lead…'));
+    for (const item of call.decisions) {
+      const decision = item.decision || {};
+      const head = decision.timed_out ? 'Decision timed out'
+        : decision.action === 'delegate' ? `Delegate → ${decision.agent}`
+        : decision.action === 'finish' ? `Finish (${decision.outcome})` : 'Unreadable decision';
+      const card = el('article', `sp-ctx-decision ${item.valid ? 'is-valid' : 'is-rejected'}`);
+      card.append(el('h5', '', `${item.valid ? '' : 'Rejected · '}${head}${item.attempt ? ` · attempt ${item.attempt}` : ''}`));
+      if (item.error) card.append(el('p', 'sp-ctx-error', item.error));
+      const rows = [['Assessment', decision.assessment], ['Task', decision.task],
+        ['Expected output', decision.expected_output], ['Note', decision.note], ['Reply', decision.raw]];
+      const list = el('dl');
+      for (const [label, value] of rows) {
+        if (value) list.append(el('dt', '', label), el('dd', '', value));
+      }
+      if (list.childElementCount) card.append(list);
+      box.append(card);
+    }
+  } else if (call.kind === 'member') {
+    if (call.task) box.append(el('h4', '', 'Task from the Lead'), el('pre', 'sp-ctx-pre', call.task.content));
+    box.append(el('h4', '', call.result ? `Result (${call.status.replace('_', ' ')})` : 'Result'));
+    box.append(call.result ? markdownBlock(call.result.content) : el('p', 'text-muted', 'Working…'));
+  } else {
+    box.append(el('h4', '', 'Final answer'));
+    box.append(call.answer ? markdownBlock(call.answer.content) : el('p', 'text-muted', 'Writing the final answer…'));
+  }
+  return box;
+}
+
+function renderContextView(target, { entries, selected, usage, onSelect }) {
+  target.replaceChildren();
+  const calls = buildCalls(entries);
+  if (!calls.length) {
+    target.append(el('p', 'text-muted', 'No context entries in this run. Lead squad runs record what every model call was given.'));
+    return null;
+  }
+  const chosen = calls.find(call => call.entryId === selected) || calls.at(-1);
+  const layout = el('div', 'sp-ctx');
+  const timeline = el('ol', 'sp-ctx-timeline');
+  timeline.setAttribute('aria-label', 'Model calls in this run');
+  for (const call of calls) {
+    const item = el('li');
+    const button = el('button', `sp-ctx-call${call === chosen ? ' is-selected' : ''}`);
+    button.type = 'button';
+    button.dataset.call = call.entryId;
+    button.dataset.status = call.status;
+    button.setAttribute('aria-current', call === chosen ? 'true' : 'false');
+    button.append(el('span', 'sp-ctx-call-label', callLabel(call)),
+      el('span', 'sp-ctx-call-status', call.status.replace('_', ' ')));
+    button.addEventListener('click', () => onSelect(call.entryId));
+    item.append(button);
+    timeline.append(item);
+  }
+  const detail = el('section', 'sp-ctx-detail');
+  const context = chosen.context || {};
+  detail.append(el('h3', '', callLabel(chosen)),
+    el('p', 'text-muted small', `${chosen.agent} · ${context.model || 'model unknown'} · window ${fmt(context.num_ctx)} tokens`),
+    renderGauge(chosen, usage.get(usageKey(chosen.agent, chosen.kind === 'member' ? chosen.taskId : ''))),
+    renderSections(chosen),
+    renderOutcome(chosen));
+  layout.append(timeline, detail);
+  target.append(layout);
+  return chosen.entryId;
+}
+
+/**
+ * Open a recoverable, run-scoped squad scratchpad. While the chosen run is running, it follows
+ * the run live; `view: 'context'` opens on the Context window (what each model call was given).
+ */
+export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries' } = {}) {
+  openDialog?.close();
   const dialog = document.createElement('dialog');
+  openDialog = dialog;
   dialog.className = 'squad-scratchpad-dialog reader-dialog';
   dialog.innerHTML = `
-    <header class="squad-scratchpad-header"><h2>Squad scratchpad</h2>
+    <header class="squad-scratchpad-header"><h2>Squad scratchpad <span class="badge badge-success sp-live-badge" data-role="live" hidden>Live</span></h2>
       <button type="button" class="cb-btn" data-action="close">Close</button></header>
     <p class="text-muted small">Each run keeps its own scratchpad. Closing preserves it in the Run dropdown for later.</p>
     <div class="squad-scratchpad-controls">
@@ -21784,7 +22561,13 @@ export async function openSquadScratchpad(preferredRun = '') {
       <label>Agent <select class="form-select" data-role="author"><option value="">All agents</option></select></label>
       <label>Type <select class="form-select" data-role="kind"><option value="">All types</option>
         <option>plan</option><option>code</option><option>test</option><option>fix</option>
-        <option>summary</option><option>note</option></select></label>
+        <option>summary</option><option>note</option>
+        <option>context</option><option>decision</option><option>task</option><option>result</option></select></label>
+      <div class="sp-view-toggle" role="group" aria-label="View">
+        <button type="button" class="cb-btn" data-view="entries">Entries</button>
+        <button type="button" class="cb-btn" data-view="context">Context window</button>
+      </div>
+      <label class="sp-follow" data-role="follow-label"><span><input type="checkbox" data-role="follow" checked> Follow newest call</span></label>
       <button type="button" class="cb-btn" data-action="refresh">Refresh</button>
       <button type="button" class="cb-btn" data-action="print">Print / Save PDF</button>
       <button type="button" class="cb-btn cb-btn-danger" data-action="clear">Clear notepad</button>
@@ -21803,8 +22586,16 @@ export async function openSquadScratchpad(preferredRun = '') {
   const kind = dialog.querySelector('[data-role="kind"]');
   const content = dialog.querySelector('[data-role="content"]');
   const status = dialog.querySelector('[data-role="status"]');
+  const liveBadge = dialog.querySelector('[data-role="live"]');
+  const followBox = dialog.querySelector('[data-role="follow"]');
+  const followLabel = dialog.querySelector('[data-role="follow-label"]');
   let run = null;
   let displayed = [];
+  let view = initialView === 'context' ? 'context' : 'entries';
+  let selectedCall = null;
+  let stream = null;
+  let fetchTimer = null;
+  const usage = new Map();
   const reader = setupScratchpadReader({
     content, toolbar: dialog.querySelector('[data-role="reader"]'),
     prefsKey: 'novous.squad.scratchpad.', title: 'Squad scratchpad',
@@ -21820,8 +22611,69 @@ export async function openSquadScratchpad(preferredRun = '') {
     onRestore: () => loadRuns().catch(err => { status.textContent = err.message; }),
   });
 
-  dialog.addEventListener('close', () => { dialog.remove(); });
+  dialog.addEventListener('close', () => {
+    stopLive();
+    if (openDialog === dialog) openDialog = null;
+    dialog.remove();
+  });
 
+  // --- Live following ----------------------------------------------------------------------
+  function stopLive() {
+    clearTimeout(fetchTimer);
+    stream?.close();
+    stream = null;
+    liveBadge.hidden = true;
+  }
+
+  function startLive() {
+    if (!run || run.status !== 'running' || stream?.runId === run.run_id) return;
+    stopLive();
+    const runId = run.run_id;
+    const source = new EventSource(`/api/orchestration/stream/${encodeURIComponent(runId)}`);
+    source.runId = runId;
+    stream = source;
+    liveBadge.hidden = false;
+    source.addEventListener('telemetry', message => {
+      const event = parseJson(message.data);
+      if (!event || !run || run.run_id !== runId) return;
+      if (event.event_type === 'SCRATCHPAD_ENTRY') {
+        clearTimeout(fetchTimer);
+        fetchTimer = setTimeout(fetchNew, 150);
+      } else if (event.event_type === 'CONTEXT_USAGE') {
+        const data = event.data || {};
+        const key = usageKey(data.agent_id, data.task_id);
+        usage.set(key, data);
+        content.querySelectorAll(`[data-live-key="${CSS.escape(key)}"]`).forEach(line => {
+          line.textContent = liveText(data);
+        });
+      } else if (event.event_type === 'RUN_COMPLETE') {
+        stopLive();
+        loadRun().catch(error => { status.textContent = `Could not reload: ${error.message}`; });
+      }
+    });
+    source.addEventListener('error', () => {
+      if (source.readyState === EventSource.CLOSED && stream === source) {
+        stream = null;
+        liveBadge.hidden = true;
+      }
+    });
+  }
+
+  async function fetchNew() {
+    if (!run) return;
+    const runId = run.run_id;
+    try {
+      const data = await request(`/${encodeURIComponent(runId)}?after_version=${run.version || 0}`);
+      if (!run || run.run_id !== runId) return;
+      run = { ...data, entries: mergeEntries(run.entries, data.entries) };
+      refreshAuthors();
+      render();
+    } catch (error) {
+      status.textContent = `Could not fetch new entries: ${error.message}`;
+    }
+  }
+
+  // --- Loading and rendering ---------------------------------------------------------------
   async function loadRuns() {
     const data = await request('');
     select.replaceChildren();
@@ -21837,21 +22689,47 @@ export async function openSquadScratchpad(preferredRun = '') {
     }
     await loadRun();
   }
-  async function loadRun() {
-    run = await request(`/${encodeURIComponent(select.value)}`);
+  function refreshAuthors() {
     const previous = author.value;
     author.replaceChildren(new Option('All agents', ''));
     for (const name of [...new Set(run.entries.map(entry => entry.author))].sort()) {
       author.add(new Option(name, name));
     }
     author.value = [...author.options].some(option => option.value === previous) ? previous : '';
+  }
+  async function loadRun() {
+    run = await request(`/${encodeURIComponent(select.value)}`);
+    refreshAuthors();
     render();
+    if (run.status === 'running') startLive();
+    else stopLive();
   }
   function render() {
+    if (!run) return;
     displayed = run.entries.filter(entry =>
       (!author.value || entry.author === author.value) && (!kind.value || entry.kind === kind.value));
-    renderEntries(content, displayed);
+    if (view === 'context') {
+      const detail = content.querySelector('.sp-ctx-detail');
+      const keepScroll = detail && content.querySelector('.sp-ctx-call.is-selected')?.dataset.call === selectedCall
+        ? detail.scrollTop : 0;
+      if (followBox.checked && stream) selectedCall = null;  // newest call
+      selectedCall = renderContextView(content, {
+        entries: run.entries, selected: selectedCall, usage,
+        onSelect: entryId => {
+          selectedCall = entryId;
+          followBox.checked = false;
+          render();
+        },
+      });
+      const fresh = content.querySelector('.sp-ctx-detail');
+      if (fresh && keepScroll) fresh.scrollTop = keepScroll;
+    } else {
+      renderEntries(content, displayed);
+    }
     reader.refresh();
+    dialog.querySelectorAll('[data-view]').forEach(button =>
+      button.setAttribute('aria-pressed', String(button.dataset.view === view)));
+    followLabel.hidden = view !== 'context';
     status.textContent = `${run.total} entries · ${run.status} · ${run.query}`;
   }
   function fullHtml() {
@@ -21868,6 +22746,12 @@ export async function openSquadScratchpad(preferredRun = '') {
   }
   dialog.addEventListener('cancel', () => { dialog.close(); });
   dialog.addEventListener('click', async event => {
+    const viewButton = event.target.closest('[data-view]');
+    if (viewButton) {
+      view = viewButton.dataset.view;
+      render();
+      return;
+    }
     const action = event.target.closest('button')?.dataset.action;
     if (!action) return;
     try {
@@ -21900,12 +22784,177 @@ export async function openSquadScratchpad(preferredRun = '') {
     }
   });
   select.addEventListener('change', () => {
+    stopLive();
+    usage.clear();
+    selectedCall = null;
     loadRun().catch(error => { status.textContent = `Could not load scratchpad: ${error.message}`; });
   });
+  followBox.addEventListener('change', () => { if (followBox.checked) render(); });
   author.addEventListener('change', render);
   kind.addEventListener('change', render);
   dialog.showModal();
   try { await loadRuns(); } catch (error) { status.textContent = `Could not load scratchpads: ${error.message}`; }
+}
+
+```
+
+## `frontend/static/js/starter_draft.js`
+```javascript
+/**
+ * Prompt Starter definition helpers (pure, no DOM): the YAML frontmatter's tool list and fields,
+ * and the squad builder's draft envelope. The squad builder edits a sub-agent's prompt body plus
+ * its name, role and tools; in the Prompt Starter that becomes a definition with frontmatter, so
+ * the tool picker and the "## Available Tools" section work, and is split back when handed back.
+ */
+
+// Finds the `tools:` block-list in YAML frontmatter, if any.
+// Returns { end, toolsIndex, blockEnd } where toolsIndex/blockEnd mark the
+// list items' line range, or null if there's no frontmatter, no `tools:`
+// key, or the field isn't a plain empty-list/block-list.
+function findToolsBlock(lines) {
+  if (lines[0]?.trim() !== '---') return null;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 0) return null;
+  const toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
+  if (toolsIndex < 0) return { end, toolsIndex: -1, blockEnd: -1 };
+  const toolsLine = lines[toolsIndex].trim();
+  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) return { end, toolsIndex, blockEnd: toolsIndex + 1 };
+  if (!/^tools\s*:\s*$/.test(toolsLine)) return null;
+  let blockEnd = toolsIndex + 1;
+  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
+  if (blockEnd < end && /^\s/.test(lines[blockEnd])) return null;
+  return { end, toolsIndex, blockEnd };
+}
+
+// Reads the real tool names currently listed under YAML frontmatter `tools:`.
+// Tolerant: returns [] for missing/malformed frontmatter instead of throwing,
+// and drops any stale `[TOOL N]`-style bracket entry left over from a
+// template saved before tool names were written directly.
+export function currentToolNames(text) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const found = findToolsBlock(lines);
+  if (!found || found.toolsIndex < 0) return [];
+  const names = [];
+  for (let i = found.toolsIndex + 1; i < found.blockEnd; i++) {
+    const match = lines[i].match(/^\s*-\s*"?([^"\r\n]*?)"?\s*$/);
+    const name = match?.[1]?.trim();
+    if (name && !/^\[.*\]$/.test(name)) names.push(name);
+  }
+  return names;
+}
+
+export function replaceToolVariables(text, toolNames) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  if (lines[0]?.trim() !== '---') throw new Error('Add tools only to an agent definition with YAML frontmatter.');
+  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
+  let toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
+  if (toolsIndex < 0) {
+    lines.splice(end, 0, toolNames.length ? 'tools:' : 'tools: []');
+    if (!toolNames.length) return lines.join('\n');
+    toolsIndex = end;
+    end += 1;
+  }
+  const toolsLine = lines[toolsIndex].trim();
+  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) {
+    if (!toolNames.length) return lines.join('\n');
+    lines[toolsIndex] = 'tools:';
+  } else if (!/^tools\s*:\s*$/.test(toolsLine)) {
+    throw new Error('The tools field must be an empty list or a block list before adding a tool.');
+  }
+  let blockEnd = toolsIndex + 1;
+  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
+  if (blockEnd < end && /^\s/.test(lines[blockEnd])) {
+    throw new Error('The tools field contains an unsupported YAML entry.');
+  }
+  lines.splice(toolsIndex + 1, blockEnd - toolsIndex - 1, ...toolNames.map(name => `  - ${name}`));
+  if (!toolNames.length) lines[toolsIndex] = 'tools: []';
+  return lines.join('\n');
+}
+
+// Sets or inserts top-level scalar fields (e.g. remind_every_turn, tool_reminder) in
+// YAML frontmatter. Updates an existing `key: ...` line in place, or appends a new
+// one just before the closing `---` when the key isn't present yet.
+export function setFrontmatterFields(text, fields) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  if (lines[0]?.trim() !== '---') throw new Error('This definition has no YAML frontmatter to update.');
+  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
+  for (const [key, rawValue] of fields) {
+    const line = `${key}: ${rawValue}`;
+    const existingIndex = lines.findIndex((entry, index) =>
+      index > 0 && index < end && new RegExp(`^${key}\\s*:`).test(entry));
+    if (existingIndex >= 0) {
+      lines[existingIndex] = line;
+    } else {
+      lines.splice(end, 0, line);
+      end += 1;
+    }
+  }
+  return lines.join('\n');
+}
+
+function frontmatterBounds(lines) {
+  if (lines[0]?.trim() !== '---') return -1;
+  return lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+}
+
+function yamlScalar(raw) {
+  const value = String(raw ?? '').trim();
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) return value.slice(1, -1).replace(/''/g, "'");
+  return value;
+}
+
+/**
+ * Split a Prompt Starter definition into what the squad builder keeps: the prompt body (the text after
+ * the frontmatter) and the frontmatter's name, description and tools. Text without frontmatter is all
+ * prompt, with null for the rest. Throws when the frontmatter is not closed.
+ */
+export function splitDraftDefinition(text) {
+  const normalized = String(text ?? '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines[0]?.trim() !== '---') return { prompt: normalized, name: null, description: null, tools: null };
+  const end = frontmatterBounds(lines);
+  if (end < 0) throw new Error('The frontmatter at the top has no closing "---" line.');
+  const field = key => {
+    const line = lines.slice(1, end).find(entry => new RegExp(`^${key}\s*:`).test(entry));
+    return line === undefined ? null : yamlScalar(line.slice(line.indexOf(':') + 1));
+  };
+  return {
+    prompt: lines.slice(end + 1).join('\n').replace(/^\n+/, ''),
+    name: field('name'),
+    description: field('description'),
+    tools: currentToolNames(normalized),
+  };
+}
+
+/**
+ * Give a draft the frontmatter that mirrors the builder's `meta` ({ id, name, description, tools }):
+ * prepended when the text has none, otherwise its name, description and tools are set in place.
+ */
+export function withDraftFrontmatter(text, meta) {
+  const normalized = String(text ?? '').replace(/\r\n/g, '\n').replace(/^\n+/, '');
+  const tools = (meta.tools || []).filter(Boolean);
+  if (normalized.split('\n')[0]?.trim() === '---' && frontmatterBounds(normalized.split('\n')) > 0) {
+    const fields = setFrontmatterFields(normalized, [
+      ['name', JSON.stringify(String(meta.name || meta.id || ''))],
+      ['description', JSON.stringify(String(meta.description || ''))],
+    ]);
+    return replaceToolVariables(fields, tools);
+  }
+  const head = [
+    '---',
+    `id: ${meta.id}`,
+    `name: ${JSON.stringify(String(meta.name || meta.id || ''))}`,
+    `description: ${JSON.stringify(String(meta.description || ''))}`,
+    'mode: agent',
+    ...(tools.length ? ['tools:', ...tools.map(tool => `  - ${tool}`)] : ['tools: []']),
+    '---',
+  ];
+  return `${head.join('\n')}\n\n${normalized}`;
 }
 
 ```
@@ -24416,9 +25465,11 @@ function emptyDraft() {
 
 /**
  * @param {HTMLElement} host
- * @param {{draftId?: string|null, onPromoted?: Function, onCancel: Function}} options
+ * @param {{draftId?: string|null, onPromoted?: Function, onCancel: Function, finishLabel?: string, onFinish?: Function|null}} options
+ *   `onFinish` (with `finishLabel`) replaces the last step's hub and attach buttons with one button,
+ *   for hosts that attach the promoted tool themselves (the squad builder).
  */
-export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, onCancel }) {
+export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, onCancel, finishLabel = '', onFinish = null }) {
   let id = draftId;
   let draft = emptyDraft();
   let step = 0;
@@ -24468,6 +25519,16 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
   function canAdvance() {
     if (step === 0) return draft.name.trim().length > 0;
     return true;
+  }
+
+  /** Enable Next and the later step tabs as soon as the step allows it, without re-rendering the form. */
+  function updateNavState() {
+    const allowed = canAdvance();
+    const next = host.querySelector('[data-act="next"]');
+    if (next) next.disabled = !allowed;
+    host.querySelectorAll('[data-step]').forEach(button => {
+      if (Number(button.dataset.step) > step) button.disabled = !allowed;
+    });
   }
 
   function assembledDescription() {
@@ -24622,7 +25683,11 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
       });
       return;
     }
-    body.innerHTML = promotedResult ? `
+    body.innerHTML = promotedResult && onFinish ? `
+      <div class="sq-msg sq-msg-ok">Promoted <strong>${esc(promotedResult.name)}</strong> to the tool library.</div>
+      <div class="sq-field-inline">
+        <button type="button" class="btn btn-primary" data-act="finish">${esc(finishLabel || 'Done')}</button>
+      </div>` : promotedResult ? `
       <div class="sq-msg sq-msg-ok">Promoted <strong>${esc(promotedResult.name)}</strong> to the tool library.</div>
       <div class="sq-field-inline">
         <button type="button" class="btn btn-primary" data-act="open-hub">Open Tool &amp; Library Hub</button>
@@ -24667,7 +25732,12 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
 
   host.addEventListener('input', event => {
     const field = event.target.dataset.field;
-    if (field) { draft[field] = event.target.value; scheduleAutosave(); return; }
+    if (field) {
+      draft[field] = event.target.value;
+      if (field === 'name') updateNavState();  // a name is what lets the wizard move on
+      scheduleAutosave();
+      return;
+    }
     const param = event.target.dataset.param;
     if (param) {
       const row = event.target.closest('[data-index]');
@@ -24797,6 +25867,7 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
       return;
     }
     if (act === 'open-hub') { onCancel(); return; }
+    if (act === 'finish') { onFinish?.(promotedResult); return; }
     if (act === 'attach-tool') {
       try { localStorage.setItem('novous2.prompt-creation.attachTool', promotedResult.name); } catch { /* storage unavailable */ }
       onCancel();
@@ -28383,6 +29454,574 @@ export function renderBuilder(host, { overview, initial = null, onSaved, onCance
 
 ```
 
+## `frontend/static/js/squads/pipeline_model.js`
+```javascript
+/**
+ * Squad-folder builder model (orchestration/LEAD_ORCHESTRATION.md, sections 3 and 13).
+ *
+ * A draft is the editable form of one squad folder: the squad's labels, its Lead, its sub-agent
+ * members and the pipeline graph (START -> members -> FINISH) with node positions. These pure
+ * functions load a draft from GET /api/squads/{id}, edit it, check it the way the server will,
+ * and build the PUT body. No DOM, so they can be tested with node.
+ */
+
+export const START = 'START';
+export const FINISH = 'FINISH';
+export const CANVAS = { width: 900, height: 520 };
+export const DEFAULT_MODEL_LABEL = 'qwen2.5-coder:14b';
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const UNSAFE_LABEL = /["\\\r\n]/;
+const PLACEHOLDER = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
+export const LIMIT_RANGES = {
+  max_cycles: [1, 50], max_invalid_retries: [0, 5], lead_timeout_s: [10, 1800], run_timeout_s: [60, 21600],
+};
+export const NODE_RANGES = { max_calls: [1, 20], timeout_s: [10, 3600] };
+
+export function toId(name) {
+  return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+}
+
+function agentFromNode(agentId, node, fallbackName) {
+  const missing = !node || node.missing;
+  return {
+    agent_id: agentId,
+    name: missing ? fallbackName : (node.name || agentId),
+    description: missing ? '' : (node.description || ''),
+    model: missing ? '' : (node.model || ''),
+    tools: missing ? [] : [...(node.tools || [])].filter(tool => tool !== 'call_subagent'),
+    prompt: missing ? '' : (node.prompt || ''),
+    exists: !missing,
+    inFolder: Boolean(node?.in_folder),
+    programmatic: node?.kind === 'programmatic',
+  };
+}
+
+function newAgent(agentId, name) {
+  return {
+    agent_id: agentId, name, description: '', model: '', tools: [], prompt: '',
+    exists: false, inFolder: false, programmatic: false, max_calls: null, timeout_s: null,
+  };
+}
+
+/** An editable draft from the squad-folder API response. */
+export function draftFromDetail(detail) {
+  const squad = detail.squad || {};
+  const nodes = detail.nodes || {};
+  const name = squad.name || squad.id || 'Squad';
+  const leadId = squad.lead || `${toId(squad.id || name) || 'squad'}-lead`;
+  const members = (squad.members || []).map(id => agentFromNode(id, nodes[id], id));
+  const pipeline = squad.pipeline || derivePipeline(members.map(member => member.agent_id));
+  const settings = new Map((pipeline.nodes || []).map(node => [node.agent, node]));
+  members.forEach(member => {
+    member.max_calls = settings.get(member.agent_id)?.max_calls ?? null;
+    member.timeout_s = settings.get(member.agent_id)?.timeout_s ?? null;
+  });
+  const draft = {
+    id: squad.id,
+    name,
+    description: squad.description || '',
+    objective: squad.objective || '',
+    pattern: squad.pattern || '',
+    lead: squad.lead ? agentFromNode(leadId, nodes[leadId], `${name} Lead`)
+      : { ...agentFromNode(leadId, null, `${name} Lead`), exists: false },
+    members,
+    edges: (pipeline.edges || []).map(edge => [edge[0], edge[1]]),
+    limits: { ...(pipeline.limits || {}) },
+    layout: { ...(pipeline.layout || {}) },
+    readOnly: Boolean(detail.dedicated_pipeline),
+    convertible: !detail.has_definition && Boolean(squad.pattern) && squad.pattern !== 'lead' && !detail.dedicated_pipeline,
+    hasDefinition: Boolean(detail.has_definition),
+    builtin: Boolean(detail.builtin),
+    // Saved agents deleted in this draft: new agents do not reuse their ids before the save.
+    removed: [],
+    leadSpot: null,
+  };
+  autoLayout(draft);
+  return draft;
+}
+
+/** What the builder keeps on the server as unsaved work: a plain copy of the draft. */
+export function storedDraftData(draft) {
+  return JSON.parse(JSON.stringify(draft));
+}
+
+/**
+ * Unsaved work kept on the server (`detail.draft`), restored over the saved squad. The server's facts
+ * win: which agents have files (exists, inFolder), read-only, built-in and whether a definition exists.
+ */
+export function draftFromStored(detail, stored) {
+  const base = draftFromDetail(detail);
+  const data = stored?.data;
+  if (!data || typeof data !== 'object') return base;
+  const nodes = detail.nodes || {};
+  const restore = item => {
+    if (!item || typeof item !== 'object' || !item.agent_id) return null;
+    const node = nodes[item.agent_id];
+    return {
+      ...newAgent(item.agent_id, item.name || item.agent_id),
+      ...item,
+      tools: Array.isArray(item.tools) ? item.tools.filter(tool => tool !== 'call_subagent') : [],
+      exists: Boolean(node) && !node.missing,
+      inFolder: Boolean(node?.in_folder),
+      programmatic: node?.kind === 'programmatic' || Boolean(item.programmatic),
+    };
+  };
+  const members = Array.isArray(data.members) ? data.members.map(restore).filter(Boolean) : base.members;
+  return {
+    ...base,
+    name: typeof data.name === 'string' ? data.name : base.name,
+    description: typeof data.description === 'string' ? data.description : base.description,
+    objective: typeof data.objective === 'string' ? data.objective : base.objective,
+    pattern: data.pattern || base.pattern,
+    lead: data.lead === null ? null : (restore(data.lead) || base.lead),
+    members,
+    edges: Array.isArray(data.edges) ? data.edges.filter(Array.isArray).map(([from, to]) => [from, to]) : base.edges,
+    limits: { ...(data.limits || base.limits) },
+    layout: { ...base.layout, ...(data.layout || {}) },
+    removed: Array.isArray(data.removed) ? data.removed.map(String) : [],
+    leadSpot: data.leadSpot || null,
+    convertible: base.convertible && data.convertible !== false,
+  };
+}
+
+export function derivePipeline(memberIds) {
+  const chain = [START, ...memberIds, FINISH];
+  return {
+    nodes: memberIds.map(agent => ({ agent })),
+    edges: chain.slice(1).map((target, index) => [chain[index], target]),
+    limits: {},
+    layout: {},
+  };
+}
+
+export function allIds(draft) {
+  return [draft.lead?.agent_id, ...draft.members.map(member => member.agent_id)].filter(Boolean);
+}
+
+export function uniqueId(draft, base) {
+  const taken = new Set([...allIds(draft), ...(draft.removed || [])]);
+  const root = toId(base) || 'agent';
+  if (!taken.has(root)) return root;
+  let index = 2;
+  while (taken.has(`${root}-${index}`)) index += 1;
+  return `${root}-${index}`;
+}
+
+/** Add a new sub-agent member (not yet connected) and return it. */
+export function addMember(draft, name = 'New agent') {
+  const member = newAgent(uniqueId(draft, name), name);
+  draft.members.push(member);
+  const row = draft.members.length;
+  draft.layout[member.agent_id] = { x: Math.min(CANVAS.width - 100, 160 + (row % 4) * 170), y: CANVAS.height - 70 };
+  return member;
+}
+
+/** Give a squad whose Lead was deleted a new, empty Lead. */
+export function addLead(draft) {
+  if (draft.lead) return draft.lead;
+  const name = `${String(draft.name || '').trim() || 'Squad'} Lead`;
+  const lead = newAgent(uniqueId(draft, `${draft.id || toId(draft.name) || 'squad'}-lead`), name);
+  delete lead.max_calls;
+  delete lead.timeout_s;
+  draft.lead = lead;
+  draft.layout[lead.agent_id] = draft.leadSpot || { x: CANVAS.width / 2, y: 60 };
+  return lead;
+}
+
+/** The Lead or a sub-agent leaves the draft. A sub-agent is taken out of the pipeline first, so the
+ * steps around it stay joined. Returns the removed agent (null when the id is unknown). */
+export function removeAgent(draft, agentId) {
+  const isLead = Boolean(draft.lead) && draft.lead.agent_id === agentId;
+  const agent = isLead ? draft.lead : draft.members.find(member => member.agent_id === agentId);
+  if (!agent) return null;
+  if (agent.exists && !draft.removed?.includes(agentId)) draft.removed = [...(draft.removed || []), agentId];
+  if (isLead) {
+    draft.leadSpot = draft.layout[agentId] || draft.leadSpot;
+    draft.lead = null;
+  } else {
+    takeOut(draft, agentId);
+    draft.members = draft.members.filter(member => member.agent_id !== agentId);
+  }
+  delete draft.layout[agentId];
+  return agent;
+}
+
+export function removeMember(draft, agentId) {
+  if (draft.members.some(member => member.agent_id === agentId)) removeAgent(draft, agentId);
+}
+
+/** Rename an agent id everywhere it appears (only new agents may be renamed). */
+export function renameAgent(draft, oldId, newId) {
+  const agent = oldId === draft.lead?.agent_id ? draft.lead : draft.members.find(member => member.agent_id === oldId);
+  if (!agent || oldId === newId) return;
+  agent.agent_id = newId;
+  draft.edges = draft.edges.map(([from, to]) => [from === oldId ? newId : from, to === oldId ? newId : to]);
+  if (draft.layout[oldId]) {
+    draft.layout[newId] = draft.layout[oldId];
+    delete draft.layout[oldId];
+  }
+}
+
+/** Why an edge cannot be drawn ('' when it can). */
+export function connectProblem(draft, from, to) {
+  const members = new Set(draft.members.map(member => member.agent_id));
+  const lead = draft.lead?.agent_id;
+  if (lead && (from === lead || to === lead)) return 'The Lead is not part of the pipeline; it chooses the moves.';
+  if (from === FINISH) return 'Nothing can follow FINISH.';
+  if (to === START) return 'Nothing can lead into START.';
+  if (from !== START && !members.has(from)) return `"${from}" is not a pipeline step.`;
+  if (to !== FINISH && !members.has(to)) return `"${to}" is not a pipeline step.`;
+  if (from === START && to === FINISH) return 'Connect START to an agent first.';
+  if (draft.edges.some(([a, b]) => a === from && b === to)) return 'That edge already exists.';
+  return '';
+}
+
+export function addEdge(draft, from, to) {
+  const problem = connectProblem(draft, from, to);
+  if (!problem) draft.edges.push([from, to]);
+  return problem;
+}
+
+export function removeEdge(draft, index) {
+  draft.edges.splice(index, 1);
+}
+
+/** Each step's distance from START along the edges (FINISH ends a path). */
+export function pipelineDepths(edges) {
+  const depth = new Map([[START, 0]]);
+  const queue = [START];
+  while (queue.length) {
+    const current = queue.shift();
+    if (current === FINISH) continue;
+    for (const [from, to] of edges) {
+      if (from === current && !depth.has(to)) { depth.set(to, depth.get(current) + 1); queue.push(to); }
+    }
+  }
+  return depth;
+}
+
+/** A rework edge goes back to an earlier (or the same) step; the canvas draws it dashed. */
+export function isRework(depth, [from, to]) {
+  if (from === to) return true;
+  if (from === START || to === FINISH || !depth.has(from) || !depth.has(to)) return false;
+  return depth.get(to) <= depth.get(from);
+}
+
+export function isConnected(draft, agentId) {
+  return draft.edges.some(([from, to]) => from === agentId || to === agentId);
+}
+
+function chainEdges(ids) {
+  const chain = [START, ...ids, FINISH];
+  return chain.slice(1).map((to, index) => [chain[index], to]);
+}
+
+const edgeKey = ([from, to]) => `${from}\u0000${to}`;
+
+/**
+ * The order of execution the pipeline implies: connected steps by distance from START (ties by
+ * their place on the canvas), the steps not connected yet, and whether the pipeline is a straight
+ * line START -> 1 -> 2 -> ... -> FINISH apart from rework edges.
+ */
+export function executionOrder(draft) {
+  const depth = pipelineDepths(draft.edges);
+  const ids = draft.members.map(member => member.agent_id);
+  const index = new Map(ids.map((id, position) => [id, position]));
+  const spot = id => draft.layout?.[id] || { x: 0, y: 0 };
+  const order = ids.filter(id => depth.has(id)).sort((a, b) => depth.get(a) - depth.get(b)
+    || spot(a).x - spot(b).x || spot(a).y - spot(b).y || index.get(a) - index.get(b));
+  const loose = ids.filter(id => !depth.has(id));
+  const forward = new Set(draft.edges.filter(edge => !isRework(depth, edge)).map(edgeKey));
+  const chain = chainEdges(order).map(edgeKey);
+  const straight = forward.size === chain.length && chain.every(key => forward.has(key));
+  return { order, loose, straight };
+}
+
+/**
+ * Make the pipeline the straight line START -> ids... -> FINISH. Rework edges that still point back
+ * in the new order are kept; every other edge is replaced. Members not in ids are left unconnected.
+ */
+export function applyOrder(draft, ids) {
+  const depth = pipelineDepths(draft.edges);
+  const position = new Map(ids.map((id, index) => [id, index]));
+  const rework = draft.edges.filter(([from, to]) => position.has(from) && position.has(to)
+    && isRework(depth, [from, to]) && position.get(to) <= position.get(from));
+  draft.edges = [...chainEdges(ids), ...rework.map(([from, to]) => [from, to])];
+  return draft;
+}
+
+/** Move a step to a 0-based place in the order of execution; a step not connected yet joins it there. */
+export function placeInOrder(draft, agentId, index) {
+  const ids = executionOrder(draft).order.filter(id => id !== agentId);
+  ids.splice(Math.max(0, Math.min(ids.length, index)), 0, agentId);
+  return applyOrder(draft, ids);
+}
+
+/** Take a step out of the pipeline (it stays in the squad): the steps before it now lead to the steps
+ * after it. START -> FINISH is only added when START would otherwise have no edge at all. */
+export function takeOut(draft, agentId) {
+  const depth = pipelineDepths(draft.edges);
+  const forward = edge => edge[0] !== edge[1] && !isRework(depth, edge);
+  const before = draft.edges.filter(edge => edge[1] === agentId && forward(edge)).map(([from]) => from);
+  const after = draft.edges.filter(edge => edge[0] === agentId && forward(edge)).map(([, to]) => to);
+  const first = draft.edges.findIndex(([from, to]) => from === agentId || to === agentId);
+  const remaining = draft.edges.filter(([from, to]) => from !== agentId && to !== agentId);
+  const joins = [];
+  const add = ([from, to]) => {
+    if (![...remaining, ...joins].some(([a, b]) => a === from && b === to)) joins.push([from, to]);
+  };
+  const pairs = before.flatMap(from => after.map(to => [from, to])).filter(([from, to]) => from !== to);
+  pairs.filter(([from, to]) => !(from === START && to === FINISH)).forEach(add);
+  if (pairs.some(([from, to]) => from === START && to === FINISH)
+      && ![...remaining, ...joins].some(([from]) => from === START)) {
+    add([START, FINISH]);
+  }
+  remaining.splice(first < 0 ? remaining.length : first, 0, ...joins);  // where the step's edges were
+  draft.edges = remaining;
+  return draft;
+}
+
+/** Put a sub-agent that is not connected yet onto an arrow: A -> B becomes A -> agent -> B. */
+export function insertIntoEdge(draft, agentId, edgeIndex) {
+  const edge = draft.edges[edgeIndex];
+  if (!edge) return 'That arrow no longer exists.';
+  if (!draft.members.some(member => member.agent_id === agentId)) return `"${agentId}" is not a sub-agent of this squad.`;
+  if (isConnected(draft, agentId)) return `${agentId} is already connected; change its place in the order of execution instead.`;
+  const [from, to] = edge;
+  if (from === to) return 'Drop it on an arrow between two different steps.';
+  draft.edges.splice(edgeIndex, 1, [from, agentId], [agentId, to]);
+  return '';
+}
+
+/** Line START, the ordered steps and FINISH up along the middle row; the Lead and loose agents stay. */
+export function layoutOrder(draft) {
+  const ids = [START, ...executionOrder(draft).order, FINISH];
+  const step = (CANVAS.width - 120) / Math.max(1, ids.length - 1);
+  ids.forEach((id, index) => { draft.layout[id] = { x: 60 + index * step, y: 290 }; });
+  return draft;
+}
+
+/** How an edge is drawn: 'loop' (to itself), 'rework' (arcs below the steps it skips back over),
+ * 'pair' (bowed, beside an opposite edge) or 'line'. */
+export function edgeShape(draft, edge, depth = pipelineDepths(draft.edges)) {
+  const [from, to] = edge;
+  if (from === to) return 'loop';
+  if (isRework(depth, edge)) return 'rework';
+  const opposite = draft.edges.some(([a, b]) => a === to && b === from);
+  return opposite && !isRework(depth, [to, from]) ? 'pair' : 'line';
+}
+
+/** The control point of a bowed edge from point a to point b; null for a straight line. */
+export function curveControl(a, b, shape) {
+  if (shape !== 'pair' && shape !== 'rework') return null;
+  const length = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  const bend = shape === 'pair' ? 30 : -Math.max(40, Math.min(140, length * 0.3));
+  return { x: (a.x + b.x) / 2 - ((b.y - a.y) / length) * bend, y: (a.y + b.y) / 2 + ((b.x - a.x) / length) * bend };
+}
+
+function segmentDistance(point, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const length = dx * dx + dy * dy;
+  const t = length ? Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / length)) : 0;
+  return Math.hypot(point.x - (a.x + t * dx), point.y - (a.y + t * dy));
+}
+
+function curveDistance(point, a, control, b) {
+  let best = Infinity;
+  let previous = a;
+  for (let step = 1; step <= 16; step += 1) {
+    const t = step / 16;
+    const next = {
+      x: (1 - t) ** 2 * a.x + 2 * (1 - t) * t * control.x + t * t * b.x,
+      y: (1 - t) ** 2 * a.y + 2 * (1 - t) * t * control.y + t * t * b.y,
+    };
+    best = Math.min(best, segmentDistance(point, previous, next));
+    previous = next;
+  }
+  return best;
+}
+
+/** The index of the edge drawn nearest a canvas point (closer than `within` units), ignoring
+ * self-loops and edges that touch `skip`; -1 when none is that close. */
+export function nearestEdge(draft, point, { skip = null, within = 24 } = {}) {
+  const center = id => draft.layout?.[id] || { x: CANVAS.width / 2, y: CANVAS.height / 2 };
+  const depth = pipelineDepths(draft.edges);
+  let best = -1;
+  let bestDistance = within;
+  draft.edges.forEach((edge, index) => {
+    const [from, to] = edge;
+    if (from === to || from === skip || to === skip) return;
+    const a = center(from);
+    const b = center(to);
+    const control = curveControl(a, b, edgeShape(draft, edge, depth));
+    const distance = control ? curveDistance(point, a, control, b) : segmentDistance(point, a, b);
+    if (distance < bestDistance) { best = index; bestDistance = distance; }
+  });
+  return best;
+}
+
+function reachable(edges) {
+  const seen = new Set();
+  const todo = [START];
+  while (todo.length) {
+    const current = todo.pop();
+    for (const [from, to] of edges) {
+      if (from === current && !seen.has(to)) { seen.add(to); todo.push(to); }
+    }
+  }
+  return seen;
+}
+
+/** The problems the server would refuse (errors) and things worth a look (warnings). */
+export function checkDraft(draft) {
+  const errors = [];
+  const warnings = [];
+  if (!String(draft.name || '').trim()) errors.push('The squad needs a name.');
+  if (!draft.lead) errors.push('The squad needs a Lead: click "+ Add Lead" on the canvas.');
+  const agents = [
+    ...(draft.lead ? [{ role: 'Lead', agent: draft.lead }] : []),
+    ...draft.members.map(agent => ({ role: `Member "${agent.agent_id}"`, agent })),
+  ];
+  const ids = agents.map(item => item.agent.agent_id);
+  const repeated = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
+  if (repeated.length) errors.push(`Each agent id may appear once: ${repeated.join(', ')}.`);
+  for (const { role, agent } of agents) {
+    if (!ID_PATTERN.test(agent.agent_id)) errors.push(`${role}: ids use lowercase letters, digits, '-' or '_'.`);
+    if (!String(agent.name || '').trim()) errors.push(`${role}: a name is required.`);
+    if (UNSAFE_LABEL.test(agent.name || '') || UNSAFE_LABEL.test(agent.description || '')) {
+      errors.push(`${role}: names and roles cannot contain double quotes, backslashes or line breaks.`);
+    }
+    if (agent.programmatic) continue;
+    if (!agent.exists && !String(agent.prompt || '').trim()) errors.push(`${role}: a new agent needs a prompt.`);
+    const unfilled = [...new Set([...String(agent.prompt || '').matchAll(PLACEHOLDER)].map(match => match[1]))];
+    if (unfilled.length) warnings.push(`${role}: the prompt still has ${unfilled.map(name => `[${name}]`).join(', ')}.`);
+  }
+  if (!draft.edges.some(([from]) => from === START)) errors.push('START needs at least one outgoing edge.');
+  const seen = reachable(draft.edges);
+  const unreachable = draft.members.map(member => member.agent_id).filter(id => !seen.has(id));
+  if (unreachable.length) errors.push(`Not reachable from START: ${unreachable.join(', ')}.`);
+  if (!seen.has(FINISH)) errors.push('FINISH is not reachable from START.');
+  for (const [key, value] of Object.entries(draft.limits || {})) {
+    const [low, high] = LIMIT_RANGES[key] || [];
+    if (value !== null && value !== '' && (low === undefined || !Number.isInteger(value) || value < low || value > high)) {
+      errors.push(`Limit ${key} must be a whole number from ${low} to ${high}.`);
+    }
+  }
+  for (const member of draft.members) {
+    for (const [key, [low, high]] of Object.entries(NODE_RANGES)) {
+      const value = member[key];
+      if (value !== null && value !== undefined && (!Number.isInteger(value) || value < low || value > high)) {
+        errors.push(`Member "${member.agent_id}": ${key} must be a whole number from ${low} to ${high}.`);
+      }
+    }
+  }
+  return { errors, warnings };
+}
+
+/** The Lead's [SQUAD AGENTS] text: one line per member, mentioning it but never how to call it. */
+export function squadAgentsText(draft) {
+  if (!draft.members.length) return '(No agents yet.)';
+  return draft.members.map(member => {
+    const role = String(member.description || '').trim();
+    const tools = member.tools?.length ? ` Tools: ${member.tools.join(', ')}.` : '';
+    return `- **${member.name || member.agent_id}** (\`${member.agent_id}\`)${role ? `: ${role.replace(/\.$/, '')}.` : '.'}${tools}`;
+  }).join('\n');
+}
+
+/** Keep the Lead prompt's agent list current: fill [SQUAD AGENTS], or rewrite its "## Squad Agents" section. */
+export function refreshSquadAgents(prompt, draft) {
+  const text = String(prompt || '');
+  const list = squadAgentsText(draft);
+  if (text.includes('[SQUAD AGENTS]')) return text.split('[SQUAD AGENTS]').join(list);
+  const match = /(^|\n)## Squad Agents[^\n]*\n([\s\S]*?)(?=\n## |$)/.exec(text);
+  if (!match) return text;
+  const start = match.index + match[1].length;
+  const heading = text.slice(start).split('\n', 1)[0];
+  return `${text.slice(0, start)}${heading}\n${list}\n${text.slice(match.index + match[0].length)}`;
+}
+
+/** Fill the squad's own values into a template (other placeholders stay for the Prompt Starter). */
+export function fillTemplate(template, draft, agent) {
+  const values = {
+    'AGENT NAME': agent.name, 'AGENT ID': agent.agent_id, 'SUB-AGENT NAME': agent.name, 'SUB-AGENT ID': agent.agent_id,
+    'SQUAD NAME': draft.name, 'SQUAD OBJECTIVE': draft.objective || '[SQUAD OBJECTIVE]',
+    'SQUAD AGENTS': squadAgentsText(draft),
+  };
+  return String(template || '').replace(PLACEHOLDER, (match, name) => values[name] ?? match);
+}
+
+/** The body for PUT /api/squads/{id}. */
+export function savePayload(draft) {
+  const agent = item => ({
+    agent_id: item.agent_id,
+    name: String(item.name || item.agent_id).trim(),
+    description: String(item.description || '').trim(),
+    model: item.model || '',
+    tools: item.programmatic ? [] : [...(item.tools || [])],
+    prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
+  });
+  const limits = Object.fromEntries(Object.entries(draft.limits || {})
+    .filter(([, value]) => Number.isInteger(value)));
+  const ids = new Set([START, FINISH, ...allIds(draft)]);
+  const layout = Object.fromEntries(Object.entries(draft.layout || {})
+    .filter(([id]) => ids.has(id))
+    .map(([id, point]) => [id, { x: Math.round(point.x), y: Math.round(point.y) }]));
+  return {
+    name: String(draft.name || '').trim(),
+    description: String(draft.description || '').trim(),
+    objective: String(draft.objective || '').trim(),
+    lead: draft.lead ? agent(draft.lead) : null,
+    members: draft.members.map(agent),
+    pipeline: {
+      nodes: draft.members.map(member => ({
+        agent: member.agent_id,
+        ...(Number.isInteger(member.max_calls) ? { max_calls: member.max_calls } : {}),
+        ...(Number.isInteger(member.timeout_s) ? { timeout_s: member.timeout_s } : {}),
+      })),
+      edges: draft.edges.map(([from, to]) => [from, to]),
+      limits,
+      layout,
+    },
+  };
+}
+
+/** Place nodes that have no position yet: Lead on top, START left, members by depth, FINISH right. */
+export function autoLayout(draft, force = false) {
+  const layout = force ? {} : { ...draft.layout };
+  const midY = 290;
+  const depth = new Map([[START, 0]]);
+  const queue = [START];
+  while (queue.length) {
+    const current = queue.shift();
+    for (const [from, to] of draft.edges) {
+      if (from === current && to !== FINISH && !depth.has(to)) { depth.set(to, depth.get(current) + 1); queue.push(to); }
+    }
+  }
+  const columns = Math.max(1, ...[...depth.values()]) + 1;
+  const step = Math.min(200, (CANVAS.width - 140) / columns);
+  const byColumn = new Map();
+  draft.members.forEach(member => {
+    const column = depth.get(member.agent_id) ?? -1;
+    byColumn.set(column, [...(byColumn.get(column) || []), member.agent_id]);
+  });
+  const place = (id, x, y) => { if (!layout[id]) layout[id] = { x, y }; };
+  if (draft.lead) place(draft.lead.agent_id, CANVAS.width / 2, 60);
+  place(START, 60, midY);
+  for (const [column, ids] of byColumn) {
+    ids.forEach((id, index) => {
+      if (column < 0) place(id, 160 + index * 170, CANVAS.height - 60);
+      else place(id, 60 + column * step, midY + (index - (ids.length - 1) / 2) * 90);
+    });
+  }
+  place(FINISH, Math.min(CANVAS.width - 60, 60 + columns * step), midY);
+  draft.layout = layout;
+  return draft;
+}
+
+```
+
 ## `frontend/static/js/squads/run_client.js`
 ```javascript
 /**
@@ -28395,6 +30034,10 @@ export const PATTERN_INFO = {
   sequential: {
     label: 'Ordered workflow',
     summary: 'Sub-agents run one at a time; each receives the previous handoff. If a lead is assigned, it synthesizes the final answer.'
+  },
+  lead: {
+    label: 'Lead-driven',
+    summary: 'The lead chooses each next agent within the squad\'s pipeline; Novous checks every decision, runs the agent and repeats, then the lead writes the final answer.'
   }
 };
 
@@ -28432,6 +30075,9 @@ export function describeEvent(event) {
   const text = [
     `${event.sender} → ${event.receiver}`,
     detail.summary || '',
+    detail.cycle !== undefined ? `C${detail.cycle}` : '',
+    detail.action ? `${detail.action}${detail.action === 'delegate' && detail.agent_id ? ` → ${detail.agent_id}` : ''}` : '',
+    detail.task_id ? `${detail.task_id} ${detail.agent_id || ''}`.trim() : '',
     detail.tool_name ? `tool=${detail.tool_name}` : '',
     detail.status ? `status=${detail.status}` : '',
     detail.duration_ms !== undefined ? `${detail.duration_ms}ms` : '',
@@ -28601,6 +30247,10 @@ export function renderRunsView(container, payload = null) {
 
   function addTimelineEvent(event) {
     meters.onEvent(event);
+    // A Lead run opens its live Context window: what each model call is given, as it happens.
+    if (event.event_type === 'RUN_STARTED' && event.data?.pattern === 'lead' && event.trace_id) {
+      openSquadScratchpad(event.trace_id, { view: 'context' });
+    }
     if (timeline.querySelector('.text-muted')) timeline.replaceChildren();
     const line = describeEvent(event);
     const item = document.createElement('li');
@@ -28628,7 +30278,8 @@ export function renderRunsView(container, payload = null) {
     resultBox.innerHTML = `
       <div class="card-head">
         <h3>Result</h3>
-        <span class="badge ${result.status === 'error' ? 'badge-danger' : 'badge-success'}">${esc(result.status)}</span>
+        <span class="badge ${result.status === 'error' ? 'badge-danger'
+          : ['incomplete', 'cancelled'].includes(result.status) ? 'badge-warning' : 'badge-success'}">${esc(result.status)}</span>
       </div>
       <p class="text-muted small">${esc(PATTERN_INFO[result.pattern]?.label || result.pattern)} · trace ${esc(result.trace_id)}</p>
       ${runHealthHtml(result.agent_stats)}
@@ -29581,7 +31232,8 @@ export function renderSquadsView(container, payload = null) {
       renderDetail();
       return;
     }
-    if (event.target.closest('[data-act="new"]')) openBuilder(null);
+    // New squads are built in Squad folders (lead, sub-agents with tools and the pipeline together).
+    if (event.target.closest('[data-act="new"]')) navigate('dashboard', { create: true });
   });
 
   load().catch(err => {
@@ -31830,101 +33482,1539 @@ export function renderModelsView(container) {
 ## `frontend/static/js/views/workspace_view.js`
 ```javascript
 /**
- * Workspace view: manage squad folders and link to squad workflows.
+ * Squad folders: the squad builder (orchestration/LEAD_ORCHESTRATION.md, section 13).
+ *
+ * Left: squad folders (library/squads/<id>/). Centre: the pipeline canvas, with the Lead pinned on top
+ * and START -> sub-agents -> FINISH drawn and edited here. Right: an inspector for the squad, the
+ * selected agent or the selected edge. Nothing is written until Save squad, which saves the Lead,
+ * every sub-agent (with its tools and prompt) and the pipeline in one call.
  */
 import { Api } from '../api.js';
-import { AppState, esc, navigate, refreshSquads } from '../shell.js';
+import { esc, refreshSquads } from '../shell.js';
+import { groupTools } from '../tool_categories.js';
+import { createPromptStarter } from '../prompt_starter.js';
+import { openSquadScratchpad } from '../squad_scratchpad.js';
+import {
+  CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
+  autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored, edgeShape, executionOrder,
+  fillTemplate, insertIntoEdge, isConnected, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
+  refreshSquadAgents, removeAgent, removeEdge, renameAgent, savePayload, squadAgentsText, storedDraftData, takeOut,
+} from '../squads/pipeline_model.js';
 
-export function renderWorkspaceView(container) {
-  const squads = AppState.squads || [];
+const NODE = { w: 150, h: 50 };
+const TERMINAL = { w: 92, h: 36 };
+const LEAD = { w: 176, h: 52 };
+const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const STARTER_ON_CLICK_KEY = 'novous.squadBuilder.starterOnClick';
+const PANEL_SIZES_KEY = 'novous.squadBuilder.panels';
+// Panel widths in px: the squad list (left) and the inspector (right); the canvas takes the rest.
+const PANEL_LIMITS = { left: [160, 0.4], right: [240, 0.6] };
+const CANVAS_MIN = 360;
+const SPLITTER = 12;
+
+let mounted = null;
+
+function readStarterOnClick() {
+  try { return localStorage.getItem(STARTER_ON_CLICK_KEY) !== '0'; } catch { return true; }
+}
+
+/** Called by the shell before it leaves this page: false keeps the user here. */
+export function leaveSquadFolders() {
+  if (!mounted) return true;
+  if (mounted.atRisk() && !confirm('Your latest changes could not be kept as a draft. Leave anyway?')) return false;
+  mounted.dispose();  // keeps unsaved work as the squad's draft and closes a Prompt Starter window
+  mounted = null;
+  return true;
+}
+
+function clip(text, max) {
+  const value = String(text ?? '');
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+function stripFrontmatter(text) {
+  const lines = String(text || '').split('\n');
+  if (lines[0]?.trim() !== '---') return String(text || '');
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  return end < 0 ? String(text || '') : lines.slice(end + 1).join('\n').replace(/^\n+/, '');
+}
+
+export function renderWorkspaceView(container, payload = null) {
+  mounted?.dispose();
+  const state = {
+    folders: [], selectedId: null, detail: null, draft: null, dirty: false, selection: null,
+    connectMode: false, connectFrom: null, drag: null, link: null, orderDrag: null, suppressClick: false,
+    tools: [], models: [], defaultModel: DEFAULT_MODEL_LABEL, defaults: null, busy: false,
+    starterOnClick: readStarterOnClick(),
+    restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
+  };
+  let starter = null;
+  // The agent the Prompt Starter is editing: { squadId, agentId, name, last } (last: the fields as the
+  // builder and the starter last agreed on them, so only what changed in the starter is applied).
+  let starterSession = null;
+  let metaTimer = null;
+  // Unsaved work is kept on the server as a draft, a moment after each change.
+  let draftTimer = null;
+  let draftInFlight = null;
+  let draftSaveFailed = false;
+  let disposed = false;
 
   container.innerHTML = `
-    <div class="sq-page">
+    <div class="sq-page sf-page">
       <header class="sq-page-head">
         <div>
           <h2>Squad folders</h2>
-          <p class="text-muted">Create and organize the folders used by the squad workspace.</p>
+          <p class="text-muted">Build a Lead squad: draw its pipeline, give each agent a role, tools and a prompt, then save everything at once.</p>
         </div>
-        <button class="btn btn-primary" type="button" data-action="show-create">New folder</button>
       </header>
-      <form class="card hidden" data-role="create-form">
-        <label class="small" for="workspace-squad-name">Folder name</label>
-        <input id="workspace-squad-name" class="form-input" name="name" maxlength="64"
-          placeholder="e.g. Research" required>
-        <label class="small" for="workspace-squad-description">Description</label>
-        <input id="workspace-squad-description" class="form-input" name="description" maxlength="500">
-        <p class="small text-danger" data-role="error" role="alert"></p>
-        <div class="toolbar-row">
-          <button class="btn btn-primary" type="submit">Create folder</button>
-          <button class="btn" type="button" data-action="cancel-create">Cancel</button>
-        </div>
-      </form>
-      <section class="card">
-        <ul class="squad-list" data-role="squad-list">
-          ${squads.map(squad => `
-            <li class="squad-item">
-              <div>
-                <strong>${esc(squad.name)}</strong>
-                <span class="text-muted">${esc(squad.description || squad.path)}</span>
-              </div>
-              <div class="toolbar-row">
-                <button class="btn btn-sm" type="button" data-open-squads>Open squads</button>
-                <button class="btn btn-sm btn-danger" type="button" data-delete-squad="${esc(squad.name)}">Delete</button>
-              </div>
-            </li>`).join('')
-            || '<li class="text-muted small">No squad folders yet.</li>'}
-        </ul>
-        <p class="small" data-role="status" role="status" aria-live="polite"></p>
-      </section>
+      <div class="sf-builder">
+        <aside class="card sf-folders" aria-label="Squad folders">
+          <div class="sf-folders-head"><strong>Squads</strong>
+            <button class="btn btn-sm btn-primary" type="button" data-act="show-new">+ New squad</button></div>
+          <form class="sf-new hidden" data-role="new-form">
+            <label class="small">Name <input class="form-input" name="name" maxlength="64" placeholder="e.g. Research" required></label>
+            <label class="small">Description <input class="form-input" name="description" maxlength="500"></label>
+            <p class="small text-danger" data-role="new-error" role="alert"></p>
+            <div class="toolbar-row"><button class="btn btn-sm btn-primary" type="submit">Create</button>
+              <button class="btn btn-sm" type="button" data-act="cancel-new">Cancel</button></div>
+          </form>
+          <ul class="sf-folder-list" data-role="folders"><li class="text-muted small">Loading…</li></ul>
+        </aside>
+        <div class="sf-splitter" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"
+             aria-label="Resize the squad list" title="Drag to resize · arrow keys · double-click to reset"></div>
+        <section class="card sf-stage">
+          <div class="sf-toolbar">
+            <strong class="sf-title" data-role="title">Select a squad</strong>
+            <span class="small text-muted" data-role="draft-note" aria-live="polite"></span>
+            <span class="sf-spacer"></span>
+            <button class="btn btn-sm" type="button" data-act="add-member" title="Add a sub-agent to the squad">+ Sub-agent</button>
+            <button class="btn btn-sm" type="button" data-act="connect" aria-pressed="false"
+                    title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
+            <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
+            <button class="btn btn-sm" type="button" data-act="layout" title="Rearrange the nodes">Tidy layout</button>
+            <label class="sf-toggle small" title="Clicking the Lead or a sub-agent opens its prompt in the pop-out Prompt Starter window">
+              <input type="checkbox" data-role="starter-on-click"> Prompt Starter on click</label>
+            <button class="btn btn-sm btn-primary" type="button" data-act="save">Save squad</button>
+            <button class="btn btn-sm" type="button" data-act="test-run" title="Run the saved squad and watch its context live">Test run</button>
+          </div>
+          <div data-role="banner"></div>
+          <svg class="sf-canvas" data-role="canvas" viewBox="0 0 ${CANVAS.width} ${CANVAS.height}" tabindex="0"
+               role="group" aria-label="Pipeline canvas"></svg>
+          <div class="sf-order" data-role="order"></div>
+          <div class="sf-checks" data-role="checks" aria-live="polite"></div>
+          <p class="small sf-status" data-role="status" role="status" aria-live="polite"></p>
+        </section>
+        <div class="sf-splitter" data-split="right" role="separator" aria-orientation="vertical" tabindex="0"
+             aria-label="Resize the inspector" title="Drag to resize · arrow keys · double-click to reset"></div>
+        <aside class="card sf-inspector" data-role="inspector" aria-label="Inspector"></aside>
+      </div>
     </div>`;
 
-  const form = container.querySelector('[data-role="create-form"]');
-  const status = container.querySelector('[data-role="status"]');
-  container.querySelector('[data-action="show-create"]').addEventListener('click', () => {
-    form.classList.remove('hidden');
-    form.querySelector('[name="name"]').focus();
+  const $ = role => container.querySelector(`[data-role="${role}"]`);
+  const folderList = $('folders');
+  const svg = $('canvas');
+  const inspector = $('inspector');
+  const statusLine = $('status');
+  const newForm = $('new-form');
+  const orderBox = $('order');
+  const starterToggle = $('starter-on-click');
+  starterToggle.checked = state.starterOnClick;
+  starterToggle.addEventListener('change', () => {
+    state.starterOnClick = starterToggle.checked;
+    try { localStorage.setItem(STARTER_ON_CLICK_KEY, state.starterOnClick ? '1' : '0'); } catch { /* storage unavailable */ }
+    say(state.starterOnClick ? 'Clicking an agent opens its prompt in the Prompt Starter window.' : 'Clicking an agent only selects it.');
   });
-  container.querySelector('[data-action="cancel-create"]').addEventListener('click', () => {
-    form.classList.add('hidden');
-    form.reset();
-  });
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const data = new FormData(form);
-    const submit = form.querySelector('[type="submit"]');
-    submit.disabled = true;
+
+  function say(message, kind = '') {
+    statusLine.textContent = message;
+    statusLine.className = `small sf-status${kind ? ` text-${kind}` : ''}`;
+  }
+
+  // --- Resizable panels: drag the bars between the squad list, the canvas and the inspector ---------
+  const builder = container.querySelector('.sf-builder');
+  const panels = { left: container.querySelector('.sf-folders'), right: inspector };
+  const splitters = { left: container.querySelector('[data-split="left"]'), right: container.querySelector('[data-split="right"]') };
+
+  /** Set one panel's width (px), kept between its limits and leaving the canvas at least CANVAS_MIN. */
+  function setPanel(side, width) {
+    const total = builder.clientWidth;
+    const other = side === 'left' ? 'right' : 'left';
+    const [low, share] = PANEL_LIMITS[side];
+    const room = total - 2 * SPLITTER - CANVAS_MIN - panels[other].getBoundingClientRect().width;
+    const high = Math.max(low, Math.min(total * share, room));
+    const value = Math.round(Math.max(low, Math.min(high, width)));
+    builder.style.setProperty(`--sf-${side}`, `${value}px`);
+    splitters[side].setAttribute('aria-valuenow', String(value));
+    splitters[side].setAttribute('aria-valuemin', String(low));
+    splitters[side].setAttribute('aria-valuemax', String(Math.round(high)));
+    return value;
+  }
+
+  function savePanelSizes() {
+    const sizes = {};
+    for (const side of ['left', 'right']) {
+      const value = builder.style.getPropertyValue(`--sf-${side}`);
+      if (value) sizes[side] = parseInt(value, 10);
+    }
+    try { localStorage.setItem(PANEL_SIZES_KEY, JSON.stringify(sizes)); } catch { /* storage unavailable */ }
+  }
+
+  function resetPanel(side) {
+    builder.style.removeProperty(`--sf-${side}`);
+    splitters[side].removeAttribute('aria-valuenow');
+    savePanelSizes();
+  }
+
+  try {
+    const stored = JSON.parse(localStorage.getItem(PANEL_SIZES_KEY) || '{}');
+    for (const side of ['left', 'right']) {
+      if (Number.isFinite(stored[side])) builder.style.setProperty(`--sf-${side}`, `${stored[side]}px`);
+    }
+  } catch { /* unreadable: keep the default widths */ }
+
+  for (const [side, handle] of Object.entries(splitters)) {
+    handle.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      handle.classList.add('is-dragging');
+      document.body.classList.add('sf-resizing');
+      const move = moveEvent => {
+        const box = builder.getBoundingClientRect();
+        setPanel(side, side === 'left'
+          ? moveEvent.clientX - box.left - SPLITTER / 2
+          : box.right - moveEvent.clientX - SPLITTER / 2);
+      };
+      const end = () => {
+        handle.removeEventListener('pointermove', move);
+        handle.classList.remove('is-dragging');
+        document.body.classList.remove('sf-resizing');
+        savePanelSizes();
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', end, { once: true });
+      handle.addEventListener('pointercancel', end, { once: true });
+    });
+    handle.addEventListener('dblclick', () => resetPanel(side));
+    handle.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const current = panels[side].getBoundingClientRect().width;
+      // Arrow keys move the bar: the left panel grows to the right, the inspector to the left.
+      const step = event.shiftKey ? 64 : 24;
+      const grow = side === 'left' ? event.key === 'ArrowRight' : event.key === 'ArrowLeft';
+      if (event.key === 'Home' || event.key === 'End') {
+        setPanel(side, (event.key === 'End') === (side === 'left') ? Infinity : 0);
+      } else {
+        setPanel(side, current + (grow ? step : -step));
+      }
+      savePanelSizes();
+    });
+  }
+
+  function editable() {
+    const draft = state.draft;
+    return Boolean(draft) && !draft.readOnly && !draft.convertible && !state.busy;
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    renderToolbar();
+    renderOrder();
+    renderChecks();
+    scheduleDraftSave();
+  }
+
+  // --- Draft autosave: unsaved work survives leaving the page, even while the squad cannot be saved ---
+  function scheduleDraftSave() {
+    if (!state.draft || state.draft.readOnly) return;
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => { saveDraftNow(); }, 1500);
+  }
+
+  function saveDraftNow({ keepalive = false } = {}) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    const draft = state.draft;
+    if (!draft || draft.readOnly || !state.dirty) return Promise.resolve(true);
+    const data = storedDraftData(draft);  // taken now, before anything else changes it
+    const request = Api.saveSquadDraft(draft.id, data, state.detail?.version || '', { keepalive })
+      .then(kept => {
+        draftSaveFailed = false;
+        if (!disposed && state.draft === draft && state.dirty) {
+          $('draft-note').textContent = `Unsaved · draft kept ${new Date(kept.saved_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        }
+        return true;
+      })
+      .catch(error => {
+        draftSaveFailed = true;
+        if (!disposed) say(`Your unsaved changes could not be kept as a draft: ${error.message}`, 'warning');
+        return false;
+      })
+      .finally(() => { if (draftInFlight === request) draftInFlight = null; });
+    draftInFlight = request;
+    return request;
+  }
+
+  /** Before switching squads or saving: finish keeping the draft (the Prompt Starter's last edits too). */
+  async function settleDraft() {
+    if (starterShowing()) starter.flush();
+    if (draftTimer) await saveDraftNow();
+    else if (draftInFlight) await draftInFlight;
+    return !draftSaveFailed || !state.dirty;
+  }
+
+  function nameOf(id) {
+    if (id === START || id === FINISH) return id;
+    return agentById(id)?.agent.name || id;
+  }
+
+  /** Members changed: keep the Lead's agent list current (its textarea too, if open). */
+  function syncAgentList() {
+    const lead = state.draft.lead;
+    if (!lead) return;
+    lead.prompt = refreshSquadAgents(lead.prompt, state.draft);
+    const area = inspector.querySelector('[data-agent-field="prompt"][data-agent="lead"]');
+    if (area) area.value = lead.prompt;
+  }
+
+  function onBeforeUnload(event) {
+    // Reloading or closing the browser: keep the latest work as a draft. The browser asks first only
+    // while that is still on its way or failed.
+    if (starterShowing()) starter.flush();
+    const pending = Boolean(draftTimer || draftInFlight);
+    if (draftTimer) saveDraftNow({ keepalive: true });
+    if (state.dirty && (pending || draftSaveFailed)) { event.preventDefault(); event.returnValue = ''; }
+  }
+  window.addEventListener('beforeunload', onBeforeUnload);
+  // The page is going away (reload or close): its Prompt Starter window would be left dead, so close it.
+  function onPageHide() { starter?.dispose(); }
+  window.addEventListener('pagehide', onPageHide);
+
+  // --- Folders ------------------------------------------------------------------------------
+  async function loadFolders() {
+    state.folders = await refreshSquads();
+    renderFolders();
+  }
+
+  function renderFolders() {
+    folderList.innerHTML = state.folders.map(folder => {
+      const pattern = folder.pattern === 'lead' ? 'Lead' : folder.pattern ? 'Ordered' : 'Empty';
+      return `<li class="sf-folder${folder.id === state.selectedId ? ' is-selected' : ''}">
+        <button type="button" class="sf-folder-open" data-folder="${esc(folder.id)}">
+          <strong>${esc(folder.name)}</strong>
+          <span class="small text-muted">${esc(pattern)}${folder.builtin ? ' · built-in' : ''}${folder.members ? ` · ${folder.members} agents` : ''}</span>
+        </button>
+        ${folder.builtin ? '' : `<button type="button" class="sf-folder-delete" data-delete="${esc(folder.id)}"
+          data-name="${esc(folder.name)}" title="Delete ${esc(folder.name)}" aria-label="Delete ${esc(folder.name)}">×</button>`}
+      </li>`;
+    }).join('') || '<li class="text-muted small">No squad folders yet.</li>';
+  }
+
+  /** Open a squad. Unsaved work in the current one is kept as its draft first, so nothing is asked. */
+  async function selectFolder(squadId) {
+    if (state.draft && !(await settleDraft())
+        && !confirm('Your latest changes could not be kept as a draft. Open the other squad anyway?')) return;
+    if (starterShowing() && starterSession.squadId !== squadId) closeStarter();
+    await loadSquad(squadId);
+  }
+
+  /** Load a squad from the server: its saved definition, or the unsaved draft kept for it. */
+  async function loadSquad(squadId) {
+    say('Loading…');
     try {
-      await Api.createSquad(String(data.get('name')).trim(), String(data.get('description')).trim());
-      await refreshSquads();
-      renderWorkspaceView(container);
+      const detail = await Api.getSquadFolder(squadId);
+      if (disposed) return;
+      const stored = detail.draft && !detail.dedicated_pipeline ? detail.draft : null;
+      clearTimeout(draftTimer);
+      draftTimer = null;
+      Object.assign(state, {
+        selectedId: squadId, detail, draft: stored ? draftFromStored(detail, stored) : draftFromDetail(detail),
+        dirty: Boolean(stored), selection: null, connectMode: false, connectFrom: null,
+        restored: stored ? { savedAt: stored.saved_at, stale: Boolean(stored.base) && stored.base !== detail.version } : null,
+      });
+      say(detail.pipeline_errors?.length && !stored ? `The saved pipeline has problems: ${detail.pipeline_errors.join(' ')}` : '');
+      renderAll();
     } catch (error) {
-      form.querySelector('[data-role="error"]').textContent = error.message;
-    } finally {
-      submit.disabled = false;
+      say(`Could not open the squad: ${error.message}`, 'danger');
+    }
+  }
+
+  async function discardDraft() {
+    const draft = state.draft;
+    if (!draft || !confirm('Discard the unsaved changes and go back to the saved squad?')) return;
+    if (starterShowing()) { starter.closeDraft(); starterSession = null; }
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    if (draftInFlight) await draftInFlight;
+    try {
+      await Api.deleteSquadDraft(draft.id);
+    } catch (error) {
+      say(`Could not discard the draft: ${error.message}`, 'danger');
+      return;
+    }
+    state.dirty = false;
+    await loadSquad(draft.id);
+    say('Back to the saved squad; the unsaved changes were discarded.');
+  }
+
+  // --- Canvas ---------------------------------------------------------------------------------
+  function boxOf(id) {
+    if (id === START || id === FINISH) return TERMINAL;
+    return id === state.draft.lead?.agent_id ? LEAD : NODE;
+  }
+
+  function at(id) {
+    return state.draft.layout[id] || { x: CANVAS.width / 2, y: CANVAS.height / 2 };
+  }
+
+  function leadSpot() {
+    const draft = state.draft;
+    return draft.lead ? at(draft.lead.agent_id) : (draft.leadSpot || { x: CANVAS.width / 2, y: 60 });
+  }
+
+  function border(from, to, box) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    if (!dx && !dy) return { ...from };
+    const scale = Math.min((box.w / 2) / Math.abs(dx || 1e-9), (box.h / 2) / Math.abs(dy || 1e-9));
+    return { x: from.x + dx * scale, y: from.y + dy * scale };
+  }
+
+  /** Straight arrows, bowed pairs, rework arcs below the row, and a loop above a node for a retry. */
+  function edgePath(from, to, shape) {
+    const a = at(from);
+    if (shape === 'loop') {
+      const top = a.y - boxOf(from).h / 2;
+      return `M${a.x - 18},${top} C${a.x - 46},${top - 58} ${a.x + 46},${top - 58} ${a.x + 18},${top}`;
+    }
+    const b = at(to);
+    const control = curveControl(a, b, shape);
+    const start = border(a, control || b, boxOf(from));
+    const end = border(b, control || a, boxOf(to));
+    return control ? `M${start.x},${start.y} Q${control.x},${control.y} ${end.x},${end.y}` : `M${start.x},${start.y} L${end.x},${end.y}`;
+  }
+
+  function nodeSvg(id, title, subtitle, kind, { step = 0, port = false } = {}) {
+    const box = boxOf(id);
+    const c = at(id);
+    const selected = state.selection?.type === 'node' && state.selection.id === id;
+    const classes = ['sf-node', `sf-node-${kind}`, selected ? 'is-selected' : '', state.connectFrom === id ? 'is-connecting' : '']
+      .filter(Boolean).join(' ');
+    const left = c.x - box.w / 2;
+    const top = c.y - box.h / 2;
+    return `<g class="${classes}" data-node="${esc(id)}" tabindex="0" role="button" aria-label="${step ? `Step ${step}: ` : ''}${esc(title)}${subtitle ? `, ${esc(subtitle)}` : ''}">
+      <rect x="${left}" y="${top}" width="${box.w}" height="${box.h}" rx="${kind === 'terminal' ? 18 : 9}"></rect>
+      <text x="${c.x}" y="${subtitle ? c.y - 3 : c.y + 4}" text-anchor="middle" class="sf-node-title">${esc(clip(title, 22))}</text>
+      ${subtitle ? `<text x="${c.x}" y="${c.y + 14}" text-anchor="middle" class="sf-node-sub">${esc(clip(subtitle, 28))}</text>` : ''}
+      ${step ? `<g class="sf-step" aria-hidden="true"><circle cx="${left + 3}" cy="${top + 3}" r="10"></circle>
+        <text x="${left + 3}" y="${top + 7}" text-anchor="middle">${step}</text></g>` : ''}
+      ${port ? `<circle class="sf-port" data-port="${esc(id)}" cx="${left + box.w}" cy="${c.y}" r="7"><title>Drag to the step that may follow</title></circle>` : ''}
+    </g>`;
+  }
+
+  /** A × on the selected agent: a mouse shortcut for the inspector's Delete button. */
+  function deleteHandleSvg(id) {
+    const box = boxOf(id);
+    const c = at(id);
+    const x = c.x + box.w / 2 - 2;
+    const y = c.y - box.h / 2 + 2;
+    return `<g class="sf-node-delete" data-delete-node="${esc(id)}" aria-hidden="true">
+      <title>Delete ${esc(nameOf(id))}</title>
+      <circle cx="${x}" cy="${y}" r="10"></circle>
+      <path d="M${x - 4},${y - 4} L${x + 4},${y + 4} M${x + 4},${y - 4} L${x - 4},${y + 4}"></path>
+    </g>`;
+  }
+
+  function addLeadSvg() {
+    const c = leadSpot();
+    return `<g class="sf-node sf-node-placeholder" data-add-lead="1" tabindex="0" role="button" aria-label="Add a Lead">
+      <rect x="${c.x - LEAD.w / 2}" y="${c.y - LEAD.h / 2}" width="${LEAD.w}" height="${LEAD.h}" rx="9"></rect>
+      <text x="${c.x}" y="${c.y + 5}" text-anchor="middle" class="sf-node-title">+ Add Lead</text>
+    </g>`;
+  }
+
+  function renderCanvas() {
+    const draft = state.draft;
+    if (!draft) {
+      svg.innerHTML = `<text x="${CANVAS.width / 2}" y="${CANVAS.height / 2}" text-anchor="middle" class="sf-empty">Select a squad, or create one on the left.</text>`;
+      return;
+    }
+    const canEdit = editable();
+    const depth = pipelineDepths(draft.edges);
+    const steps = new Map(executionOrder(draft).order.map((id, index) => [id, index + 1]));
+    const lead = draft.lead;
+    const leadAt = leadSpot();
+    const dropEdge = state.drag?.dropEdge ?? -1;
+    const edges = draft.edges.map((edge, index) => {
+      const [from, to] = edge;
+      const shape = edgeShape(draft, edge, depth);
+      const selected = state.selection?.type === 'edge' && state.selection.index === index;
+      const classes = ['sf-edge', shape === 'rework' || shape === 'loop' ? 'is-rework' : '', selected ? 'is-selected' : '',
+        index === dropEdge ? 'is-drop-target' : ''].filter(Boolean).join(' ');
+      const d = edgePath(from, to, shape);
+      return `<path class="sf-edge-hit" d="${d}" data-edge="${index}"><title>${esc(nameOf(from))} → ${esc(nameOf(to))}</title></path>
+        <path class="${classes}" d="${d}" marker-end="url(#sf-arrow${selected || index === dropEdge ? '-selected' : ''})"></path>`;
+    }).join('');
+    const selectedAgent = state.selection?.type === 'node' && agentById(state.selection.id) ? state.selection.id : null;
+    svg.innerHTML = `
+      <defs>
+        <marker id="sf-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" class="sf-arrow-head"></path></marker>
+        <marker id="sf-arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" class="sf-arrow-head is-selected"></path></marker>
+      </defs>
+      <path class="sf-lead-span" d="M40,${leadAt.y + LEAD.h / 2 + 14} H${CANVAS.width - 40}"></path>
+      <text x="${CANVAS.width - 44}" y="${leadAt.y + LEAD.h / 2 + 30}" text-anchor="end" class="sf-lead-note">The Lead picks each next step along these edges</text>
+      ${edges}
+      ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
+      ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
+      ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
+        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${member.exists ? '' : ' · new'}`,
+        member.programmatic ? 'programmatic' : 'member', { step: steps.get(member.agent_id) || 0, port: canEdit })).join('')}
+      ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${lead.exists ? '' : ' · new'}`, 'lead') : addLeadSvg()}
+      ${canEdit && selectedAgent ? deleteHandleSvg(selectedAgent) : ''}
+      <path class="sf-link-preview" data-role="link-preview" d=""></path>`;
+  }
+
+  function toSvgPoint(event) {
+    const point = svg.createSVGPoint();
+    point.x = event.clientX;
+    point.y = event.clientY;
+    return point.matrixTransform(svg.getScreenCTM().inverse());
+  }
+
+  function onNodeActivate(id) {
+    const draft = state.draft;
+    if ((state.connectMode || state.connectFrom) && editable()) {
+      if (!state.connectFrom) {
+        if (id === FINISH || id === draft.lead?.agent_id) { say('Start an edge at START or a sub-agent.', 'warning'); return; }
+        state.connectFrom = id;
+        say(`Now click the step that may follow ${nameOf(id)}.`);
+      } else {
+        const from = state.connectFrom;
+        const problem = addEdge(draft, from, id);
+        say(problem || `Connected ${nameOf(from)} → ${nameOf(id)}.`, problem ? 'warning' : '');
+        state.connectFrom = null;
+        if (!problem) markDirty();
+      }
+      renderCanvas();
+      return;
+    }
+    state.selection = { type: 'node', id };
+    renderCanvas();
+    renderInspector();
+    const found = agentById(id);
+    if (found && !found.agent.programmatic && state.starterOnClick && editable()) openStarter(found.agent, found.isLead);
+  }
+
+  // Drag from a step's ● handle to the step that may follow it.
+  function moveLink(event) {
+    const link = state.link;
+    const point = toSvgPoint(event);
+    if (!link.moved && Math.hypot(point.x - link.origin.x, point.y - link.origin.y) < 4) return;
+    link.moved = true;
+    const hit = document.elementFromPoint(event.clientX, event.clientY)?.closest?.('[data-node]');
+    const target = hit && svg.contains(hit) && hit.dataset.node !== link.from ? hit.dataset.node : null;
+    const problem = target ? connectProblem(state.draft, link.from, target) : '';
+    svg.querySelectorAll('.is-link-target, .is-link-refused').forEach(node => node.classList.remove('is-link-target', 'is-link-refused'));
+    if (target) hit.classList.add(problem ? 'is-link-refused' : 'is-link-target');
+    if (target !== link.target) say(target ? (problem || `Release to connect ${nameOf(link.from)} → ${nameOf(target)}.`) : '', problem ? 'warning' : '');
+    link.target = target;
+    const end = target && !problem ? border(at(target), link.start, boxOf(target)) : point;
+    svg.querySelector('[data-role="link-preview"]')?.setAttribute('d', `M${link.start.x},${link.start.y} L${end.x},${end.y}`);
+  }
+
+  function finishLink() {
+    const link = state.link;
+    state.link = null;
+    if (!link.moved) {  // a click on the handle: click the step that follows to connect
+      state.connectFrom = link.from;
+      svg.focus({ preventScroll: true });
+      say(`Now click the step that may follow ${nameOf(link.from)}. Esc cancels.`);
+    } else if (link.target) {
+      const problem = addEdge(state.draft, link.from, link.target);
+      say(problem || `Connected ${nameOf(link.from)} → ${nameOf(link.target)}.`, problem ? 'warning' : '');
+      if (!problem) markDirty();
+    } else {
+      say('');
+    }
+    renderCanvas();
+  }
+
+  svg.addEventListener('pointerdown', event => {
+    // A new press: forget the click suppression left by the last one. When a press re-renders the
+    // canvas, the browser may drop its click, so the flag cannot wait for that click to clear it.
+    state.suppressClick = false;
+    if (!state.draft || event.button !== 0) return;
+    if (event.target.closest('[data-delete-node], [data-add-lead]')) return;  // handled on click
+    const port = event.target.closest('[data-port]');
+    if (port && editable()) {
+      event.preventDefault();
+      state.link = {
+        from: port.dataset.port, origin: toSvgPoint(event), moved: false, target: null,
+        start: { x: Number(port.getAttribute('cx')), y: Number(port.getAttribute('cy')) },
+      };
+      svg.setPointerCapture(event.pointerId);
+      return;
+    }
+    const node = event.target.closest('[data-node]');
+    if (!node) return;
+    event.preventDefault();  // dragging a node must not select the SVG text
+    const id = node.dataset.node;
+    const start = toSvgPoint(event);
+    state.drag = { id, start, origin: { ...at(id) }, moved: false, dropEdge: -1 };
+    svg.setPointerCapture(event.pointerId);
+  });
+  svg.addEventListener('pointermove', event => {
+    if (state.link) { moveLink(event); return; }
+    const drag = state.drag;
+    if (!drag) return;
+    const point = toSvgPoint(event);
+    const dx = point.x - drag.start.x;
+    const dy = point.y - drag.start.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!editable()) return;
+    drag.moved = true;
+    const box = boxOf(drag.id);
+    const draft = state.draft;
+    draft.layout[drag.id] = {
+      x: Math.max(box.w / 2, Math.min(CANVAS.width - box.w / 2, drag.origin.x + dx)),
+      y: Math.max(box.h / 2, Math.min(CANVAS.height - box.h / 2, drag.origin.y + dy)),
+    };
+    // A sub-agent that is not connected yet can be dropped onto an arrow to put it there.
+    const loose = draft.members.some(member => member.agent_id === drag.id) && !isConnected(draft, drag.id);
+    const dropEdge = loose ? nearestEdge(draft, draft.layout[drag.id], { skip: drag.id }) : -1;
+    if (dropEdge !== drag.dropEdge) {
+      const [from, to] = draft.edges[dropEdge] || [];
+      say(dropEdge >= 0 ? `Release to put ${nameOf(drag.id)} between ${nameOf(from)} and ${nameOf(to)}.` : '');
+    }
+    drag.dropEdge = dropEdge;
+    renderCanvas();
+  });
+  svg.addEventListener('pointerup', event => {
+    if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
+    if (state.link) {
+      state.suppressClick = true;
+      finishLink();
+      return;
+    }
+    const drag = state.drag;
+    if (!drag) return;
+    state.drag = null;
+    state.suppressClick = true;
+    if (!drag.moved) { onNodeActivate(drag.id); return; }
+    if (drag.dropEdge >= 0) {
+      const [from, to] = state.draft.edges[drag.dropEdge];
+      const problem = insertIntoEdge(state.draft, drag.id, drag.dropEdge);
+      say(problem || `Put ${nameOf(drag.id)} between ${nameOf(from)} and ${nameOf(to)}.`, problem ? 'warning' : '');
+    }
+    renderCanvas();
+    markDirty();
+  });
+  svg.addEventListener('pointercancel', () => {
+    state.drag = null;
+    state.link = null;
+    renderCanvas();
+  });
+  svg.addEventListener('click', event => {
+    if (state.suppressClick) { state.suppressClick = false; return; }
+    if (!state.draft) return;
+    const remove = event.target.closest('[data-delete-node]');
+    if (remove) { deleteAgent(remove.dataset.deleteNode); return; }
+    if (event.target.closest('[data-add-lead]')) { addLeadNow(); return; }
+    const edge = event.target.closest('[data-edge]');
+    if (edge) {
+      state.selection = { type: 'edge', index: Number(edge.dataset.edge) };
+    } else if (!event.target.closest('[data-node]')) {
+      state.selection = null;
+      state.connectFrom = null;
+    }
+    renderCanvas();
+    renderInspector();
+  });
+  svg.addEventListener('keydown', event => {
+    const node = event.target.closest?.('[data-node]');
+    if (event.target.closest?.('[data-add-lead]') && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      addLeadNow();
+    } else if (node && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      onNodeActivate(node.dataset.node);
+    } else if (event.key === 'Escape') {
+      state.connectFrom = null;
+      say('');
+      renderCanvas();
+    } else if (event.key === 'Delete' || event.key === 'Backspace') {
+      deleteSelected();
     }
   });
 
-  container.querySelector('[data-role="squad-list"]').addEventListener('click', async event => {
-    const openButton = event.target.closest('[data-open-squads]');
-    if (openButton) {
-      navigate('squads');
+  // --- Order of execution -------------------------------------------------------------------
+  function renderOrder() {
+    const draft = state.draft;
+    if (!draft || draft.readOnly) { orderBox.innerHTML = ''; return; }
+    const canEdit = editable();
+    const { order, loose, straight } = executionOrder(draft);
+    const steps = order.map((id, index) => `<li class="sf-order-item" data-order-id="${esc(id)}"${canEdit ? ' draggable="true"' : ''}>
+        <span class="sf-chip">
+          <span class="sf-order-num" aria-hidden="true">${index + 1}</span>
+          <button type="button" class="sf-order-name" data-order-select="${esc(id)}" title="Select ${esc(nameOf(id))}"
+                  aria-label="Step ${index + 1}: ${esc(nameOf(id))}">${esc(clip(nameOf(id), 24))}</button>
+          <button type="button" class="sf-order-move" data-order-move="-1" data-id="${esc(id)}" aria-label="Move ${esc(nameOf(id))} earlier"
+                  ${canEdit && index > 0 ? '' : 'disabled'}>‹</button>
+          <button type="button" class="sf-order-move" data-order-move="1" data-id="${esc(id)}" aria-label="Move ${esc(nameOf(id))} later"
+                  ${canEdit && index < order.length - 1 ? '' : 'disabled'}>›</button>
+        </span></li>`).join('');
+    orderBox.innerHTML = `
+      <div class="sf-order-head"><strong class="small">Order of execution</strong>
+        <span class="small text-muted">${canEdit ? 'Drag a step or use ‹ › to reorder; the pipeline follows. On the canvas, drag from a ● handle to connect two steps, or drop a new agent on an arrow.' : ''}</span></div>
+      <ol class="sf-order-list" aria-label="Order of execution">
+        <li class="sf-order-terminal"><span class="sf-chip">START</span></li>
+        ${steps || '<li class="sf-order-empty"><span class="small text-muted">No steps yet</span></li>'}
+        <li class="sf-order-terminal"><span class="sf-chip">FINISH</span></li>
+      </ol>
+      ${straight || !order.length ? '' : `<p class="small text-warning sf-order-note">This pipeline branches or skips steps, so its steps are numbered by distance from START.
+        Reordering makes it a straight line; rework edges that still point back are kept.</p>`}
+      ${loose.length ? `<div class="sf-order-loose"><span class="small text-muted">Not in the pipeline yet:</span>
+        ${loose.map(id => `<button type="button" class="btn btn-sm sf-order-add" data-order-add="${esc(id)}" data-order-id="${esc(id)}"
+          title="Add ${esc(nameOf(id))} as the last step"${canEdit ? ' draggable="true"' : ' disabled'}>+ ${esc(clip(nameOf(id), 24))}</button>`).join('')}</div>` : ''}`;
+  }
+
+  /** After the order changed: line the steps up when the pipeline is a straight line, then redraw. */
+  function orderChanged(message) {
+    if (executionOrder(state.draft).straight) layoutOrder(state.draft);
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say(message);
+  }
+
+  function moveStep(id, index) {
+    placeInOrder(state.draft, id, index);
+    const position = executionOrder(state.draft).order.indexOf(id) + 1;
+    orderChanged(`${nameOf(id)} is now step ${position}.`);
+  }
+
+  orderBox.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || !state.draft) return;
+    if (button.dataset.orderSelect) {
+      state.selection = { type: 'node', id: button.dataset.orderSelect };
+      renderCanvas();
+      renderInspector();
       return;
     }
-    const deleteButton = event.target.closest('[data-delete-squad]');
-    if (!deleteButton) return;
-    const name = deleteButton.dataset.deleteSquad;
-    if (!confirm(`Delete squad folder "${name}"? This cannot be undone.`)) return;
-    deleteButton.disabled = true;
-    try {
-      await Api.deleteSquad(name);
-      await refreshSquads();
-      renderWorkspaceView(container);
-    } catch (error) {
-      status.textContent = `Could not delete squad folder: ${error.message}`;
-      status.className = 'small text-danger';
-      deleteButton.disabled = false;
+    if (!editable()) return;
+    const { order } = executionOrder(state.draft);
+    if (button.dataset.orderMove) {
+      const id = button.dataset.id;
+      moveStep(id, order.indexOf(id) + Number(button.dataset.orderMove));
+      orderBox.querySelector(`[data-id="${CSS.escape(id)}"][data-order-move="${button.dataset.orderMove}"]:not(:disabled)`)?.focus();
+    } else if (button.dataset.orderAdd) {
+      moveStep(button.dataset.orderAdd, order.length);
     }
   });
+
+  function dropIndex(event) {
+    const items = [...orderBox.querySelectorAll('.sf-order-item')];
+    const index = items.findIndex(item => {
+      const box = item.getBoundingClientRect();
+      return event.clientY < box.top || (event.clientY <= box.bottom && event.clientX < box.left + box.width / 2);
+    });
+    return { items, index: index < 0 ? items.length : index };
+  }
+
+  function clearDropMarks() {
+    orderBox.querySelectorAll('.is-drop-before, .is-drop-after').forEach(item => item.classList.remove('is-drop-before', 'is-drop-after'));
+  }
+
+  orderBox.addEventListener('dragstart', event => {
+    const item = event.target.closest('[data-order-id]');
+    if (!item || !editable()) { event.preventDefault(); return; }
+    state.orderDrag = item.dataset.orderId;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', state.orderDrag);
+  });
+  orderBox.addEventListener('dragover', event => {
+    if (!state.orderDrag || !event.target.closest('.sf-order-list')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    const { items, index } = dropIndex(event);
+    clearDropMarks();
+    if (items[index]) items[index].classList.add('is-drop-before');
+    else items.at(-1)?.classList.add('is-drop-after');
+  });
+  orderBox.addEventListener('drop', event => {
+    const id = state.orderDrag;
+    if (!id || !event.target.closest('.sf-order-list')) return;
+    event.preventDefault();
+    const { index } = dropIndex(event);
+    const current = executionOrder(state.draft).order.indexOf(id);
+    state.orderDrag = null;
+    moveStep(id, current >= 0 && current < index ? index - 1 : index);
+  });
+  orderBox.addEventListener('dragend', () => {
+    state.orderDrag = null;
+    clearDropMarks();
+  });
+
+  // --- Toolbar, banner and checks ------------------------------------------------------------
+  function renderToolbar() {
+    const draft = state.draft;
+    $('title').textContent = draft ? `${draft.name}${state.dirty ? ' •' : ''}` : 'Select a squad';
+    if (!state.dirty) $('draft-note').textContent = '';
+    const canEdit = editable();
+    for (const act of ['add-member', 'connect', 'delete-selected', 'layout']) {
+      container.querySelector(`[data-act="${act}"]`).disabled = !canEdit;
+    }
+    container.querySelector('[data-act="save"]').disabled = !canEdit || !state.dirty;
+    container.querySelector('[data-act="test-run"]').disabled = !draft || state.busy || draft.readOnly
+      || (!draft.hasDefinition && !state.dirty);
+    const connect = container.querySelector('[data-act="connect"]');
+    connect.setAttribute('aria-pressed', String(state.connectMode));
+    connect.classList.toggle('btn-primary', state.connectMode);
+  }
+
+  function renderBanner() {
+    const draft = state.draft;
+    const banner = $('banner');
+    if (!draft) { banner.innerHTML = ''; return; }
+    if (state.restored) {
+      const when = new Date(state.restored.savedAt);
+      const time = Number.isNaN(when.getTime()) ? 'earlier' : when.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+      banner.innerHTML = `<p class="sf-banner sf-banner-draft">Unsaved changes from ${esc(time)} were restored${state.restored.stale
+        ? '; the saved squad has changed since this draft was made' : ''}. <strong>Save squad</strong> makes them live.
+        <button class="btn btn-sm" type="button" data-act="discard-draft">Discard draft</button></p>`;
+      return;
+    }
+    if (draft.readOnly) {
+      banner.innerHTML = '<p class="sf-banner">This squad runs its own plan → build → test → fix pipeline, so it is shown read-only.</p>';
+    } else if (draft.convertible) {
+      banner.innerHTML = `<p class="sf-banner">This squad runs as an ordered workflow. Switch it to the Lead pattern to edit its pipeline here;
+        nothing changes until you save. <button class="btn btn-sm btn-primary" type="button" data-act="convert">Switch to Lead pattern</button></p>`;
+    } else if (!draft.hasDefinition) {
+      banner.innerHTML = '<p class="sf-banner">A new squad: add sub-agents, connect them from START to FINISH, give each a prompt, then save.</p>';
+    } else {
+      banner.innerHTML = '';
+    }
+  }
+
+  function renderChecks() {
+    const box = $('checks');
+    if (!state.draft || state.draft.readOnly) { box.innerHTML = ''; return; }
+    const { errors, warnings } = checkDraft(state.draft);
+    box.innerHTML = errors.map(text => `<p class="sf-check is-error">${esc(text)}</p>`).join('')
+      + warnings.map(text => `<p class="sf-check is-warning">${esc(text)}</p>`).join('')
+      || '<p class="sf-check is-ok">The squad is ready to save.</p>';
+  }
+
+  function renderAll() {
+    renderFolders();
+    renderToolbar();
+    renderBanner();
+    renderCanvas();
+    renderOrder();
+    renderChecks();
+    renderInspector();
+  }
+
+  // --- Inspector --------------------------------------------------------------------------------
+  function agentById(id) {
+    const draft = state.draft;
+    if (!draft) return null;
+    if (draft.lead && id === draft.lead.agent_id) return { agent: draft.lead, isLead: true };
+    const agent = draft.members.find(member => member.agent_id === id);
+    return agent ? { agent, isLead: false } : null;
+  }
+
+  function numberField(label, field, value, [low, high], hint, attr) {
+    return `<label class="small">${esc(label)}
+      <input class="form-input" type="number" min="${low}" max="${high}" step="1" ${attr}="${esc(field)}"
+             value="${value ?? ''}" placeholder="${esc(hint)}"></label>`;
+  }
+
+  function squadForm() {
+    const draft = state.draft;
+    const limit = key => draft.limits?.[key];
+    return `<h3>Squad</h3>
+      <label class="small">Name <input class="form-input" data-squad-field="name" maxlength="80" value="${esc(draft.name)}"></label>
+      <label class="small">Description <input class="form-input" data-squad-field="description" maxlength="500" value="${esc(draft.description)}"></label>
+      <label class="small">Objective <textarea class="form-input" data-squad-field="objective" rows="3" maxlength="2000"
+        placeholder="What the squad as a whole must accomplish">${esc(draft.objective)}</textarea></label>
+      <h4>Run limits</h4>
+      <p class="small text-muted">Leave blank for the default.</p>
+      <div class="sf-grid">
+        ${numberField('Max cycles', 'max_cycles', limit('max_cycles'), LIMIT_RANGES.max_cycles, 'default 8', 'data-limit')}
+        ${numberField('Retries per decision', 'max_invalid_retries', limit('max_invalid_retries'), LIMIT_RANGES.max_invalid_retries, 'default 2', 'data-limit')}
+        ${numberField('Lead decision timeout (s)', 'lead_timeout_s', limit('lead_timeout_s'), LIMIT_RANGES.lead_timeout_s, 'default 120', 'data-limit')}
+        ${numberField('Run timeout (s)', 'run_timeout_s', limit('run_timeout_s'), LIMIT_RANGES.run_timeout_s, 'default 1800', 'data-limit')}
+      </div>
+      <p class="small text-muted">Select the Lead or a sub-agent on the canvas to edit it.</p>`;
+  }
+
+  function toolsField(agent) {
+    const chosen = new Set(agent.tools);
+    const groups = groupTools(state.tools.filter(tool => tool.name !== 'call_subagent'));
+    return `<details class="sf-tools"${agent.tools.length ? '' : ' open'}>
+      <summary><span class="sf-tools-count">Tools (${agent.tools.length})</span>
+        <button class="btn btn-sm sf-tools-new" type="button" data-act="new-tool"
+                title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></summary>
+      <p class="small text-muted sf-tools-hint">Tick the tools this agent may use.</p>
+      ${groups.map(([label, items]) => `<fieldset><legend class="small">${esc(label)}</legend>
+        ${items.map(tool => `<label class="sf-tool small"><input type="checkbox" data-tool="${esc(tool.name)}"
+          ${chosen.has(tool.name) ? 'checked' : ''}> ${esc(tool.name)}</label>`).join('')}</fieldset>`).join('')
+        || '<p class="small text-muted">No tools are registered.</p>'}
+    </details>`;
+  }
+
+  /** What deleting an agent does to its file, in the words of the confirmation. */
+  function deleteNote(agent, isLead) {
+    if (agent.programmatic || !agent.exists) return '';
+    const file = `${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    return agent.inFolder && !state.draft.builtin
+      ? `When you save, ${file} moves to library/.trash.`
+      : 'Its file is kept: it is not stored in this squad folder, or the squad is built in.';
+  }
+
+  function inspectorHead(title, agent, isLead) {
+    return `<div class="sf-inspector-head"><h3>${esc(title)}</h3>
+      <button class="btn btn-sm btn-danger" type="button" data-act="delete-agent"
+              title="${esc(`Delete ${agent.name || agent.agent_id}. ${deleteNote(agent, isLead)}`.trim())}">${isLead ? 'Delete Lead' : 'Delete'}</button></div>`;
+  }
+
+  /** "Step n of m" for a sub-agent, or "Not in the pipeline". */
+  function stepField(agent) {
+    const { order } = executionOrder(state.draft);
+    const index = order.indexOf(agent.agent_id);
+    const count = index < 0 ? order.length + 1 : order.length;
+    const options = Array.from({ length: count }, (_, step) =>
+      `<option value="${step}"${step === index ? ' selected' : ''}>Step ${step + 1} of ${count}</option>`);
+    options.push(`<option value="out"${index < 0 ? ' selected' : ''}>Not in the pipeline</option>`);
+    return `<label class="small">Order of execution
+      <select class="form-select" data-order-step="1">${options.join('')}</select></label>`;
+  }
+
+  function agentForm(agent, isLead) {
+    if (agent.programmatic) {
+      return `${inspectorHead(agent.agent_id, agent, false)}
+        <p class="small text-muted">A programmatic step: Novous runs it itself, so it has no prompt or tools.</p>
+        ${stepField(agent)}`;
+    }
+    const where = `library/squads/${state.draft.id}/${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    const models = [`<option value="">Default (${esc(state.defaultModel)})</option>`]
+      .concat(state.models.map(model => `<option value="${esc(model)}"${model === agent.model ? ' selected' : ''}>${esc(model)}</option>`));
+    if (agent.model && !state.models.includes(agent.model)) {
+      models.push(`<option value="${esc(agent.model)}" selected>${esc(agent.model)}</option>`);
+    }
+    const tag = isLead ? 'lead' : 'member';
+    return `${inspectorHead(isLead ? 'Lead' : 'Sub-agent', agent, isLead)}
+      <p class="small text-muted">${agent.exists ? `Saved in ${esc(where)}` : `New: saved to ${esc(where)}`}</p>
+      ${isLead ? '' : stepField(agent)}
+      <label class="small">Name <input class="form-input" data-agent-field="name" data-agent="${tag}" maxlength="100" value="${esc(agent.name)}"></label>
+      <label class="small">ID <input class="form-input" data-agent-field="agent_id" data-agent="${tag}" maxlength="64" value="${esc(agent.agent_id)}"
+        ${agent.exists ? 'readonly title="Saved agents keep their id"' : ''}></label>
+      <label class="small">Role <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
+        value="${esc(agent.description)}" placeholder="${isLead ? 'Coordinates the squad' : 'One line: what this agent does'}"></label>
+      <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
+      ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
+      ${toolsField(agent)}
+      ${isLead ? '' : `<div class="sf-grid">
+        ${numberField('Max calls', 'max_calls', agent.max_calls, NODE_RANGES.max_calls, 'default 3', 'data-node-setting')}
+        ${numberField('Timeout (s)', 'timeout_s', agent.timeout_s, NODE_RANGES.timeout_s, 'default 300', 'data-node-setting')}
+      </div>`}
+      ${inStarter(agent) ? `<div class="sf-prompt-head"><strong class="small">Prompt</strong>
+        <span class="sf-spacer"></span>
+        <button class="btn btn-sm" type="button" data-act="open-starter" title="Bring the Prompt Starter window to the front">Show window</button>
+        <button class="btn btn-sm" type="button" data-act="edit-here" title="Close the Prompt Starter window and edit the prompt here">Edit here instead</button>
+      </div>
+      <p class="small sf-in-starter">Being edited in the Prompt Starter window; what you type there appears here.</p>` : `<div class="sf-prompt-head"><strong class="small">Prompt</strong>
+        <span class="sf-spacer"></span>
+        <button class="btn btn-sm" type="button" data-act="load-template">Load template</button>
+        <button class="btn btn-sm" type="button" data-act="open-starter">Open in Prompt Starter</button>
+        ${isLead ? '<button class="btn btn-sm" type="button" data-act="refresh-agents" title="Rewrite the Squad Agents section from the current members">Update agent list</button>' : ''}
+      </div>`}
+      <textarea class="form-input sf-prompt" data-agent-field="prompt" data-agent="${tag}" rows="16" spellcheck="false"
+        ${inStarter(agent) ? 'readonly' : ''}
+        placeholder="${isLead ? 'Load the Lead template, then fill it in the Prompt Starter.' : 'Load the sub-agent template, then fill it in the Prompt Starter.'}">${esc(agent.prompt)}</textarea>`;
+  }
+
+  /** Whether the Prompt Starter window is showing this agent (its prompt is edited there then). */
+  function inStarter(agent) {
+    return starterShowing() && starterSession.squadId === state.draft?.id && starterSession.agentId === agent.agent_id;
+  }
+
+  function edgeForm(index) {
+    const [from, to] = state.draft.edges[index] || [];
+    if (!from) return '<p class="text-muted small">That edge no longer exists.</p>';
+    return `<h3>Edge</h3><p>${esc(from)} → ${esc(to)}</p>
+      <p class="small text-muted">After ${esc(from)} succeeds, the Lead may choose ${esc(to)} next.</p>
+      <button class="btn btn-sm btn-danger" type="button" data-act="delete-selected"${editable() ? '' : ' disabled'}>Delete edge</button>`;
+  }
+
+  function renderInspector() {
+    const draft = state.draft;
+    if (!draft) { inspector.innerHTML = '<p class="text-muted small">Select a squad, or create one.</p>'; return; }
+    const selection = state.selection;
+    if (selection?.type === 'edge') {
+      inspector.innerHTML = edgeForm(selection.index);
+    } else if (selection?.type === 'node' && (selection.id === START || selection.id === FINISH)) {
+      inspector.innerHTML = selection.id === START
+        ? '<h3>START</h3><p class="small text-muted">Where every run begins. Its edges are the Lead\'s first choices.</p>'
+        : '<h3>FINISH</h3><p class="small text-muted">The Lead may finish as "complete" only after a step that has an edge here. It can always stop as "blocked".</p>';
+    } else if (selection?.type === 'node' && agentById(selection.id)) {
+      const { agent, isLead } = agentById(selection.id);
+      inspector.innerHTML = agentForm(agent, isLead);
+    } else if (!draft.lead && !draft.readOnly) {
+      inspector.innerHTML = `${squadForm()}<p class="small text-warning">This squad has no Lead. Click "+ Add Lead" on the canvas.</p>`;
+    } else {
+      inspector.innerHTML = squadForm();
+    }
+    inspector.querySelectorAll('input, select, textarea, button[data-act]').forEach(control => {
+      if (control.dataset.act === 'delete-selected') return;
+      if (!editable()) control.disabled = true;
+    });
+  }
+
+  function selectedAgent() {
+    const selection = state.selection;
+    return selection?.type === 'node' ? agentById(selection.id) : null;
+  }
+
+  inspector.addEventListener('input', event => {
+    const target = event.target;
+    const draft = state.draft;
+    if (!draft || !editable()) return;
+    if (target.dataset.squadField) {
+      draft[target.dataset.squadField] = target.value;
+      if (target.dataset.squadField !== 'description') syncAgentList();
+      markDirty();
+      return;
+    }
+    if (target.dataset.limit) {
+      const value = target.value === '' ? null : Number(target.value);
+      if (value === null) delete draft.limits[target.dataset.limit];
+      else draft.limits[target.dataset.limit] = value;
+      markDirty();
+      return;
+    }
+    const found = selectedAgent();
+    if (!found) return;
+    const { agent, isLead } = found;
+    if (target.dataset.nodeSetting) {
+      agent[target.dataset.nodeSetting] = target.value === '' ? null : Number(target.value);
+      markDirty();
+    } else if (target.dataset.agentField && target.dataset.agentField !== 'agent_id') {
+      if (target.dataset.agentField === 'prompt' && inStarter(agent)) return;  // edited in the window
+      agent[target.dataset.agentField] = target.value;
+      if (!isLead && ['name', 'description'].includes(target.dataset.agentField)) syncAgentList();
+      if (['name', 'description'].includes(target.dataset.agentField)) pushMetaToStarter(agent, 400);
+      if (target.dataset.agentField === 'name') renderCanvas();
+      markDirty();
+    }
+  });
+
+  inspector.addEventListener('change', event => {
+    const target = event.target;
+    const found = selectedAgent();
+    if (!found || !editable()) return;
+    const { agent, isLead } = found;
+    if (target.dataset.orderStep) {
+      if (target.value === 'out') {
+        takeOut(state.draft, agent.agent_id);
+        state.draft.layout[agent.agent_id] = { x: at(agent.agent_id).x, y: CANVAS.height - 60 };
+        orderChanged(`${nameOf(agent.agent_id)} is out of the pipeline; the steps around it are joined.`);
+      } else {
+        moveStep(agent.agent_id, Number(target.value));
+      }
+      inspector.querySelector('[data-order-step]')?.focus();
+      return;
+    }
+    if (target.dataset.tool) {
+      agent.tools = target.checked
+        ? [...new Set([...agent.tools, target.dataset.tool])]
+        : agent.tools.filter(tool => tool !== target.dataset.tool);
+      if (!isLead) syncAgentList();
+      pushMetaToStarter(agent);
+      inspector.querySelector('.sf-tools-count').textContent = `Tools (${agent.tools.length})`;
+      renderCanvas();
+      markDirty();
+    } else if (target.dataset.agentField === 'agent_id' && !agent.exists) {
+      const value = target.value.trim();
+      const taken = value !== agent.agent_id && allIds(state.draft).includes(value);
+      if (!ID_PATTERN.test(value) || taken || value === START || value === FINISH) {
+        say(taken ? `The id "${value}" is already used in this squad.` : 'Ids use lowercase letters, digits, "-" or "_".', 'warning');
+        target.value = agent.agent_id;
+        return;
+      }
+      if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = value;
+      renameAgent(state.draft, agent.agent_id, value);
+      state.selection = { type: 'node', id: value };
+      if (!isLead) syncAgentList();
+      renderCanvas();
+      renderInspector();
+      markDirty();
+    }
+  });
+
+  inspector.addEventListener('click', async event => {
+    const act = event.target.closest('button')?.dataset.act;
+    if (!act || act === 'delete-selected') return;
+    const found = selectedAgent();
+    if (!found) return;
+    const { agent, isLead } = found;
+    if (act === 'delete-agent') { deleteAgent(agent.agent_id); return; }
+    if (act === 'new-tool') {
+      event.preventDefault();  // the button sits in the Tools summary: do not fold the list as well
+      openToolWizard(agent.agent_id);
+      return;
+    }
+    if (act === 'edit-here') {
+      closeStarter();
+      renderInspector();
+      inspector.querySelector('[data-agent-field="prompt"]')?.focus();
+      return;
+    }
+    if (act === 'load-template') await loadTemplate(agent, isLead);
+    if (act === 'open-starter') openStarter(agent, isLead);
+    if (act === 'refresh-agents') {
+      syncAgentList();
+      if (!/## Squad Agents|\[SQUAD AGENTS\]/.test(agent.prompt)) say('The Lead prompt has no "## Squad Agents" section to update.', 'warning');
+      markDirty();
+    }
+  });
+
+  async function loadTemplate(agent, isLead) {
+    try {
+      state.defaults ||= await Api.getStarterDefaults();
+      const key = isLead ? 'lead' : 'lead_subagent';
+      const template = state.defaults[key]?.prompt;
+      if (!template) throw new Error('This server does not offer the Lead templates yet.');
+      if (agent.prompt.trim() && !confirm('Replace the current prompt with the template?')) return;
+      agent.prompt = fillTemplate(stripFrontmatter(template), state.draft, agent);
+      renderInspector();
+      markDirty();
+      say('Template loaded. Fill the remaining [VARIABLES] here or in the Prompt Starter.');
+    } catch (error) {
+      say(`Could not load the template: ${error.message}`, 'danger');
+    }
+  }
+
+  function starterShowing() {
+    return Boolean(starter && starterSession && starter.isDraftOpen());
+  }
+
+  /** End the Prompt Starter session (its window closes); its last edits are passed back first. */
+  function closeStarter() {
+    clearTimeout(metaTimer);
+    if (starterShowing()) starter.closeDraft();
+    starterSession = null;
+  }
+
+  function agentFields(agent) {
+    return { prompt: agent.prompt, name: agent.name, description: agent.description, tools: [...agent.tools] };
+  }
+
+  /**
+   * Open an agent's prompt in the pop-out Prompt Starter window, or switch the open window to it. Its
+   * current prompt is loaded (a new agent with no prompt gets the template filled with its name), with
+   * its name, role and tools as frontmatter so tools can be added there. What is typed there comes back
+   * by itself, so switching agents or closing the window never loses anything.
+   */
+  function openStarter(agent, isLead) {
+    const draft = state.draft;
+    const name = agent.name || agent.agent_id;
+    if (inStarter(agent)) { starter.focus(); return; }
+    starter ||= createPromptStarter(container);
+    clearTimeout(metaTimer);
+    starter.flush?.();  // the previous agent's last edits go to that agent before the switch
+    starterSession = { squadId: draft.id, agentId: agent.agent_id, name, last: agentFields(agent) };
+    const opening = starter.open({
+      popout: true,
+      draft: {
+        template: isLead ? 'lead' : 'lead_subagent',
+        text: agent.prompt,
+        values: isLead
+          ? { 'AGENT NAME': agent.name, 'AGENT ID': agent.agent_id, 'DESCRIPTION': agent.description,
+              'SQUAD NAME': draft.name, 'SQUAD OBJECTIVE': draft.objective, 'SQUAD AGENTS': squadAgentsText(draft) }
+          : { 'SUB-AGENT NAME': agent.name, 'SUB-AGENT ID': agent.agent_id },
+        meta: { id: agent.agent_id, name: agent.name, description: agent.description, tools: [...agent.tools] },
+        onChange: fromStarter,
+        onSave: saveFromStarter,
+        onNewTool: () => openToolWizard(starterSession?.agentId),
+        onClose: starterClosed,
+      },
+    });
+    renderInspector();  // the prompt is edited in the window now
+    Promise.resolve(opening).then(() => {
+      if (disposed || starterSession?.agentId !== agent.agent_id) return;
+      say(starter.isPoppedOut()
+        ? `Editing ${name} in the Prompt Starter window. What you type there comes back here by itself.`
+        : 'Pop-ups are blocked for this site, so the Prompt Starter opened over the builder. Allow pop-ups to keep it in its own window beside the canvas.',
+      starter.isPoppedOut() ? '' : 'warning');
+    });
+  }
+
+  /** The Prompt Starter window was closed (from the window itself, or by the builder). */
+  function starterClosed() {
+    starterSession = null;
+    clearTimeout(metaTimer);
+    if (!disposed && state.draft) renderInspector();
+  }
+
+  function sameList(a, b) {
+    return a.length === b.length && a.every((item, index) => item === b[index]);
+  }
+
+  /**
+   * Edits passed back from the Prompt Starter: apply only the fields that changed there since the last
+   * hand-back, to whichever agent has that id now (it still works after a save rebuilt the draft).
+   */
+  function fromStarter(result) {
+    const session = starterSession;
+    if (disposed || !session || state.draft?.id !== session.squadId) return;
+    const found = agentById(session.agentId);
+    if (!found) return;
+    const { agent, isLead } = found;
+    const last = session.last;
+    const changed = [];
+    if (typeof result.prompt === 'string' && result.prompt !== last.prompt) {
+      // The Lead's agent list always follows the current members, whatever the window still shows.
+      agent.prompt = isLead ? refreshSquadAgents(result.prompt, state.draft) : result.prompt;
+      changed.push('prompt');
+    }
+    if (typeof result.name === 'string' && result.name.trim() && result.name !== last.name) {
+      agent.name = result.name.trim();
+      changed.push('name');
+    }
+    if (typeof result.description === 'string' && result.description !== last.description) {
+      agent.description = result.description;
+      changed.push('description');
+    }
+    if (Array.isArray(result.tools) && !sameList(result.tools, last.tools)) {
+      agent.tools = result.tools.filter(tool => tool !== 'call_subagent');
+      changed.push('tools');
+    }
+    session.last = {
+      prompt: typeof result.prompt === 'string' ? result.prompt : last.prompt,
+      name: typeof result.name === 'string' ? result.name : last.name,
+      description: typeof result.description === 'string' ? result.description : last.description,
+      tools: Array.isArray(result.tools) ? [...result.tools] : last.tools,
+    };
+    if (!changed.length) return;
+    session.name = agent.name || agent.agent_id;
+    if (!isLead && changed.some(field => field !== 'prompt')) syncAgentList();
+    renderCanvas();
+    const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
+    if (showing && !inspector.contains(document.activeElement)) renderInspector();
+    else if (showing) {
+      const area = inspector.querySelector('[data-agent-field="prompt"]');
+      if (area) area.value = agent.prompt;
+    }
+    markDirty();
+  }
+
+  /** The inspector changed the agent's name, role or tools: show it in the window too. */
+  function pushMetaToStarter(agent, delay = 0) {
+    if (!inStarter(agent)) return;
+    clearTimeout(metaTimer);
+    metaTimer = setTimeout(() => {
+      if (!inStarter(agent)) return;
+      const meta = { name: agent.name, description: agent.description, tools: [...agent.tools] };
+      const updating = starter.updateDraftMeta(meta);  // passes the window's own edits back first
+      starterSession.last = { ...starterSession.last, ...meta };
+      Promise.resolve(updating).catch(() => {});
+    }, delay);
+  }
+
+  /** "Save squad" in the Prompt Starter window: save now, or say why the squad cannot be saved yet. */
+  async function saveFromStarter() {
+    if (disposed || !state.draft) return { ok: false, message: 'Open the squad in the builder first.' };
+    if (!editable()) return { ok: false, message: 'This squad cannot be saved from here.' };
+    if (!state.dirty) return { ok: true, message: 'Nothing has changed since the last save.' };
+    const { errors } = checkDraft(state.draft);
+    if (errors.length) {
+      await saveDraftNow();
+      return {
+        ok: false,
+        message: `Kept as a draft; the squad can't be saved yet: ${errors[0]}${errors.length > 1
+          ? ` (+${errors.length - 1} more, listed in the builder)` : ''}`,
+      };
+    }
+    const ok = await save();
+    return { ok, message: ok ? 'Saved.' : statusLine.textContent };
+  }
+
+  // --- New tool: the Tool Builder's wizard in a dialog; the tool it makes goes to the agent --------
+  async function openToolWizard(agentId) {
+    const found = agentId ? agentById(agentId) : null;
+    if (!found || !editable() || container.querySelector('.sf-tool-dialog')) return;
+    const name = found.agent.name || agentId;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sf-tool-dialog';
+    dialog.setAttribute('aria-label', `New tool for ${name}`);
+    dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>New tool for ${esc(name)}</h3>
+        <span class="small text-muted">When the tool is promoted it is given to ${esc(name)}.</span>
+        <span class="sf-spacer"></span>
+        <button class="btn btn-sm" type="button" data-act="close-tool-dialog">Close</button></header>
+      <div class="sf-tool-dialog-body" data-role="tool-wizard"><p class="small text-muted">Loading the Tool Builder…</p></div>`;
+    container.append(dialog);
+    const close = () => { if (dialog.open) dialog.close(); dialog.remove(); };
+    dialog.addEventListener('close', () => dialog.remove());
+    dialog.querySelector('[data-act="close-tool-dialog"]').addEventListener('click', close);
+    dialog.showModal();
+    try { window.focus(); } catch { /* the browser decides */ }
+    say(`The Tool Builder is open for ${name}.`);
+    try {
+      const { renderToolWizard } = await import('../tool_wizard.js');
+      if (!dialog.isConnected) return;
+      renderToolWizard(dialog.querySelector('[data-role="tool-wizard"]'), {
+        onCancel: close,
+        onPromoted: result => attachNewTool(agentId, result?.name),
+        finishLabel: `Done — attached to ${name}`,
+        onFinish: close,
+      });
+    } catch (error) {
+      dialog.querySelector('[data-role="tool-wizard"]').innerHTML =
+        `<p class="small text-danger">Could not open the Tool Builder: ${esc(error.message)}</p>`;
+    }
+  }
+
+  /** A tool was promoted in the wizard: add it to the agent (saved with the squad) and to the window. */
+  async function attachNewTool(agentId, toolName) {
+    if (!toolName) return;
+    try { state.tools = (await Api.getTools()).tools || state.tools; } catch { /* keep the list we have */ }
+    if (disposed) return;
+    const found = agentById(agentId);
+    if (!found) { say(`Made ${toolName}, but ${agentId} is no longer in the squad.`, 'warning'); return; }
+    const { agent, isLead } = found;
+    if (!agent.tools.includes(toolName)) agent.tools = [...agent.tools, toolName];
+    if (!isLead) syncAgentList();
+    pushMetaToStarter(agent);
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say(`Made ${toolName} and gave it to ${agent.name || agentId}. Save the squad to keep it.`, 'success');
+  }
+
+  // --- Actions ------------------------------------------------------------------------------------
+  function deleteSelected() {
+    const draft = state.draft;
+    const selection = state.selection;
+    if (!draft || !selection || !editable()) return;
+    if (selection.type === 'node') {
+      if (agentById(selection.id)) deleteAgent(selection.id);
+      else say('START and FINISH are part of every pipeline and cannot be deleted.', 'warning');
+      return;
+    }
+    if (selection.type !== 'edge') return;
+    removeEdge(draft, selection.index);
+    state.selection = null;
+    renderCanvas();
+    renderInspector();
+    markDirty();
+  }
+
+  /** Delete the Lead or a sub-agent from the draft. Its file goes to the trash only when the squad is saved. */
+  function deleteAgent(id) {
+    const draft = state.draft;
+    const found = draft && editable() ? agentById(id) : null;
+    if (!found) return;
+    const { agent, isLead } = found;
+    const label = `${isLead ? 'the Lead ' : ''}"${agent.name || agent.agent_id}"`;
+    let question = '';
+    if (agent.programmatic) question = `Remove the step ${label} from this squad?`;
+    else if (agent.exists) question = `Delete ${label}? It leaves the squad now. ${deleteNote(agent, isLead)}`;
+    else if (String(agent.prompt || '').trim()) question = `Delete ${label}? Its unsaved prompt is lost.`;
+    if (question && !confirm(question)) return;
+    if (starterSession?.squadId === draft.id && starterSession.agentId === id) closeStarter();
+    removeAgent(draft, id);
+    if (!isLead) syncAgentList();
+    if (state.connectFrom === id) state.connectFrom = null;
+    state.selection = null;
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say(isLead
+      ? 'Lead deleted. Click "+ Add Lead" on the canvas to give the squad a new one, then save.'
+      : `Deleted ${agent.name || agent.agent_id}; the steps around it are joined. Save to apply.`);
+    svg.focus();
+  }
+
+  function addLeadNow() {
+    if (!editable() || state.draft.lead) return;
+    const lead = addLead(state.draft);
+    state.selection = { type: 'node', id: lead.agent_id };
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say('Added a new Lead. Use "Load template" to start its prompt.');
+  }
+
+  function savedMessage(files) {
+    const trashed = files.filter(file => file.trash).map(file => file.file);
+    const kept = files.filter(file => file.kept).map(file => `${file.file} (${file.kept})`);
+    return ['Saved. The Lead, its sub-agents and the pipeline are in the squad folder.',
+      trashed.length ? `Moved to library/.trash: ${trashed.join(', ')}.` : '',
+      kept.length ? `Kept: ${kept.join('; ')}.` : ''].filter(Boolean).join(' ');
+  }
+
+  async function save() {
+    if (starterShowing()) starter.flush();  // the window's last edits are part of the squad
+    const draft = state.draft;
+    const { errors } = checkDraft(draft);
+    if (errors.length) { say('Fix the problems listed under the canvas first.', 'danger'); return false; }
+    state.busy = true;
+    renderToolbar();
+    say('Saving…');
+    // A draft save still on its way must not land after the save has removed the draft.
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    if (draftInFlight) await draftInFlight;
+    try {
+      const detail = await Api.saveSquadFolder(draft.id, savePayload(draft));
+      if (disposed) return false;
+      Object.assign(state, { detail, draft: draftFromDetail(detail), dirty: false, busy: false, restored: null });
+      const keep = state.selection;
+      state.selection = keep?.type === 'node' && agentById(keep.id) ? keep : null;
+      await loadFolders();
+      renderAll();
+      say(savedMessage(detail.removed_files || []), 'success');
+      return true;
+    } catch (error) {
+      state.busy = false;
+      renderToolbar();
+      say(`Not saved: ${error.message}. Your changes are kept as a draft.`, 'danger');
+      scheduleDraftSave();
+      return false;
+    }
+  }
+
+  async function testRun() {
+    const draft = state.draft;
+    if (state.dirty) {
+      if (!confirm('Save the squad before running it?')) return;
+      if (!(await save())) return;
+    }
+    const query = prompt(`What should ${state.draft.name} work on?`);
+    if (!query || !query.trim()) return;
+    try {
+      const started = await Api.startOrchestrationRun(draft.id, query.trim());
+      say(`Running (${started.trace_id.slice(0, 14)}…). The scratchpad follows it live.`);
+      openSquadScratchpad(started.trace_id, { view: 'context' });
+    } catch (error) {
+      say(`Could not start the run: ${error.message}`, 'danger');
+    }
+  }
+
+  container.addEventListener('click', async event => {
+    const button = event.target.closest('button');
+    if (!button || inspector.contains(button) && button.dataset.act !== 'delete-selected') return;
+    if (button.closest('.sf-tool-dialog')) return;  // the Tool Builder's own buttons
+    const act = button.dataset.act;
+    if (button.dataset.folder) { await selectFolder(button.dataset.folder); return; }
+    if (button.dataset.delete) {
+      const name = button.dataset.name || button.dataset.delete;
+      if (!confirm(`Delete squad "${name}"? Its folder, including its agent files, moves to library/.trash.`)) return;
+      try {
+        if (state.selectedId === button.dataset.delete) {
+          closeStarter();
+          clearTimeout(draftTimer);
+          draftTimer = null;
+          if (draftInFlight) await draftInFlight;
+        }
+        await Api.deleteSquad(button.dataset.delete);
+        if (state.selectedId === button.dataset.delete) {
+          Object.assign(state, { selectedId: null, detail: null, draft: null, dirty: false, selection: null, restored: null });
+        }
+        await loadFolders();
+        renderAll();
+        say(`Deleted "${name}".`);
+      } catch (error) {
+        say(`Could not delete: ${error.message}`, 'danger');
+      }
+      return;
+    }
+    if (act === 'show-new') { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }
+    if (act === 'cancel-new') { newForm.classList.add('hidden'); newForm.reset(); }
+    if (!state.draft) return;
+    if (act === 'discard-draft') { await discardDraft(); return; }
+    if (act === 'convert') {
+      state.draft.convertible = false;
+      state.draft.pattern = 'lead';
+      renderAll();
+      markDirty();
+      say('Switched to the Lead pattern. Give the Lead a Lead prompt, then save.');
+    }
+    if (act === 'add-member' && editable()) {
+      const member = addMember(state.draft);
+      state.selection = { type: 'node', id: member.agent_id };
+      syncAgentList();
+      renderCanvas();
+      renderInspector();
+      markDirty();
+      say('Added a sub-agent. Connect it into the pipeline and give it a prompt.');
+    }
+    if (act === 'connect' && editable()) {
+      state.connectMode = !state.connectMode;
+      state.connectFrom = null;
+      renderToolbar();
+      renderCanvas();
+      say(state.connectMode ? 'Connect: click a step, then the step that may follow it. Press Connect again when done.' : '');
+    }
+    if (act === 'delete-selected') deleteSelected();
+    if (act === 'layout' && editable()) {
+      autoLayout(state.draft, true);
+      renderCanvas();
+      markDirty();
+    }
+    if (act === 'save' && editable()) await save();
+    if (act === 'test-run') await testRun();
+  });
+
+  newForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const data = new FormData(newForm);
+    const errorBox = $('new-error');
+    try {
+      const created = await Api.createSquad(String(data.get('name')).trim(), String(data.get('description')).trim());
+      newForm.classList.add('hidden');
+      newForm.reset();
+      errorBox.textContent = '';
+      await loadFolders();
+      await selectFolder(created.squad.id);
+    } catch (error) {
+      errorBox.textContent = error.message;
+    }
+  });
+
+  mounted = {
+    // Leaving needs a question only when the latest work could not be kept as a draft.
+    atRisk: () => state.dirty && draftSaveFailed,
+    dispose() {
+      if (starterShowing()) starter.flush();  // the window's last edits go into the draft
+      if (draftTimer) saveDraftNow({ keepalive: true });
+      clearTimeout(metaTimer);
+      disposed = true;
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+      starter?.dispose();
+    },
+  };
+
+  renderAll();
+  Promise.all([
+    loadFolders(),
+    Api.getTools().then(data => { state.tools = data.tools || []; }).catch(() => {}),
+    Api.getModels().then(data => {
+      state.models = (data.models || []).filter(model => !/embed/i.test(model));
+      state.defaultModel = data.default || DEFAULT_MODEL_LABEL;
+    }).catch(() => {}),
+  ]).then(() => {
+    if (disposed) return;
+    if (payload?.create) { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }
+    else if (payload?.squadId) selectFolder(payload.squadId);
+  }).catch(error => say(`Could not load squad folders: ${error.message}`, 'danger'));
 }
 
 ```
@@ -32660,6 +35750,16 @@ prompt: |
   Exactly one ```python block and nothing else.
 
 ````
+
+## `library/squads/planner/squad.json`
+```json
+{
+  "name": "Planner",
+  "description": "",
+  "id": "planner"
+}
+
+```
 
 ## `library/squads/rag-squad/rag-presenter.md`
 ```markdown
@@ -34187,6 +37287,896 @@ model_profiles = ModelProfileService()
 
 ```
 
+## `orchestration/LEAD_ORCHESTRATION.md`
+````markdown
+# Lead-driven squad orchestration
+
+**Status:** specification agreed 2026-11-26. **All phases of [section 17](#17-implementation-order)
+are built:**
+
+- squad folders in `library/squads/`, `squad.json`, the one-call save with rollback, trash-based
+  delete and migration;
+- the `LeadPattern` decision loop, so `lead` squads run;
+- the per-call timeouts, cancel at round boundaries, and the `CONTEXT_USAGE` events;
+- the live Context window in the squad scratchpad;
+- the Prompt Starter's Lead templates;
+- the Squad folders builder.
+
+A real Lead run against `qwen2.5-coder:14b` passed end to end on the live server. Other squads still
+run the sequential workflow described in
+[README_orchestration.md](README_orchestration.md#squad-execution).
+
+This document defines a new squad execution pattern, `lead`. The squad's Lead agent decides each
+next step inside a pipeline the user draws. Novous runs the mechanics. The document also covers the
+UI pieces the pattern needs:
+
+- prompt templates;
+- a squad-folder builder;
+- a live view of the context window.
+
+## 1. What changes
+
+Today `SequentialPattern.run_members` ([logic_orchestration.py:2138](logic_orchestration.py#L2138))
+runs the members in a fixed order. `BasePattern._synthesize` then runs the lead once to write the
+answer, so the lead never makes a decision. In the `lead` pattern the work is split like this:
+
+| The Lead decides | Novous does |
+| --- | --- |
+| What work needs to be done | Injects the objective, pipeline position, agent status and results into the Lead's context |
+| Which agent to assign | Saves Lead decisions and agent results to the squad scratchpad |
+| What task to give the agent | Starts sub-agents with the Lead's task |
+| Whether more work is needed | Stops and ends sub-agents (limits, timeouts, cancel) |
+| Whether the objective is complete | Tracks task status in a ledger |
+| | Validates every Lead decision against the pipeline |
+| | Repeats the Lead cycle |
+| | Enforces limits and timeouts |
+
+The cycle:
+
+1. Novous injects the context.
+2. The Lead returns **Delegate** or **Finish**.
+3. Novous validates the decision and executes it.
+4. Novous updates the scratchpad and the ledger, and the Lead runs again. After Finish, the Lead
+   writes the final answer instead.
+
+### Decisions this spec records
+
+1. **Each squad has its own pipeline**, drawn and edited in a graphical UI. The Lead prompt and the
+   orchestration work inside it together.
+2. **The pipeline is a graph of allowed moves.** Novous rejects any move the graph does not allow.
+3. **The Lead prompt mentions the sub-agents by role** but never explains how to call them; Novous
+   does the calling.
+4. **Lead decisions are schema-enforced JSON.** Decision turns have no tools.
+5. **Finish is followed by a separate plain-text consolidation turn** that writes the final answer.
+6. **Sub-agents are created together with the Lead, each with its own tools.**
+7. **The squad scratchpad shows the context window live** while a run is going.
+8. **A squad folder is `library/squads/<id>/`** and holds the whole squad.
+9. **The Squad folders page becomes the squad creation UI**, built from the Squads page canvas.
+
+## 2. Concepts
+
+- **Pipeline:** a per-squad directed graph. It has two fixed nodes, `START` and `FINISH`, plus one
+  node per member. A member is a sub-agent or a programmatic step such as `questionnaire`. The Lead
+  is not a node: it sits above the graph and chooses moves in it.
+- **Position:** the last node that completed **successfully**, starting at `START`. **Position
+  advances only on success.** After a failure or timeout it stays where it was, so the same moves,
+  including a retry of the failed agent, remain available.
+- **Allowed moves:** the out-edges of the current position. A move back to an earlier agent is
+  allowed only through an edge drawn for rework.
+- **Cycle:** one Lead decision plus the action Novous executes for it. Cycles are numbered `C1…Cn`.
+- **Task:** one delegation to one agent. Tasks are numbered `T1…Tn` and tracked in the task ledger.
+  Rejected decisions never become tasks.
+
+## 3. Squad folder and `squad.json`
+
+A squad folder holds everything that defines the squad:
+
+```
+library/squads/research/
+  squad.json            identity, lead, members, pipeline, layout
+  research-lead.md      the Lead (Markdown with YAML frontmatter)
+  researcher.yaml       sub-agents (YAML, each with its own tools)
+  analyst.yaml
+  writer.yaml
+```
+
+Runs already load prompts from this folder first, through `squad_library_folder`
+([logic_orchestration.py:3408](logic_orchestration.py#L3408)) under the "nearest copy wins" rule.
+
+```json
+{
+  "version": 1,
+  "id": "research",
+  "name": "Research",
+  "description": "Finds sources, analyses them and writes a short report.",
+  "objective": "Answer research questions with a sourced, structured report.",
+  "pattern": "lead",
+  "lead": "research-lead",
+  "members": ["researcher", "analyst", "writer"],
+  "pipeline": {
+    "nodes": [
+      {"agent": "researcher", "max_calls": 3, "timeout_s": 300},
+      {"agent": "analyst"},
+      {"agent": "writer"}
+    ],
+    "edges": [
+      ["START", "researcher"],
+      ["researcher", "analyst"],
+      ["analyst", "writer"],
+      ["analyst", "researcher"],
+      ["writer", "FINISH"]
+    ],
+    "limits": {"max_cycles": 8},
+    "layout": {
+      "research-lead": {"x": 260, "y": 20},
+      "researcher": {"x": 60, "y": 160},
+      "analyst": {"x": 260, "y": 160},
+      "writer": {"x": 460, "y": 160}
+    }
+  }
+}
+```
+
+- **`squad.json` is the source of truth for the definition, and its registration.** A folder whose
+  `squad.json` has a `pattern` is a squad. `SquadRegistry.list_squads` and `get_squad` read its lead,
+  members and pipeline from the folder, and mark it `"definition": "folder"`.
+  - `library/` is tracked in git, so a fresh clone sees folder squads without any registry file.
+  - The registry file `orchestration/data/orchestration_squads.json` (gitignored) keeps metrics
+    under the same id, plus the older registry-only squads.
+  - Reads merge both sources. Writes go to the raw registry file only, so folder data is never
+    copied into it.
+- **A `squad.json` holding only `name` and `description`** is a folder not yet saved as a squad. If
+  a registry squad has the same id, the file just relabels it.
+- **Built-in squads without a `squad.json`** (`rag-squad`, `code-squad`) keep their registry
+  definitions.
+- **The registry routes folder squads to Squad folders:**
+  - `update_squad` changes only their name and description, writing them to `squad.json`, and
+    refuses lead, member or pattern changes;
+  - `delete_squad` refuses them;
+  - `lead` is refused for registry-only squads, because a Lead squad's pipeline lives in its folder.
+- **Node fields:** `agent` (required), `max_calls` and `timeout_s` (optional; see section 7.2 for
+  defaults).
+- **`limits`** overrides the run defaults in section 7.2.
+- **`layout`** stores canvas positions for the builder. Runs ignore it.
+- **A squad without a pipeline** gets a linear one derived from `members`:
+  `START → m1 → … → mN → FINISH`.
+
+**Pipeline rules,** checked on save (and again at run start):
+
+1. `START` has at least one out-edge.
+2. Every node is reachable from `START`.
+3. `FINISH` is reachable from `START`.
+4. No edge goes into `START` or out of `FINISH`.
+5. Every node is a member of the squad, either a sub-agent or a supported programmatic step.
+6. An agent appears as at most one node.
+7. The Lead is not a node.
+
+## 4. The Lead's system prompt
+
+- **The stored prompt** follows the template in [section 12](#12-prompt-templates). It describes the
+  Lead's role and the squad's agents in plain language. **It does not describe the JSON format.**
+- **Novous appends a runtime block** to the system prompt for each call, the same way
+  `run_agent_turn` already appends its "Squad run constraint"
+  ([logic_orchestration.py:1749](logic_orchestration.py#L1749)). The format instructions therefore
+  always match the schema Novous enforces.
+
+**Decision protocol**, appended to every decision turn:
+
+```
+## Decision protocol (added by Novous)
+Each turn Novous gives you the squad's current state. Reply with one JSON object only.
+1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
+2. Choose "action":
+   - "delegate": give one allowed agent its next task. Set "agent" to an agent listed under Allowed next,
+     write the instruction in "task", describe the result you need in "expected_output", and set "outcome" to "none".
+   - "finish": stop the squad. Set "agent" to "none". Set "outcome" to "complete" only when Finish is allowed
+     and the results meet the objective. Set it to "blocked" when the objective cannot be met with the
+     available agents or limits.
+3. Use "note" for anything you want to remember next turn; otherwise leave it empty.
+Never claim work was done that no result shows.
+```
+
+**Consolidation**, appended to the final turn (see [section 9](#9-consolidation-turn)):
+
+```
+## Consolidation (added by Novous)
+The squad has finished (outcome: {complete | blocked | limit_reached}). Write the final answer for the user
+from the task results below, in clear Markdown. Base every statement on those results. If the outcome is not
+"complete", say plainly what is missing and why. Do not output JSON.
+```
+
+## 5. Cycle context
+
+**The Lead is stateless between cycles.** Every decision call sends the system prompt plus **one
+fresh user message** carrying the whole state. Context stays bounded, and the scratchpad is the
+squad's memory. The message has these sections, in this order:
+
+| # | Section | Content | Cap |
+| --- | --- | --- | --- |
+| 1 | Objective | The user's request | 2,000 chars |
+| 2 | Pipeline position | Last completed step; allowed next agents with one-line roles; whether Finish (complete) is allowed here. Finish (blocked) is always allowed | — |
+| 3 | Squad agents | Table: agent, role, tools, calls used / max, last status. This is the authoritative roster | — |
+| 4 | Task ledger | `T#`, agent, status, one-line task summary | — |
+| 5 | Latest result | The most recent result, full text | 3,000 chars |
+| 6 | Earlier results | Digest of the other results, newest first | ~400 chars each, 4,000 total |
+| 7 | Lead notes | The Lead's own `note` fields from earlier cycles | 1,500 chars |
+| 8 | Limits | Cycle n of max; elapsed time / run timeout | — |
+
+Rendered example, cycle 3 of a research run:
+
+```
+# Objective
+Compare the energy use of three common home heating systems.
+
+# Pipeline position
+Last completed step: analyst (T2)
+Allowed next:
+- writer: writes the final report from the analysis
+- researcher: gathers sources (rework)
+Finish (complete): not allowed from here. Finish (blocked): allowed.
+
+# Squad agents
+| agent      | role                       | tools                   | calls | last status |
+| researcher | gathers sources            | search_knowledge_branch | 1/3   | done        |
+| analyst    | compares and checks claims | (none)                  | 1/3   | done        |
+| writer     | writes the final report    | write_file              | 0/3   | -           |
+
+# Task ledger
+T1 researcher - done - Find recent sources on heat pumps, gas boilers and electric resistance heating
+T2 analyst    - done - Compare efficiency figures from T1's sources
+
+# Latest result (T2, analyst)
+Heat pumps: seasonal COP 2.5-4 in the sources ... gas boilers 85-95% ... resistance heating 100% ...
+Gap: no source gives running costs for the same climate.
+
+# Earlier results
+T1 researcher: Found 6 sources: two government efficiency guides, one manufacturer study ...
+
+# Lead notes
+Cost data may be missing; check before writing.
+
+# Limits
+Cycle 3 of 8 · 4 min of 30 min
+```
+
+## 6. Lead decision format
+
+Novous passes this JSON schema in Ollama's `format` parameter. `serialized_ollama_chat` passes kwargs
+straight through ([../core_engine/logic_core_engine.py:72](../core_engine/logic_core_engine.py#L72)),
+and the installed `ollama` client (0.6.2) accepts a schema. `requirements.txt` should require
+`ollama>=0.4`. **The schema is rebuilt every cycle**, so the `agent` enum lists only the allowed next
+agents:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "assessment": {"type": "string"},
+    "action": {"type": "string", "enum": ["delegate", "finish"]},
+    "agent": {"type": "string", "enum": ["writer", "researcher", "none"]},
+    "task": {"type": "string"},
+    "expected_output": {"type": "string"},
+    "outcome": {"type": "string", "enum": ["none", "complete", "blocked"]},
+    "note": {"type": "string"}
+  },
+  "required": ["assessment", "action", "agent", "task", "expected_output", "outcome", "note"]
+}
+```
+
+| Field | Delegate | Finish | Rules |
+| --- | --- | --- | --- |
+| `assessment` | required | required | First field, so the model reviews before choosing. Up to 600 chars; longer is truncated |
+| `action` | `"delegate"` | `"finish"` | — |
+| `agent` | an allowed next agent | `"none"` | — |
+| `task` | required | `""` | Up to 2,000 chars |
+| `expected_output` | recommended | `""` | Up to 1,000 chars |
+| `outcome` | `"none"` | `"complete"` or `"blocked"` | `complete` needs an edge to `FINISH` from the position |
+| `note` | optional | optional | Saved as a Lead note; up to 500 chars |
+
+- **The schema is flat and every field is required.** Grammar-constrained decoding is most reliable
+  that way. Unused fields take `""` or `"none"`.
+- **The enum blocks most illegal agent choices at generation time.** Novous still validates every
+  decision ([section 7.1](#71-decision-validation)), because a backend may ignore `format`.
+
+**Delegate:**
+
+```json
+{
+  "assessment": "The analysis compares efficiency but has no running costs for one climate, which the objective needs.",
+  "action": "delegate",
+  "agent": "researcher",
+  "task": "Find running-cost figures for heat pumps, gas boilers and electric resistance heating for one temperate climate. Use sources from the last five years.",
+  "expected_output": "A table of annual running cost per system with the source for each figure.",
+  "outcome": "none",
+  "note": "After costs arrive, send everything to the analyst, then the writer."
+}
+```
+
+**Finish (complete),** allowed only where the pipeline has an edge to `FINISH`:
+
+```json
+{
+  "assessment": "The writer's report covers efficiency and cost for all three systems with sources.",
+  "action": "finish",
+  "agent": "none",
+  "task": "",
+  "expected_output": "",
+  "outcome": "complete",
+  "note": ""
+}
+```
+
+**Finish (blocked)** is always allowed, and is the honest exit:
+
+```json
+{
+  "assessment": "No agent can reach cost data: the researcher found none in two attempts and has one call left that would repeat the same search.",
+  "action": "finish",
+  "agent": "none",
+  "task": "",
+  "expected_output": "",
+  "outcome": "blocked",
+  "note": ""
+}
+```
+
+## 7. Novous controls
+
+| # | Control | Rule | Builds on |
+| --- | --- | --- | --- |
+| 1 | Inject scratchpad into the Lead context | Build the [section 5](#5-cycle-context) message from the run's squad scratchpad every cycle | `squad_scratchpad.get` ([../scratchpadMemory/logic_scratchpadMemory.py:499](../scratchpadMemory/logic_scratchpadMemory.py#L499)) |
+| 2 | Save Lead updates and agent results | Novous posts every entry itself ([section 11](#11-squad-scratchpad-entries)). The member's reply is the authoritative result, so members no longer need to write their own. Entries they do write are kept as extra notes | `squad_scratchpad.post` |
+| 3 | Start sub-agents | Build the member prompt ([section 8](#8-member-prompt)) and run one turn. Programmatic nodes dispatch through `PROGRAMMATIC_SQUAD_STEPS` | `subagent_runner.run_agent_turn`, which already strips `call_subagent` in squad runs |
+| 4 | Stop / end sub-agents | Turns are bounded by `max_tool_rounds` (default 6). Each member turn gets a deadline: the node's `timeout_s`, capped by the run deadline. `Agent.think` checks `should_stop` (cancel) and the deadline before every model call, and passes the remaining time to that call as a `timeout`, so one slow call cannot outlast it. Cancel (`POST /runs/{trace_id}/cancel`) works for Lead runs. The task is marked `timed_out` or `cancelled` (`AgentTurnStopped`), and any partial reply is kept as a `note` | `Agent._guarded_chat` and `serialized_ollama_chat(timeout=...)` in [../core_engine/logic_core_engine.py](../core_engine/logic_core_engine.py) |
+| 5 | Track task status | Task ledger ([section 7.3](#73-task-ledger)) | Saved in the run result |
+| 6 | Validate Lead decisions | [Section 7.1](#71-decision-validation) | — |
+| 7 | Repeat the Lead cycle | After every task, whatever its status, refresh the context and run the next decision | — |
+| 8 | Enforce limits and timeouts | [Section 7.2](#72-limits) | — |
+
+### 7.1 Decision validation
+
+Novous runs these checks in order and stops at the first failure:
+
+1. The reply parses as one JSON object containing every field.
+2. `action`, `agent` and `outcome` hold legal enum values, and the field combination matches the
+   table in [section 6](#6-lead-decision-format).
+3. **Delegate:**
+   - `agent` is an allowed move from the current position;
+   - `task` is non-empty and at most 2,000 characters;
+   - the agent has not reached its `max_calls`.
+4. **Finish (complete):** the current position has an edge to `FINISH`.
+5. **No progress:** reject a delegation whose agent and normalized task text match a task already
+   `done`. Normalizing means lower-casing and collapsing whitespace.
+
+**On rejection,** Novous records a `decision` entry marked rejected. It then sends the Lead a
+follow-up message in the same cycle:
+
+```
+Your decision was rejected: "writer" is not an allowed next step after "researcher".
+Allowed next: analyst. Finish (complete) is not allowed here; finish (blocked) is.
+Reply again with one corrected JSON object.
+```
+
+Each cycle allows at most `max_invalid_retries` corrections (default 2). If the Lead is still
+invalid, the run ends with status `error` and reason `lead_invalid_decisions`.
+
+### 7.2 Limits
+
+| Limit | Default | Where to override | When reached |
+| --- | --- | --- | --- |
+| `max_cycles` | 8 | `pipeline.limits` | Forced consolidation, reason `limit_reached` |
+| `max_calls` per node | 3 | node | Agent drops out of the allowed moves |
+| `max_invalid_retries` per cycle | 2 | `pipeline.limits` | Run ends `error` |
+| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle |
+| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision; recorded as `C# decision rejected` with `{"timed_out": true}` |
+| Run timeout | 1,800 s | `pipeline.limits` (`run_timeout_s`) | Forced consolidation, reason `limit_reached` |
+| Context caps | [Section 5](#5-cycle-context) | — | Text truncated, with a `[truncated]` marker |
+
+Forced consolidation runs the [section 9](#9-consolidation-turn) turn with outcome `limit_reached`,
+so the user always gets an answer that says what is missing.
+
+### 7.3 Task ledger
+
+```json
+{
+  "id": "T3", "cycle": 3, "agent": "researcher",
+  "task": "Find running-cost figures ...", "expected_output": "A table ...",
+  "status": "done", "started_at": "2026-11-26T10:04:11Z", "ended_at": "2026-11-26T10:05:02Z",
+  "result_entry_id": "a1b2c3d4e5f6", "error": ""
+}
+```
+
+Statuses: `running` → `done` | `failed` | `timed_out` | `cancelled`.
+
+## 8. Member prompt
+
+Novous builds this prompt for each task. The existing "Squad run constraint" is still appended to the
+member's system prompt, and `call_subagent` is still removed from its tools.
+
+```
+Squad objective:
+{objective}
+
+Your task (T4, assigned by the Lead):
+{task}
+
+Expected output:
+{expected_output, or "Not specified; return what the task asks for."}
+
+Input from the previous step (T3, researcher):
+{latest successful result, up to 3,000 chars; left out before any task has succeeded}
+
+Squad notepad:
+{only for a member that has read_squad_scratchpad or write_squad_scratchpad; see below}
+
+Instructions:
+Work only on this task. Reply with your result; Novous saves it for the Lead.
+```
+
+`rag-retriever` is the exception: it receives the task text alone, as its search query.
+
+**Squad notepad section** (`LeadPattern.notepad_section`). A member given the squad notepad tools gets
+this section, so its prompt never has to explain them:
+- **It always starts with:** "Novous saves your reply for the Lead; you do not need to write it."
+- **With `read_squad_scratchpad`:** the section lists the entries the member can read, with the exact
+  `agent` and `title` to pass, for example `- agent "researcher", title "T1 result (done)"`.
+  - These are the earlier task results and any notes members wrote, up to 12, oldest first.
+  - Before any exist, it says "Nothing is in the squad notepad for you to read yet."
+- **With `write_squad_scratchpad`:** one line says to use it, with the member's own agent id, only for
+  extra notes that later steps can read.
+
+A member with neither tool gets no section.
+
+If the member fails or returns an empty reply, the task is `failed`. The error is recorded in the
+ledger and in a `result` entry, and the next Lead cycle sees it.
+
+## 9. Consolidation turn
+
+After a Finish decision, or a forced finish when a limit is reached, Novous runs one more Lead turn:
+
+- **plain text, no `format`, no tools;**
+- the system prompt carries the Consolidation block from [section 4](#4-the-leads-system-prompt);
+- the user message holds the objective, the outcome, the task ledger and each result. Results are
+  capped at 3,000 characters each and 12,000 in total, newest first when trimming.
+
+The reply is the run's `final_answer`. It is also posted as a `summary` entry titled
+`Final answer`.
+
+The consolidation call may use whatever is left of the run timeout, and at least 120 s. If it still
+times out, the final answer says so and lists the recorded results, and the run ends `incomplete`.
+
+## 10. Run lifecycle and statuses
+
+1. `squad_scratchpad.begin`, then the `RUN_STARTED` event, with `pattern: "lead"`.
+2. Repeat the cycle: post a `context` entry, run the decision call, validate (retrying if needed),
+   post the `decision` entry. Then either:
+   - **delegate:** post a `task` entry, run the member, post the `result` entry, update the ledger
+     and the position; or
+   - **finish:** leave the loop.
+3. The consolidation turn.
+4. `_finish`: record metrics, save the result **before** `RUN_COMPLETE` (as today), then
+   `squad_scratchpad.finish`.
+
+| Run status | Meaning |
+| --- | --- |
+| `success` | The Lead finished with `complete` |
+| `incomplete` | The Lead finished `blocked`, or a limit was reached. The answer says what is missing. Squad health counts it as a completed run, not a failure |
+| `error` | Repeated invalid decisions, or an infrastructure failure |
+| `cancelled` | Cancelled by the user |
+
+- **`execution_trace` phases:** `LEAD_DECISION`, `DECISION_REJECTED`, `SUBAGENT_EXECUTION`,
+  `CONSOLIDATION`.
+- **`result_payload`:** `{"ledger": [...], "position": "<node>", "outcome": "complete|blocked|limit_reached", "cycles": n}`.
+
+## 11. Squad scratchpad entries
+
+`SquadScratchpadService.KINDS` gains the squad-only kinds `context`, `decision`, `task` and `result`.
+The coding scratchpad kinds are unchanged.
+
+| Kind | Author | Title | Content |
+| --- | --- | --- | --- |
+| `context` | lead or member id | `C3 lead context` / `T4 member context` | JSON, see [section 14](#14-live-context-window-in-the-squad-scratchpad) |
+| `decision` | lead id | `C3 decision` / `C3 decision rejected` | `{"cycle", "attempt", "decision", "valid", "error", "measured_prompt_tokens"}` |
+| `task` | `orchestrator` | `T4 task → writer` | Task and expected output |
+| `result` | member id | `T4 result (done)` / `T4 result (failed)` | The member's reply, or the error |
+| `summary` | lead id | `Final answer` | The consolidation reply |
+| `note` | anyone | free | As today |
+
+Entries stay immutable. For Lead calls, the measured prompt tokens arrive in the `decision` entry
+that follows the call (`measured_prompt_tokens`), and the viewer merges them with the call's
+`context` entry. For members, measured usage arrives through the `AGENT_USAGE` telemetry event, which
+fills the agent meters, and through `CONTEXT_USAGE` after each tool round.
+
+## 12. Prompt templates
+
+There are two template files, both offered as Prompt Starter options next to "Default (Novous Generic
+Prompt)". They are served as new keys from `/api/squad-development/prompt-starter/defaults`
+([../squad_developement/interface_agent_studio.py:91](../squad_developement/interface_agent_studio.py#L91)).
+The Prompt Starter is shared, so the templates also appear in the editor and Prompt Creation.
+
+| Option | File |
+| --- | --- |
+| Lead (Novous Generic Lead Prompt) | [../squad_developement/lead_prompt.md](../squad_developement/lead_prompt.md) |
+| Lead squad sub-agent | [../squad_developement/lead_subagent_prompt.md](../squad_developement/lead_subagent_prompt.md) |
+
+**Lead template:**
+
+- **Fixed sections:** Role, Purpose, Boundaries, Communication.
+- **Generated sections:** Responsibilities and Execution Instructions.
+- **`[SQUAD AGENTS]` is filled automatically** from the squad's members, one line per agent, for
+  example `- **Researcher** (researcher): gathers sources. Tools: search_knowledge_branch.` It
+  mentions each agent and never says how to call it. It is refreshed whenever members change.
+- **Chain-fill for the generated sections** runs through the existing chain-fill
+  (`startChainFill`, `Api.generateStarterText`). The squad objective, the roster and the pipeline
+  order are passed as context. While the Lead template is active, these instructions replace the
+  generic entries in `STARTER_VARIABLE_PREPROMPTS`
+  ([../frontend/static/js/prompt_starter.js:30](../frontend/static/js/prompt_starter.js#L30)):
+  - `RESPONSIBILITIES`: "Write the Responsibilities section for a squad Lead: a bullet list of 3-6
+    duties for coordinating the agents below toward the objective. Do not mention tools, function
+    calls or how agents are invoked."
+  - `EXECUTION INSTRUCTIONS`: "Write the Execution Instructions section for a squad Lead: a short
+    numbered list describing how the Lead reviews each agent's result, chooses the next agent the
+    pipeline allows or decides the objective is met, and when to stop because it cannot be met. Do
+    not mention tools, JSON or how agents are invoked."
+- **The Lead has no tools** (`tools: []`), because decision and consolidation turns run without
+  them.
+
+**Sub-agent template for Lead squads:**
+
+- **Sections:** [ROLE], [PURPOSE], [INSTRUCTIONS], [OUTPUT FORMAT], and fixed Boundaries.
+- **Tool instructions** for each selected tool are appended as `## Tool: <name>` sections by
+  `agent_design.tool_instructions`
+  ([../squad_developement/agent_design.py:221](../squad_developement/agent_design.py#L221)).
+- **It tells the agent to return its result as its reply.** Unlike today's default sub-agent body,
+  it does not ask for `write_squad_scratchpad`.
+- **`SUBAGENT_DEFAULT_TOOLS` are not added** to Lead-squad sub-agents.
+
+All placeholders match the Prompt Starter's variable pattern
+([../frontend/static/js/prompt_starter.js:6](../frontend/static/js/prompt_starter.js#L6)).
+
+## 13. Squad folders builder
+
+The Squad folders page ([../frontend/static/js/views/workspace_view.js](../frontend/static/js/views/workspace_view.js))
+becomes the squad creation UI. The Squads page's "+ New squad", which today opens the 5-step
+`builder_steps.js`, routes here.
+
+```
+┌ Folders ───┬ Pipeline canvas ──────────────────┬ Inspector ─────────┐
+│ ▸ research │        [ ★ Lead ]                 │ analyst            │
+│   planner  │ START→[researcher]→[analyst]      │ Role / Model       │
+│   rag-squad│            ▲   rework  │          │ Tools [+] (picker) │
+│ + New squad│            └──────────┘           │ Prompt (starter)   │
+│            │            [writer]→FINISH        │ [AI fill]          │
+│            │ [+ Sub-agent] [Connect] [Save]    │                    │
+└────────────┴───────────────────────────────────┴────────────────────┘
+```
+
+**Panel sizes:** the page uses the whole window. The bars between the three panels set their widths.
+- **How to move a bar:** drag it, or focus it and use the arrow keys (Shift for bigger steps; Home and End
+  for the limits). Double-click resets it.
+- **Limits:** the squad list is 160 px to 40% of the width, the inspector 240 px to 60%, and the canvas
+  keeps at least 360 px.
+- **Memory:** the widths are remembered in the browser (`novous.squadBuilder.panels`).
+- **Narrow windows:** below 1200 px the panels stack and the bars are hidden.
+
+**Folders (left):** every `library/squads/*` folder, with name, pattern badge and health.
+
+- Built-in folders open too.
+- `code-squad`'s pipeline is read-only, because it runs its own plan/build/test/fix pipeline.
+- A sequential squad such as `rag-squad` offers **Switch to Lead pattern**, which derives a linear
+  pipeline.
+
+**Canvas (centre):** an SVG grown from the node rendering in
+[../frontend/static/js/squads/architect_canvas.js](../frontend/static/js/squads/architect_canvas.js),
+with the Lead pinned on top and the `START` / `FINISH` terminals.
+
+- **+ Sub-agent** adds a node below the pipeline, not connected yet.
+- **Connecting steps:** there are three ways:
+  - drag from a step's **● handle**, on the right edge of START and of each sub-agent, onto the step
+    that may follow it;
+  - click the handle, then click the next step;
+  - use **Connect** mode: click the source, then the target, which also works from the keyboard.
+
+  Back-edges for rework are allowed and are drawn as dashed arcs below the steps they skip back over.
+- **Dropping a sub-agent that is not connected yet onto an arrow** puts it there: A → B becomes
+  A → agent → B. The arrow is highlighted while the agent is over it.
+- **Step numbers:** each connected sub-agent shows its place in the order of execution.
+- **Deleting:** selecting an edge allows deleting it. The selected Lead or sub-agent shows a **×**, which
+  deletes it like the inspector's Delete button.
+  - Deleting a sub-agent joins the steps before it to the steps after it.
+  - Deleting the Lead leaves a dashed **+ Add Lead** placeholder, which creates a new, empty Lead.
+    Save is blocked until the squad has a Lead.
+- Dragging a node moves it, and positions are saved in `layout`.
+- Breaking a pipeline rule from [section 3](#3-squad-folder-and-squadjson) shows inline on the canvas
+  and blocks Save.
+
+**Order of execution (under the canvas):** the pipeline as a numbered line: START → 1 → 2 → … → FINISH.
+
+- **How steps are numbered:** steps are ordered by their distance from START; ties go by their place
+  on the canvas.
+- **Reordering:** drag a step, or use its ‹ › buttons. Steps not connected yet are listed separately,
+  and **+** adds one as the last step.
+- **What a reorder does to the edges:** the pipeline becomes the straight line in the new order, and
+  the steps are lined up on the canvas. Rework edges that still point back are kept; the other edges
+  are replaced.
+- **Branching pipelines:** when the pipeline branches or skips steps, the strip says so, because a
+  reorder makes it a straight line.
+- The model lives in [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js):
+  `executionOrder`, `applyOrder`, `placeInOrder`, `takeOut`, `insertIntoEdge`.
+
+**Inspector (right):** for the selected node:
+
+- **Every node:** name, id (generated from the name) and a one-line role, plus a **Delete** button.
+  Deleting a saved agent asks first, and says what happens to its file (see step 5 of the save).
+- **Sub-agents:** an **Order of execution** choice, "Step n of m", moves the agent in the order.
+  "Not in the pipeline" takes it out and joins its neighbours, while keeping it in the squad.
+- **Sub-agents also get:** a model, and **tools, chosen with the existing categorized tool picker.**
+  - Every category is offered (Memory & scratchpads, with the squad notepad tools; Files &
+    workspace; Agents & handoffs; Knowledge & research; Code & editor; User interaction & utilities;
+    MCP), except `call_subagent`, which squad agents cannot use.
+  - **New tool…** in the Tools header opens the Tool Builder's wizard (`renderToolWizard`) in a
+    dialog titled "New tool for <agent>". When the tool is promoted, it is added to that agent
+    (unsaved agents too) and to the Prompt Starter window. The wizard's last step then shows "Done —
+    attached to <agent>" (its `finishLabel` and `onFinish` options). A wizard closed part-way keeps its
+    own draft under the Tool Builder's "Unpromoted drafts".
+- **The prompt** is a text area in the inspector, with three buttons:
+  - **Load template** fills the Lead or sub-agent template with the squad's own values: names,
+    objective and the `[SQUAD AGENTS]` list.
+  - **Open in Prompt Starter** opens the full Prompt Starter in **draft mode**, described below.
+  - **Update agent list** (Lead only) rewrites the "## Squad Agents" section.
+
+  **Clicking the Lead or a sub-agent on the canvas** also opens the Prompt Starter. It opens in its
+  own browser window, the pop-out:
+  `starter.open({ popout: true, draft: { template, text, values, meta, onChange, onSave, onNewTool, onClose } })`.
+  - **What it loads:** the agent's current prompt, or the template filled with the agent's name when
+    the agent has no prompt yet.
+  - **Frontmatter:** the agent's name, role and tools appear as frontmatter at the top
+    (`withDraftFrontmatter` in [../frontend/static/js/starter_draft.js](../frontend/static/js/starter_draft.js)).
+    So **+ Add tools**, the tool picker, its **New tool…** button and the generated "## Available Tools"
+    section work for sub-agents too. Ticks in the inspector update that frontmatter.
+  - **Edits come back by themselves:** about 0.7 s after typing stops, the starter splits the text
+    (`splitDraftDefinition`) and passes back the body, name, role and tools. The builder applies only
+    what changed in the window, to the agent with that id, so it still works after a save.
+  - **Flushing:** before switching agents, closing the window, reloading the page or saving, the last
+    edits are passed back too. Nothing asks to discard anything.
+  - **While the window shows an agent**, the inspector's prompt text area is read-only, with **Show
+    window** and **Edit here instead**.
+  - **Text in the "## Available Tools" section** is generated from the selected tools. Text typed into
+    that section does not stay: the starter and the save both rewrite it.
+  - **Save squad** (in the window, where Use in squad was) saves the whole squad. When the squad is not
+    complete yet, it says "Kept as a draft; the squad can't be saved yet: <first problem>".
+  - **One window:** clicking another agent switches the same window to it.
+  - **Closing:** closing the window just closes it. Reloading or leaving the page closes it too.
+  - **Blocked pop-ups:** when the browser blocks pop-ups, the dialog opens over the builder instead,
+    and the status line says so.
+  - **Switching it off:** the toolbar's **Prompt Starter on click** box turns this off, so a click only
+    selects. The setting is remembered in the browser.
+
+  **Unsaved work is kept as a draft.** A moment after each change, the builder writes the whole draft
+  to `library/squads/<id>/.builder-draft.json`, which is gitignored.
+  - **Routes:** `PUT` and `DELETE /api/squads/{id}/draft`.
+  - **Toolbar:** it shows "Unsaved · draft kept HH:MM".
+  - **Reopening the squad** (even after a reload or a restart) restores the draft, with a banner and
+    **Discard draft**. The banner also says when the saved squad has changed since the draft was made:
+    `version`, a hash of `squad.json`, no longer matches.
+  - **A successful save** deletes the draft.
+  - **Leaving:** switching squads or leaving the page asks nothing, unless the draft itself could not
+    be saved.
+- **The Lead's agent list stays current.** It is rewritten whenever a member is added, removed,
+  renamed, or has its role or tools changed.
+- **The Lead and its sub-agents are created together.** All nodes stay in the draft until **Save
+  squad**.
+
+**Test run** starts a run and opens the live squad scratchpad
+([section 14](#14-live-context-window-in-the-squad-scratchpad)).
+
+**Backend:** the squad folders API in [../squads/logic_squad_folders.py](../squads/logic_squad_folders.py)
+moves its root from `workspace/squads` to `library/squads`.
+
+| Method | Path | Behaviour |
+| --- | --- | --- |
+| GET | `/api/squads` | List folders: `id`, `name`, `description`, `pattern`, `lead`, member count, `builtin`, `registered` |
+| GET | `/api/squads/{id}` | `squad.json`, plus each node from `squad_architect.describe_agent` and its prompt |
+| POST | `/api/squads/create` | Same request as today; creates the folder and a skeleton `squad.json` |
+| PUT | `/api/squads/{id}` | Saves the whole builder draft in one call (below) |
+| POST | `/api/squads/rename` | Changes `name` only. The folder id stays, so the registry entry and metrics keep their key |
+| POST | `/api/squads/delete` | **Moves** the folder to `library/.trash/<id>-<timestamp>/` instead of deleting it, because the folder holds agent files, then drops any registry entry and metrics. Refused for built-in squads, and while another squad uses an agent stored in the folder. The library scanner skips dot-folders ([../core_engine/logic_library_sources.py:148](../core_engine/logic_library_sources.py#L148)), and `library/.trash/` is in `.gitignore`. Restore a squad by moving its folder back |
+
+**Save (`PUT /api/squads/{id}`, `SquadArchitect.save_folder`):**
+
+1. **Validate everything first** and report every problem at once:
+   - an agent id that already exists outside this folder, or as the other kind (`.md` versus
+     `.yaml`), is refused;
+   - tools must be registered, and `call_subagent` is not allowed;
+   - a new agent needs a prompt;
+   - names and descriptions cannot contain double quotes, backslashes or line breaks, because
+     Markdown frontmatter is read by a line parser that does not unescape;
+   - the pipeline must follow the rules;
+   - `code-squad` cannot be redefined.
+2. Create new agent files and update existing ones:
+   - name, description and model are updated;
+   - the prompt is replaced only when one is sent;
+   - tools go through `agent_library.set_agent_tools`, which also regenerates the
+     "Available Tools" section.
+
+   Each file is read back the way a run loads it, and then the registry catalog check runs.
+3. **Write `squad.json` last.** Its `pattern: "lead"` is what makes the squad appear in squad lists,
+   and nothing is written to the registry file.
+4. **On any failure,** restore every changed file byte for byte, delete the files this call
+   created, and remove the folder if this call created it.
+5. **Deleted agents:** this step runs after `squad.json` is saved. It covers agents that the saved
+   definition had, as Lead or member, and that this save leaves out.
+   - Their files in this squad folder move to `library/.trash/<squad>-<agent>-<timestamp>.<ext>`.
+   - A file is kept when the squad is built in, or when another squad still uses the agent. Files
+     outside the squad folder are never touched.
+   - The response lists each file under `removed_files`, with either `trash` or `kept` and the
+     reason, and the builder repeats that in its status line.
+   - Until the save, a deleted agent's id is not offered to new agents.
+
+**Migration:** on first start, `workspace/squads/<x>/squad.json` moves to
+`library/squads/<x>/squad.json` when the target does not exist yet. Today that is just `planner`.
+This follows the existing `migrate_legacy` pattern.
+
+## 14. Live context window in the squad scratchpad
+
+The squad scratchpad dialog ([../frontend/static/js/squad_scratchpad.js](../frontend/static/js/squad_scratchpad.js))
+gains a **Context window** view. It lets the person watch the orchestration work while it runs.
+
+### What it shows
+
+- **Each Lead cycle:** the injected context. That is the system prompt, collapsed by default, and the
+  [section 5](#5-cycle-context) message, section by section.
+- **The Lead's decision** as a card: action, agent, task and assessment. Rejected decisions appear
+  in red with the validation error.
+- **Each member task:** the prompt Novous built for it.
+- **A gauge per model call:** system, context, tool schemas, reply reserve and free space, out of
+  `num_ctx`.
+  - The estimate comes from `context_window.estimate_tokens` and `window_status`
+    ([../core_engine/logic_context_window.py:27](../core_engine/logic_context_window.py#L27)).
+  - Once the call returns, the measured `prompt_eval_count` replaces the estimate.
+  - It uses the same thresholds as chat: warn at 80%, critical at 95%.
+- **What changed:** each cycle-context section is tagged changed or unchanged since the previous
+  cycle. Changed sections are expanded and highlighted, for example a new ledger row, a new latest
+  result or a moved position. Unchanged sections collapse.
+- **Members with tools:** the gauge grows live from `CONTEXT_USAGE` events, and tool calls appear
+  from the existing `TOOL_CALL_START` / `TOOL_CALL_END` events.
+
+### Storage
+
+Before every model call, Novous posts a `context` entry:
+
+```json
+{
+  "cycle": 3, "task_id": "", "agent": "research-lead", "model": "qwen2.5-coder:14b",
+  "num_ctx": 8192, "estimated_tokens": 2310, "percent": 28.2,
+  "segments": {"system": 640, "context": 1420, "tools": 0, "reply_reserve": 250, "free": 5882},
+  "system_prompt": "You are Research Lead. ... ## Decision protocol (added by Novous) ...",
+  "sections": [
+    {"name": "Objective", "text": "...", "tokens": 22, "changed": false},
+    {"name": "Pipeline position", "text": "...", "tokens": 70, "changed": true}
+  ]
+}
+```
+
+The [section 5](#5-cycle-context) caps keep each entry under the scratchpad's 20,000-character entry
+limit. Anything longer is truncated and flagged.
+
+### Live delivery
+
+- **Subscribe:** while the run's status is `running`, the viewer subscribes to the run's existing
+  SSE stream, `/api/orchestration/stream/{trace_id}`.
+- **Fetch new entries:** on each `SCRATCHPAD_ENTRY` event it fetches only the new entries. That uses
+  a new `after_version` query parameter on `GET /api/agent-memory/squad-scratchpads/{run_id}`
+  ([../scratchpadMemory/interface_scratchpadMemory.py:78](../scratchpadMemory/interface_scratchpadMemory.py#L78)).
+- **Controls:** a **Live** badge and a follow toggle that auto-scrolls to the newest call. The
+  subscription stops at `RUN_COMPLETE`.
+- **Prompt text never crosses telemetry.** The stream carries ids and counts only, and the text comes
+  from the local scratchpad.
+
+### Layout
+
+- **The dialog fills the whole browser window.** Only the entries, or the call's details, scroll.
+- **Left:** a timeline (`C1 lead → T1 researcher → C2 lead → …`) with status chips.
+- **Right:** the selected call's gauge, section cards and decision card.
+- **Type filter:** gains `context`, `decision`, `task` and `result`.
+- **Opens automatically,** already following the new run, from the builder's Test run, Squad
+  Development's Run button and the Runs page.
+
+## 15. Telemetry
+
+New event types are added to `_EVENT_DATA_KEYS` ([logic_orchestration.py:117](logic_orchestration.py#L117)).
+**They carry ids and counts only, never prompt, task or result text**, matching the existing policy
+for generic squads.
+
+| Event | Data keys |
+| --- | --- |
+| `LEAD_DECISION` | `cycle`, `action`, `agent_id`, `status` (`success` / `rejected`) |
+| `TASK_STATUS` | `task_id`, `agent_id`, `status`, `cycle` |
+| `SCRATCHPAD_ENTRY` | `entry_id`, `kind`, `author`, `version` |
+| `CONTEXT_USAGE` | `agent_id`, `task_id`, `round`, `estimated_tokens`, `num_ctx`, `percent` |
+
+New `_SAFE_STATUSES` values: `rejected`, `done`, `failed`, `timed_out`, `incomplete`. The `pattern`
+field of `RUN_STARTED` also accepts `lead`.
+
+## 16. Deferred
+
+- **Parallel delegation.** It is moot on local Ollama today, because chat and embedding share one
+  `MODEL_INFERENCE_LOCK`.
+- **A Lead-selected `inputs: [T#]` list** choosing which earlier results a member receives.
+- **The same agent at two pipeline positions.**
+- **Hard-killing a running model call.** v1 stops at round boundaries.
+- **Full per-tool-round message capture for members.** v1 shows token growth and tool-call events.
+- **Retiring `builder_steps.js` and the `squad_developement/NNN` rule-flow runner** once the builder
+  covers them.
+
+## 17. Implementation order
+
+1. **Squad folders backend (built).** It covers:
+   - the root move, `squad.json`, the save with rollback, trash-based delete and migration;
+   - `SquadRegistry` reading folder definitions;
+   - the `lead` pattern in `SQUAD_PATTERNS` / `normalize_pattern`, with `ensure_runnable` refusing
+     to start it until phase 2.
+
+   Code: [../squads/logic_squad_folders.py](../squads/logic_squad_folders.py),
+   [../squads/logic_squads.py](../squads/logic_squads.py), and tests in
+   [../tests/test_squad_folders.py](../tests/test_squad_folders.py).
+2. **`LeadPattern(BasePattern)` in `logic_orchestration.py` (built).** It covers:
+   - the context builder, the per-cycle schema (agent enum, plus `action` / `outcome` narrowed when
+     delegating or Finish (complete) is impossible), the validator with retries, the ledger, the
+     loop and consolidation;
+   - scratchpad entries, the `LEAD_DECISION` / `TASK_STATUS` events, and a pipeline check at
+     `start()`;
+   - the cooperative cancel between steps; `max_cycles`, `max_calls` and `run_timeout_s` are
+     enforced.
+
+   `requirements.txt` now requires `ollama>=0.4`. One real decision call against
+   `qwen2.5-coder:14b` returned a schema-valid decision. Tests are in
+   [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
+3. **Turn limits (built).** It covers:
+   - `Agent.should_stop` / `deadline` / `on_round`, checked in `Agent._guarded_chat` before every
+     model call;
+   - `serialized_ollama_chat(timeout=...)`, which bounds the wait for the shared inference lock
+     plus the request, and raises `TimeoutError`;
+   - `run_agent_turn` passing the hooks through;
+   - `lead_timeout_s` on decisions, member `timeout_s` capped by the run deadline, and a
+     consolidation timeout;
+   - `CONTEXT_USAGE` after every Lead call and member round.
+
+   Tests are in [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
+   [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
+4. **Telemetry and scratchpad (built).** It covers:
+   - each squad scratchpad entry carries `seq`, the run version when it was posted;
+   - `GET /api/agent-memory/squad-scratchpads/{run_id}?after_version=N` returns only newer entries;
+   - `SquadScratchpadService.add_listener` lets orchestration emit `SCRATCHPAD_ENTRY` while a run is
+     active.
+5. **The live Context window (built).** It lives in
+   [../frontend/static/js/squad_scratchpad.js](../frontend/static/js/squad_scratchpad.js), with the
+   call-building logic in
+   [../frontend/static/js/squad_context_model.js](../frontend/static/js/squad_context_model.js).
+   It opens automatically for Lead runs started from Runs, Squad Development or the builder's Test
+   run.
+6. **Prompt Starter (built).** It covers:
+   - the `lead` and `lead_subagent` defaults;
+   - `templateKind()`, so the Lead counts as an agent and its sub-agents as sub-agents;
+   - the Lead chain-fill instructions;
+   - draft mode (`open({ draft })`). Edits pass back to the builder by themselves, tools can be
+     added through the frontmatter, and **Save squad** saves from the window.
+7. **The Squad folders builder (built).** It lives in
+   [../frontend/static/js/views/workspace_view.js](../frontend/static/js/views/workspace_view.js),
+   with the draft logic in
+   [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js).
+   The Squads page's "+ New squad" routes here.
+8. **Tests:**
+   - Python: [../tests/test_squad_folders.py](../tests/test_squad_folders.py),
+     [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py),
+     [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
+     [../tests/test_live_scratchpad.py](../tests/test_live_scratchpad.py).
+   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs) and
+     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs). Run them with
+     `node --test tests/<file>.mjs`.
+
+````
+
 ## `orchestration/README_orchestration.md`
 ````markdown
 # Sub-Agent Orchestration
@@ -34306,6 +38296,15 @@ it fails explicitly if no indexed vectors are compatible with the query embeddin
 
 ## Squad execution
 
+A Lead-driven pattern, `lead`, is specified in [LEAD_ORCHESTRATION.md](LEAD_ORCHESTRATION.md). In it, the lead chooses each next agent inside a pipeline the user draws.
+
+- **Built:** Lead squads are defined by `library/squads/<id>/squad.json` and saved through `PUT /api/squads/{id}`.
+- **Built:** `LeadPattern` runs them. Each cycle the lead returns schema-enforced JSON (Delegate or Finish); Novous checks it against the pipeline, runs the member and repeats. A plain-text consolidation turn then writes the answer.
+- **Statuses:** `success` (finished complete), `incomplete` (finished blocked, or a limit was reached), `error`, or `cancelled`.
+- **Limits and cancel:** each Lead decision is bounded by `lead_timeout_s` (120 s); a decision that times out counts as invalid. Each member turn is bounded by its node's `timeout_s` (300 s), capped by the run's `run_timeout_s`, and the task becomes `timed_out`. Cancel stops a member at its next model call.
+- **Creating and watching Lead squads:** build them in the **Squad folders** page (canvas, inspector, one-call save). When a Lead run starts, the squad scratchpad opens on its live **Context window**: what each model call was given, the Lead's decisions and each agent's result.
+- **Registry interaction:** registry updates and deletes of a folder-defined squad are refused (`DELETE /api/orchestration/squads/{id}` returns 409). Change those squads in Squad folders.
+
 Squads use one controlled workflow: the primary lead, ordered sub-agent steps, then lead synthesis.
 Only one orchestration run is active at a time, and Ollama chat and embedding requests share a
 process-wide inference lock. The legacy `fanout` and `router` values are accepted at older API
@@ -34397,7 +38396,7 @@ The response contains a `trace_id` for the live SSE stream. The asynchronous end
 | POST | `/run/start` | Asynchronous run; returns a `trace_id` |
 | GET | `/stream/{trace_id}` | SSE telemetry; resumes from `Last-Event-ID` or `?after=<sequence>` |
 | GET | `/runs/{trace_id}` | Completed run result |
-| POST | `/runs/{trace_id}/cancel` | Stop a running CodeBuilder workflow |
+| POST | `/runs/{trace_id}/cancel` | Stop a running CodeBuilder workflow or Lead run |
 | GET | `/runs/{trace_id}/scratchpad` | Scratchpad snapshot captured for the run |
 | GET | `/runs/{trace_id}/editor-preview` | The run's editor preview |
 | GET | `/runs/{trace_id}/editor-execution` | The run's execution result and diagnostics |
@@ -34494,7 +38493,11 @@ def update_registered_squad(squad_id: str, request: SquadUpdateRequest):
 
 @router.delete("/squads/{squad_id}")
 def delete_registered_squad(squad_id: str):
-    if not squad_registry.delete_squad(squad_id):
+    try:
+        deleted = squad_registry.delete_squad(squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not deleted:
         raise HTTPException(status_code=404, detail="Squad not found.")
     return {"deleted": True, "squad_id": squad_id}
 
@@ -34658,6 +38661,7 @@ from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
     Agent,
+    AgentTurnStopped,
     agent_library,
     apply_model_limits,
     reset_current_session_id,
@@ -34761,6 +38765,14 @@ _EVENT_DATA_KEYS = {
     "AGENT_TOKEN": {"agent_id", "text"},
     "AGENT_DONE": {"agent_id", "step", "text"},
     "STEP_STATUS": {"step", "status", "attempt", "summary"},
+    # Lead-driven squads: ids and counts only, never the assessment, task or result text.
+    "LEAD_DECISION": {"cycle", "action", "agent_id", "status"},
+    "TASK_STATUS": {"task_id", "agent_id", "status", "cycle"},
+    # One per model call of a Lead run (each member tool round, each Lead call): the live gauge.
+    "CONTEXT_USAGE": {"agent_id", "task_id", "round", "estimated_tokens", "num_ctx", "percent"},
+    # A new squad scratchpad entry during a run: the live viewer fetches it by version. The
+    # entry's text stays in the local scratchpad and never crosses the stream.
+    "SCRATCHPAD_ENTRY": {"entry_id", "kind", "author", "version"},
 }
 _EVENT_TYPES = frozenset(_EVENT_DATA_KEYS)
 # Streamed token chunks are delivered to live listeners only; AGENT_DONE carries
@@ -34769,6 +38781,8 @@ _LIVE_ONLY_EVENTS = frozenset({"AGENT_TOKEN"})
 _SAFE_STATUSES = {
     "running", "success", "nothing_found", "error", "no_context_found",
     "healthy", "degraded", "failing", "skipped", "cancelled",
+    # Lead-driven squads: rejected decisions, task outcomes and the incomplete run status.
+    "rejected", "done", "failed", "timed_out", "incomplete",
 }
 _MULTILINE_LIMITS = {
     "text": 20_000,
@@ -34778,10 +38792,17 @@ _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
     "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
+    "cycle", "round", "estimated_tokens", "version",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
 SQUAD_PINNED_TOOLS = ("read_squad_scratchpad", "write_squad_scratchpad")
+# Appended to every squad member's system prompt during a squad run.
+SQUAD_RUN_CONSTRAINT = (
+    "\n\n## Squad run constraint\n"
+    "Do not call or delegate to other agents. The orchestrator controls the "
+    "workflow order; complete only your assigned step using the supplied handoff."
+)
 _TRACE_CONTEXT: ContextVar[tuple[str, str] | None] = ContextVar(
     "orchestration_trace_context", default=None
 )
@@ -34871,8 +38892,17 @@ class TelemetryBus:
             return value if value in _ERROR_KINDS else ""
         if key == "flags":
             return ",".join(_safe_identifier(flag) for flag in value[:12]) if isinstance(value, list) else ""
-        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step"}:
+        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step", "task_id", "entry_id", "author"}:
             return _safe_identifier(value)
+        if key == "kind":
+            return value if value in squad_scratchpad.KINDS else "unknown"
+        if key == "action":
+            return value if value in {"delegate", "finish"} else "unknown"
+        if key == "percent":
+            try:
+                return round(min(1000.0, max(0.0, float(value))), 1)
+            except (TypeError, ValueError):
+                return 0.0
         if key == "path":
             path = _bounded_text(value, 512).replace("\\", "/")
             parts = path.split("/")
@@ -34901,7 +38931,7 @@ class TelemetryBus:
             return str(value or "")[: _MULTILINE_LIMITS[key]]
         if key == "pattern":
             pattern = _bounded_text(value, 40)
-            return pattern if pattern in {"sequential", "fanout", "router"} else "unknown"
+            return pattern if pattern in {"sequential", "fanout", "router", "lead"} else "unknown"
         if key == "direction":
             direction = _bounded_text(value, 20)
             return direction if direction in {"read", "write"} else "unknown"
@@ -35400,7 +39430,64 @@ class SquadRegistry:
     def _read_metrics(self) -> dict[str, dict[str, Any]]:
         return self._read_json(self.METRICS_PATH, "Squad metrics")
 
+    @staticmethod
+    def _squad_folders():
+        """The squad-folder service, imported lazily: the ``squads`` package imports this module."""
+        from squads.logic_squad_folders import squad_manager
+
+        return squad_manager
+
+    def _folder_definition(self, squad_id: str, data: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any]:
+        """A registry-shaped definition built from a folder's ``squad.json``."""
+        from squads.logic_squad_folders import normalize_pipeline
+
+        pipeline = data.get("pipeline")
+        return {
+            **(saved or {}),
+            "squad_id": squad_id,
+            "name": str(data.get("name") or (saved or {}).get("name") or squad_id),
+            "description": str(data.get("description") or ""),
+            "objective": str(data.get("objective") or ""),
+            "primary_agent": str(data.get("lead") or ""),
+            "subagents": [str(member) for member in data.get("members") or []],
+            "default_pattern": self.normalize_pattern(str(data.get("pattern"))),
+            "max_parallel": 1,
+            "pipeline": normalize_pipeline(pipeline) if isinstance(pipeline, dict) else None,
+            "definition": "folder",
+        }
+
     def _read_definitions(self) -> dict[str, dict[str, Any]]:
+        """Every squad: registry entries, overlaid by their squad folder's ``squad.json``, plus
+        folder-only squads. A folder ``squad.json`` with a ``pattern`` is the squad's definition;
+        one with only labels just renames the registry entry. Write paths use ``_read_saved``
+        so folder data is never copied into the registry file."""
+        definitions = {key: {**value, "definition": "registry"} for key, value in self._read_saved().items()}
+        folders = self._squad_folders()
+        full = folders.definitions()
+        for squad_id, data in full.items():
+            try:
+                definitions[squad_id] = self._folder_definition(squad_id, data, definitions.get(squad_id))
+            except ValueError:
+                continue  # an unknown pattern in squad.json; the Squad folders page reports it
+        for squad_id, definition in definitions.items():
+            if squad_id in full:
+                continue
+            try:
+                labels = folders.read_definition(squad_id)
+            except ValueError:
+                labels = None
+            if labels:
+                definition["name"] = str(labels.get("name") or definition.get("name") or squad_id)
+                if "description" in labels:
+                    definition["description"] = str(labels.get("description") or "")
+        return definitions
+
+    def has_folder_definition(self, squad_id: str) -> bool:
+        """True when the squad is defined by ``library/squads/<id>/squad.json``."""
+        return squad_id in self._squad_folders().definitions()
+
+    def _read_saved(self) -> dict[str, dict[str, Any]]:
+        """The registry file as stored (the built-in defaults when it does not exist yet)."""
         if not self.SQUADS_PATH.is_file():
             return {key: dict(value) for key, value in self.DEFAULT_DEFINITIONS.items()}
         saved = self._read_json(self.SQUADS_PATH, "Squad definitions")
@@ -35535,13 +39622,24 @@ class SquadRegistry:
             None,
         )
 
-    SQUAD_PATTERNS = ("sequential",)
+    SQUAD_PATTERNS = ("sequential", "lead")
 
     @classmethod
     def normalize_pattern(cls, pattern: str | None) -> str:
         if pattern in {"sequential", "fanout", "router"}:
             return "sequential"
+        if pattern == "lead":
+            return "lead"
         raise ValueError(f"Pattern must be one of: {', '.join(cls.SQUAD_PATTERNS)}")
+
+    @staticmethod
+    def _refuse_registry_lead(pattern: str) -> None:
+        """Lead squads keep their pipeline in a squad folder, so the registry cannot hold one."""
+        if pattern == "lead":
+            raise ValueError(
+                "Lead-pattern squads are defined in a squad folder (library/squads/<id>/squad.json); "
+                "create or change them in Squad folders."
+            )
 
     def _validate_definition(self, name: str, primary_agent: str, subagents: list[str]) -> None:
         """Members must be sub-agents or known orchestrator-owned steps."""
@@ -35584,17 +39682,19 @@ class SquadRegistry:
         max_parallel: int = DEFAULT_MAX_PARALLEL,
     ) -> dict[str, Any]:
         clean_name = name.strip()
-        self._validate_definition(clean_name, primary_agent, subagents)
         default_pattern = self.normalize_pattern(default_pattern)
+        self._refuse_registry_lead(default_pattern)
+        self._validate_definition(clean_name, primary_agent, subagents)
         self._validate_runtime(default_pattern, max_parallel)
         base_id = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-")
         if not base_id:
             raise ValueError("Squad name must contain letters or numbers.")
         with self._lock:
-            definitions = self._read_definitions()
+            taken = set(self._read_definitions())
+            definitions = self._read_saved()
             squad_id = base_id
             suffix = 2
-            while squad_id in definitions:
+            while squad_id in taken or squad_id in definitions:
                 squad_id = f"{base_id}-{suffix}"
                 suffix += 1
             definitions[squad_id] = {
@@ -35616,13 +39716,16 @@ class SquadRegistry:
         unknown = set(fields) - set(self.UPDATABLE_FIELDS)
         if unknown:
             raise ValueError(f"Squad fields cannot be updated: {', '.join(sorted(unknown))}")
+        if self.has_folder_definition(squad_id):
+            return self._update_folder_labels(squad_id, fields)
         with self._lock:
-            definitions = self._read_definitions()
+            definitions = self._read_saved()
             if squad_id not in definitions:
                 return None
             updated = {**definitions[squad_id], **{k: v for k, v in fields.items() if v is not None}}
             updated["subagents"] = list(updated.get("subagents") or [])
             updated["default_pattern"] = self.normalize_pattern(updated.get("default_pattern", "sequential"))
+            self._refuse_registry_lead(updated["default_pattern"])
             self._validate_definition(
                 str(updated.get("name") or ""), str(updated.get("primary_agent") or ""), updated["subagents"]
             )
@@ -35634,18 +39737,62 @@ class SquadRegistry:
             _write_json_atomic(self.SQUADS_PATH, definitions)
         return self.get_squad(squad_id)
 
-    def delete_squad(self, squad_id: str) -> bool:
-        """Remove a registration and its metrics; agent definitions are never touched."""
+    def _update_folder_labels(self, squad_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """A folder-defined squad: only its name and description change here, written to squad.json.
+        Its lead, members and pattern belong to the squad folder builder."""
+        current = self.get_squad(squad_id) or {}
+        changes = {
+            "primary_agent": fields.get("primary_agent"),
+            "subagents": fields.get("subagents"),
+            "default_pattern": (
+                self.normalize_pattern(fields["default_pattern"]) if fields.get("default_pattern") else None
+            ),
+        }
+        changed = [key for key, value in changes.items() if value is not None and value != current.get(key)]
+        if changed:
+            raise ValueError(
+                f"'{squad_id}' is defined in library/squads/{squad_id}/squad.json; change its lead, "
+                "members or pattern in Squad folders."
+            )
+        folders = self._squad_folders()
         with self._lock:
-            definitions = self._read_definitions()
+            data = folders.read_definition(squad_id) or {}
+            if fields.get("name") is not None:
+                if not str(fields["name"]).strip():
+                    raise ValueError("Squad name is required.")
+                data["name"] = str(fields["name"]).strip()
+            if fields.get("description") is not None:
+                data["description"] = str(fields["description"]).strip()
+            folders.write_definition(squad_id, data)
+        return self.get_squad(squad_id)
+
+    def delete_squad(self, squad_id: str) -> bool:
+        """Remove a registration and its metrics; agent definitions are never touched.
+        A folder-defined squad is deleted from Squad folders instead."""
+        if self.has_folder_definition(squad_id):
+            raise ValueError(
+                f"'{squad_id}' is defined in library/squads/{squad_id}/squad.json; delete it from Squad folders."
+            )
+        with self._lock:
+            definitions = self._read_saved()
             if squad_id not in definitions:
                 return False
-            del definitions[squad_id]
-            _write_json_atomic(self.SQUADS_PATH, definitions)
+        return self.forget(squad_id)
+
+    def forget(self, squad_id: str) -> bool:
+        """Drop a squad's registry entry and metrics, if any. Used once its folder is removed."""
+        with self._lock:
+            definitions = self._read_saved()
+            found = squad_id in definitions
+            if found:
+                del definitions[squad_id]
+                _write_json_atomic(self.SQUADS_PATH, definitions)
             metrics = self._read_metrics()
-            metrics.pop(squad_id, None)
-            _write_json_atomic(self.METRICS_PATH, metrics)
-        return True
+            if squad_id in metrics:
+                metrics.pop(squad_id)
+                _write_json_atomic(self.METRICS_PATH, metrics)
+                found = True
+        return found
 
     SUBAGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     SUBAGENT_DEFAULT_TOOLS = ("read_squad_scratchpad", "write_squad_scratchpad")
@@ -36209,7 +40356,14 @@ class SubAgentRunner:
         prompt_input: str,
         parameters: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        deadline: float | None = None,
+        on_round: Callable[[dict], None] | None = None,
     ) -> str:
+        """One agent turn. Lead runs pass ``should_stop`` (cancel), ``deadline`` (a time.monotonic()
+        limit for the turn) and ``on_round`` (context use after each model call); a stopped turn
+        raises AgentTurnStopped."""
         if trace_id is None:
             # A sub-agent called from a running turn belongs to that run's trace.
             inherited = telemetry_bus.current_context()
@@ -36225,19 +40379,21 @@ class SubAgentRunner:
             squad_run = squad_scratchpad.get(trace_id) if trace_id else None
             if squad_run:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
-                profile.system_prompt += (
-                    "\n\n## Squad run constraint\n"
-                    "Do not call or delegate to other agents. The orchestrator controls the "
-                    "workflow order; complete only your assigned step using the supplied handoff."
-                )
+                profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
             agent_instance = Agent(model=model, tools=[], profile=profile)
             if profile.mode == "agent" and profile.tools:
                 apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
             else:
                 agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
+            agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
             try:
                 reply = str(agent_instance.think(prompt_input))
+            except AgentTurnStopped:
+                self._emit_usage(trace_id, agent_id, agent_instance)
+                if auto_started and trace_id:
+                    squad_scratchpad.finish(trace_id, "cancelled")
+                raise
             except Exception as exc:
                 agent_instance.note_failure("model_error", "", str(exc))
                 self._emit_usage(trace_id, agent_id, agent_instance)
@@ -36703,6 +40859,695 @@ class SequentialPattern(BasePattern):
             squad_scratchpad.post(run.trace_id, "questionnaire", "note", "Member failed", str(exc))
             _print_trace(f" │   \033[91m[QUESTIONNAIRE ERROR]\033[0m {exc}")
             return exc
+
+
+# --- Lead-driven squads -------------------------------------------------------------------
+# Each cycle the Lead returns Delegate or Finish as schema-enforced JSON. Novous validates the
+# decision against the squad's pipeline, runs the chosen member, records everything in the squad
+# scratchpad and repeats; after Finish the Lead writes the answer in a plain-text consolidation
+# turn. Spec: orchestration/LEAD_ORCHESTRATION.md.
+
+LEAD_START, LEAD_FINISH = "START", "FINISH"  # the pipeline terminals (squads.logic_squad_folders)
+LEAD_DEFAULT_MODEL = "qwen2.5-coder:14b"
+LEAD_DEFAULT_LIMITS = {"max_cycles": 8, "max_invalid_retries": 2, "lead_timeout_s": 120, "run_timeout_s": 1800}
+LEAD_NODE_DEFAULTS = {"max_calls": 3, "timeout_s": 300}
+LEAD_CAPS = {
+    "objective": 2000, "latest": 3000, "earlier_each": 400, "earlier_total": 4000, "notes": 1500,
+    "assessment": 600, "task": 2000, "expected_output": 1000, "note": 500,
+    "final_each": 3000, "final_total": 12000,
+}
+LEAD_DECISION_FIELDS = ("assessment", "action", "agent", "task", "expected_output", "outcome", "note")
+LEAD_DECISION_PROTOCOL = """## Decision protocol (added by Novous)
+Each turn Novous gives you the squad's current state. Reply with one JSON object only.
+1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
+2. Choose "action":
+   - "delegate": give one allowed agent its next task. Set "agent" to an agent listed under Allowed next,
+     write the instruction in "task", describe the result you need in "expected_output", and set "outcome" to "none".
+   - "finish": stop the squad. Set "agent" to "none". Set "outcome" to "complete" only when Finish is allowed
+     and the results meet the objective. Set it to "blocked" when the objective cannot be met with the
+     available agents or limits.
+3. Use "note" for anything you want to remember next turn; otherwise leave it empty.
+Never claim work was done that no result shows."""
+LEAD_CONSOLIDATION = """## Consolidation (added by Novous)
+The squad has finished (outcome: {outcome}). Write the final answer for the user from the task results below,
+in clear Markdown. Base every statement on those results. If the outcome is not "complete", say plainly what
+is missing and why. Do not output JSON."""
+
+
+class LeadDecisionRejected(ValueError):
+    """A Lead decision Novous refused; its message goes back to the Lead."""
+
+
+class LeadDecisionsExhausted(RuntimeError):
+    """The Lead kept returning invalid decisions (run reason ``lead_invalid_decisions``)."""
+
+
+class LeadRunCancelled(Exception):
+    """The user cancelled a Lead run; raised at the next step boundary."""
+
+
+def _lead_cap(text: Any, limit: int) -> str:
+    value = str(text or "")
+    return value if len(value) <= limit else value[:limit].rstrip() + " [truncated]"
+
+
+def _one_line(text: Any, limit: int = 120) -> str:
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
+
+
+def _render_sections(sections: list[tuple[str, str]], heading: str = "# ") -> str:
+    return "\n\n".join(f"{heading}{name}\n{text}" for name, text in sections)
+
+
+class _LeadState:
+    """Everything one Lead run tracks: pipeline position, task ledger, results, notes and limits."""
+
+    def __init__(self, run: _PatternRun, squad: dict[str, Any], pipeline: dict[str, Any]):
+        self.run = run
+        self.objective = run.request.user_query
+        self.lead = run.primary_id
+        self.members = list(squad.get("subagents") or [])
+        self.edges = [tuple(edge) for edge in pipeline["edges"]]
+        self.nodes = {node["agent"]: node for node in pipeline["nodes"]}
+        self.limits = {**LEAD_DEFAULT_LIMITS, **(pipeline.get("limits") or {})}
+        self.position = LEAD_START
+        self.tasks: list[dict[str, Any]] = []
+        self.results: dict[str, str] = {}
+        self.notes: list[str] = []
+        self.cycle = 0
+        self.outcome = ""
+        self.started = time.monotonic()
+        self.deadline = self.started + float(self.limits["run_timeout_s"])
+        self.final_failed = False  # consolidation did not produce the Lead's answer
+        self.previous_sections: dict[str, str] = {}
+
+        meta, body = subagent_runner.load_agent(self.lead)
+        profile = subagent_runner._build_profile(self.lead, meta, body)
+        self.lead_prompt = profile.system_prompt
+        self.lead_model = profile.model or LEAD_DEFAULT_MODEL
+        self.lead_num_ctx = model_profiles.effective(self.lead_model)["num_ctx"]
+        self.roles: dict[str, str] = {}
+        self.tools: dict[str, list[str]] = {}
+        self.member_prompts: dict[str, str] = {}
+        self.member_models: dict[str, str] = {}
+        for agent in self.members:
+            if agent in PROGRAMMATIC_SQUAD_STEPS:
+                self.roles[agent], self.tools[agent] = "programmatic step run by Novous", []
+                continue
+            meta, body = subagent_runner.load_agent(agent)
+            self.roles[agent] = _one_line(meta.get("description") or meta.get("name") or "", 160)
+            self.tools[agent] = [str(tool) for tool in meta.get("tools") or []]
+            member = subagent_runner._build_profile(agent, meta, body)
+            self.member_prompts[agent] = member.system_prompt + SQUAD_RUN_CONSTRAINT
+            self.member_models[agent] = member.model or LEAD_DEFAULT_MODEL
+
+    def max_calls(self, agent: str) -> int:
+        return int(self.nodes.get(agent, {}).get("max_calls") or LEAD_NODE_DEFAULTS["max_calls"])
+
+    def calls(self, agent: str) -> int:
+        return sum(1 for task in self.tasks if task["agent"] == agent)
+
+    def successors(self) -> list[str]:
+        return [target for source, target in self.edges if source == self.position and target != LEAD_FINISH]
+
+    def allowed_next(self) -> list[str]:
+        return [agent for agent in self.successors() if self.calls(agent) < self.max_calls(agent)]
+
+    def finish_allowed(self) -> bool:
+        return (self.position, LEAD_FINISH) in self.edges
+
+    def finished(self) -> list[dict[str, Any]]:
+        return [task for task in self.tasks if task["status"] != "running"]
+
+    def last_success(self) -> dict[str, Any] | None:
+        return next((task for task in reversed(self.tasks) if task["status"] == "done"), None)
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+
+class LeadPattern(BasePattern):
+    """Lead-driven squad run: the Lead decides each next step inside the pipeline; Novous injects
+    the context, validates and executes each decision, and keeps the ledger."""
+
+    name = "lead"
+
+    def run_members(self, run: _PatternRun) -> tuple[str, dict[str, Any] | None]:
+        raise NotImplementedError("Lead squads run their own decision cycle; see execute().")
+
+    @staticmethod
+    def pipeline_for(squad: dict[str, Any]) -> dict[str, Any]:
+        """The squad's stored pipeline (or the linear one derived from its members), validated."""
+        from squads.logic_squad_folders import derive_linear_pipeline, normalize_pipeline, validate_pipeline
+
+        if not squad.get("primary_agent"):
+            raise ValueError("A Lead squad needs a lead agent.")
+        members = list(squad.get("subagents") or [])
+        raw = squad.get("pipeline")
+        pipeline = normalize_pipeline(raw) if isinstance(raw, dict) else derive_linear_pipeline(members)
+        errors = validate_pipeline(pipeline, squad["primary_agent"], members)
+        if errors:
+            raise ValueError("The squad's pipeline is invalid: " + "; ".join(errors))
+        return pipeline
+
+    # --- Run lifecycle ---------------------------------------------------------------
+
+    def execute(self, request: OrchestrationRequest) -> OrchestrationResponse:
+        request.trace_id = request.trace_id or f"tr_{uuid.uuid4().hex}"
+        run = _PatternRun(request, _squad_for_request(request))
+        squad_scratchpad.begin(run.trace_id, run.squad_id or "unregistered", request.user_query)
+        telemetry_bus.log_event(
+            run.trace_id, "RUN_STARTED", "orchestrator", run.squad_id or run.primary_id or "orchestrator",
+            {"squad_id": run.squad_id or "unregistered", "pattern": self.name},
+        )
+        _print_trace(f"\n\033[94m[ORCHESTRATION TRACE: {run.trace_id}]\033[0m Starting lead pipeline.")
+        state: _LeadState | None = None
+        try:
+            squad = squad_registry.get_squad(run.squad_id) if run.squad_id else None
+            if squad is None:
+                raise ValueError("A Lead run needs a registered squad.")
+            state = _LeadState(run, squad, self.pipeline_for(squad))
+            status, final_answer = self._run_cycles(state)
+        except LeadDecisionsExhausted as exc:
+            status, final_answer = "error", f"Workflow stopped (lead_invalid_decisions): {exc}"
+            self._record_failure(run, final_answer)
+        except Exception as exc:
+            status, final_answer = "error", f"Workflow failed: {exc}"
+            self._record_failure(run, final_answer)
+        payload = {
+            "ledger": [dict(task) for task in state.tasks] if state else [],
+            "position": state.position if state else LEAD_START,
+            "outcome": state.outcome if state else "",
+            "cycles": state.cycle if state else 0,
+        }
+        return self._finish(run, status, final_answer, payload, {})
+
+    @staticmethod
+    def _record_failure(run: _PatternRun, message: str) -> None:
+        squad_scratchpad.post(run.trace_id, "orchestrator", "note", "Workflow error", message)
+        run.add_step("orchestrator", "LEAD_RUN", "ERROR", "Lead run stopped", error_reason=message)
+        telemetry_bus.log_event(
+            run.trace_id, "ERROR", "orchestrator", run.squad_id or run.primary_id or "orchestrator",
+            {"error": message, "status": "error"},
+        )
+
+    def _run_cycles(self, state: _LeadState) -> tuple[str, str]:
+        limits = state.limits
+        try:
+            while True:
+                self._check_cancel(state)
+                reason = (
+                    "max_cycles" if state.cycle >= limits["max_cycles"]
+                    else "run_timeout_s" if state.elapsed() >= limits["run_timeout_s"] else ""
+                )
+                if reason:
+                    state.outcome = "limit_reached"
+                    state.run.add_step("orchestrator", "LIMIT_REACHED", "SUCCESS", f"Limit {reason} reached; consolidating.")
+                    break
+                state.cycle += 1
+                decision = self._decide(state)
+                if decision["action"] == "finish":
+                    state.outcome = decision["outcome"]
+                    break
+                self._delegate(state, decision)
+            self._check_cancel(state)
+        except LeadRunCancelled:
+            return self._cancelled(state)
+        final_answer = self._consolidate(state)
+        complete = state.outcome == "complete" and not state.final_failed
+        return ("success" if complete else "incomplete"), final_answer
+
+    @staticmethod
+    def _check_cancel(state: _LeadState) -> None:
+        if codebuilder_run_state.is_cancelled(state.run.trace_id):
+            raise LeadRunCancelled()
+
+    @staticmethod
+    def _cancelled(state: _LeadState) -> tuple[str, str]:
+        state.outcome = "cancelled"
+        state.run.add_step("orchestrator", "CANCELLED", "SUCCESS", "Run cancelled by the user.")
+        squad_scratchpad.post(state.run.trace_id, "orchestrator", "note", "Run cancelled", "Cancelled by the user.")
+        return "cancelled", "The run was cancelled."
+
+    # --- Lead decisions --------------------------------------------------------------
+
+    def _decide(self, state: _LeadState) -> dict[str, str]:
+        run = state.run
+        sections = self._cycle_sections(state)
+        system = f"{state.lead_prompt}\n\n{LEAD_DECISION_PROTOCOL}"
+        self._post_context(state, agent=state.lead, title=f"C{state.cycle} lead context", task_id="",
+                           system=system, sections=sections, model=state.lead_model,
+                           num_ctx=state.lead_num_ctx, track_changes=True, tools=0)
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", "orchestrator", state.lead,
+                                {"summary": f"Lead decision C{state.cycle}", "status": "running"})
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": _render_sections(sections)}]
+        attempts = int(state.limits["max_invalid_retries"]) + 1
+        timeout = float(state.limits["lead_timeout_s"])
+        problem = ""
+        for attempt in range(1, attempts + 1):
+            self._check_cancel(state)
+            try:
+                reply, measured = self._chat(state, messages, self.decision_schema(state),
+                                             timeout=timeout, round_index=attempt)
+            except TimeoutError:
+                # A decision that does not arrive in time counts as an invalid one.
+                problem = f"no decision arrived within {timeout:.0f} s (lead_timeout_s)."
+                self._record_decision(state, attempt, "", None, problem, None, timed_out=True)
+                continue
+            try:
+                decision = self.validate_decision(state, reply)
+            except LeadDecisionRejected as exc:
+                problem = str(exc)
+                self._record_decision(state, attempt, reply, None, problem, measured)
+                messages += [
+                    {"role": "assistant", "content": reply},
+                    {"role": "user", "content": self.rejection_message(state, problem)},
+                ]
+                continue
+            self._record_decision(state, attempt, reply, decision, "", measured)
+            if decision["note"]:
+                state.notes.append(f"C{state.cycle}: {decision['note']}")
+            return decision
+        raise LeadDecisionsExhausted(
+            f"The Lead did not return a valid decision in {attempts} attempt(s). Last problem: {problem}"
+        )
+
+    @staticmethod
+    def decision_schema(state: _LeadState) -> dict[str, Any]:
+        """The JSON schema for this cycle: only the allowed next agents, and Finish (complete)
+        only where the pipeline reaches FINISH from the current position."""
+        allowed = state.allowed_next()
+        return {
+            "type": "object",
+            "properties": {
+                "assessment": {"type": "string"},
+                "action": {"type": "string", "enum": ["delegate", "finish"] if allowed else ["finish"]},
+                "agent": {"type": "string", "enum": [*allowed, "none"]},
+                "task": {"type": "string"},
+                "expected_output": {"type": "string"},
+                "outcome": {"type": "string",
+                            "enum": ["none", "complete", "blocked"] if state.finish_allowed() else ["none", "blocked"]},
+                "note": {"type": "string"},
+            },
+            "required": list(LEAD_DECISION_FIELDS),
+        }
+
+    @staticmethod
+    def validate_decision(state: _LeadState, reply: str) -> dict[str, str]:
+        """Check one reply against the decision rules; raises LeadDecisionRejected with the reason."""
+        try:
+            data = json.loads(reply)
+        except (TypeError, json.JSONDecodeError):
+            raise LeadDecisionRejected("your reply was not one JSON object.") from None
+        if not isinstance(data, dict):
+            raise LeadDecisionRejected("your reply was not one JSON object.")
+        missing = [field for field in LEAD_DECISION_FIELDS if not isinstance(data.get(field), str)]
+        if missing:
+            raise LeadDecisionRejected(f"these fields are missing or not text: {', '.join(missing)}.")
+        action, agent, outcome = (data[key].strip() for key in ("action", "agent", "outcome"))
+        task = data["task"].strip()
+        if action not in ("delegate", "finish"):
+            raise LeadDecisionRejected(f'"action" must be "delegate" or "finish", not "{action}".')
+        if outcome not in ("none", "complete", "blocked"):
+            raise LeadDecisionRejected(f'"outcome" must be "none", "complete" or "blocked", not "{outcome}".')
+        if action == "delegate":
+            if outcome != "none":
+                raise LeadDecisionRejected('a delegation must set "outcome" to "none".')
+            if agent not in state.allowed_next():
+                if agent in state.successors():
+                    raise LeadDecisionRejected(f'"{agent}" has reached its call limit ({state.max_calls(agent)}).')
+                raise LeadDecisionRejected(f'"{agent}" is not an allowed next step after "{state.position}".')
+            if not task:
+                raise LeadDecisionRejected('"task" is empty; say what the agent should do.')
+            if len(task) > LEAD_CAPS["task"]:
+                raise LeadDecisionRejected(f'"task" is longer than {LEAD_CAPS["task"]} characters.')
+            normalized = " ".join(task.lower().split())
+            repeat = next((done for done in state.tasks if done["agent"] == agent and done["status"] == "done"
+                           and " ".join(done["task"].lower().split()) == normalized), None)
+            if repeat:
+                raise LeadDecisionRejected(
+                    f"{repeat['id']} already gave {agent} this exact task and it succeeded; give a different task or move on."
+                )
+        else:
+            if agent != "none":
+                raise LeadDecisionRejected('a finish must set "agent" to "none".')
+            if outcome == "none":
+                raise LeadDecisionRejected('a finish must set "outcome" to "complete" or "blocked".')
+            if outcome == "complete" and not state.finish_allowed():
+                raise LeadDecisionRejected(f'Finish (complete) is not allowed after "{state.position}".')
+        return {
+            "assessment": _lead_cap(data["assessment"].strip(), LEAD_CAPS["assessment"]),
+            "action": action,
+            "agent": agent,
+            "task": task if action == "delegate" else "",
+            "expected_output": _lead_cap(data["expected_output"].strip(), LEAD_CAPS["expected_output"])
+            if action == "delegate" else "",
+            "outcome": outcome,
+            "note": _lead_cap(data["note"].strip(), LEAD_CAPS["note"]),
+        }
+
+    @staticmethod
+    def rejection_message(state: _LeadState, problem: str) -> str:
+        allowed = state.allowed_next()
+        finish = ("Finish (complete) is allowed here." if state.finish_allowed()
+                  else "Finish (complete) is not allowed here; finish (blocked) is.")
+        return (f"Your decision was rejected: {problem}\n"
+                f"Allowed next: {', '.join(allowed) if allowed else 'none'}. {finish}\n"
+                "Reply again with one corrected JSON object.")
+
+    @staticmethod
+    def _record_decision(state: _LeadState, attempt: int, reply: str, decision: dict[str, str] | None,
+                         problem: str, measured: int | None, timed_out: bool = False) -> None:
+        run, valid = state.run, decision is not None
+        if valid:
+            shown = decision
+        elif timed_out:
+            shown = {"timed_out": True}
+        else:
+            try:
+                parsed = json.loads(reply)
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            shown = parsed if isinstance(parsed, dict) else {"raw": _lead_cap(reply, 2000)}
+        content = {"cycle": state.cycle, "attempt": attempt, "decision": shown, "valid": valid,
+                   "error": problem, "measured_prompt_tokens": measured}
+        squad_scratchpad.post(run.trace_id, state.lead, "decision",
+                              f"C{state.cycle} decision" + ("" if valid else " rejected"),
+                              json.dumps(content, ensure_ascii=False, indent=2))
+        action = str(shown.get("action") or "")
+        target = str(shown.get("agent") or "")
+        summary = (f"C{state.cycle}: delegate -> {target}" if action == "delegate"
+                   else f"C{state.cycle}: finish ({shown.get('outcome')})" if action == "finish"
+                   else f"C{state.cycle}: decision timed out" if timed_out
+                   else f"C{state.cycle}: unreadable decision")
+        run.add_step(state.lead, "LEAD_DECISION" if valid else "DECISION_REJECTED",
+                     "SUCCESS" if valid else "TIMED_OUT" if timed_out else "REJECTED", summary,
+                     error_reason=problem or None)
+        telemetry_bus.log_event(run.trace_id, "LEAD_DECISION", state.lead, "orchestrator", {
+            "cycle": state.cycle, "action": action, "agent_id": target if action == "delegate" else state.lead,
+            "status": "success" if valid else "timed_out" if timed_out else "rejected",
+        })
+
+    def _cycle_sections(self, state: _LeadState) -> list[tuple[str, str]]:
+        allowed = state.allowed_next()
+        last = state.last_success()
+        if state.position == LEAD_START:
+            last_label = "none yet (START)"
+        else:
+            last_label = f"{state.position} ({last['id']})" if last else state.position
+        lines = [f"Last completed step: {last_label}"]
+        if allowed:
+            lines.append("Allowed next:")
+            for agent in allowed:
+                rework = " (rework)" if any(task["agent"] == agent and task["status"] == "done" for task in state.tasks) else ""
+                lines.append(f"- {agent}: {state.roles.get(agent) or 'no description'}{rework}")
+        else:
+            lines.append("Allowed next: none.")
+        capped = [agent for agent in state.successors() if agent not in allowed]
+        if capped:
+            lines.append(f"At their call limit: {', '.join(capped)}.")
+        lines.append("Finish (complete): allowed from here. Finish (blocked): allowed." if state.finish_allowed()
+                     else "Finish (complete): not allowed from here. Finish (blocked): allowed.")
+
+        table = ["| agent | role | tools | calls | last status |"]
+        for agent in state.members:
+            mine = [task for task in state.tasks if task["agent"] == agent]
+            table.append(f"| {agent} | {state.roles.get(agent) or '-'} | {', '.join(state.tools.get(agent) or []) or '(none)'} "
+                         f"| {len(mine)}/{state.max_calls(agent)} | {mine[-1]['status'] if mine else '-'} |")
+
+        ledger = [f"{task['id']} {task['agent']} - {task['status']} - {_one_line(task['task'])}" for task in state.tasks]
+        finished = state.finished()
+        latest = finished[-1] if finished else None
+        latest_text = (f"{latest['id']} {latest['agent']} ({latest['status']}):\n"
+                       f"{_lead_cap(state.results.get(latest['id']), LEAD_CAPS['latest'])}") if latest else "(no results yet)"
+        earlier, budget = [], LEAD_CAPS["earlier_total"]
+        for task in reversed(finished[:-1]):
+            line = f"{task['id']} {task['agent']} ({task['status']}): {_one_line(state.results.get(task['id']), LEAD_CAPS['earlier_each'])}"
+            if len(line) > budget:
+                break
+            earlier.append(line)
+            budget -= len(line)
+        notes = "\n".join(state.notes)
+        if len(notes) > LEAD_CAPS["notes"]:
+            notes = "[earlier notes truncated] " + notes[-LEAD_CAPS["notes"]:]
+        elapsed, timeout = int(state.elapsed() // 60), int(state.limits["run_timeout_s"] // 60)
+        return [
+            ("Objective", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            ("Pipeline position", "\n".join(lines)),
+            ("Squad agents", "\n".join(table)),
+            ("Task ledger", "\n".join(ledger) or "(no tasks yet)"),
+            ("Latest result", latest_text),
+            ("Earlier results", "\n".join(earlier) or "(none)"),
+            ("Lead notes", notes or "(none)"),
+            ("Limits", f"Cycle {state.cycle} of {state.limits['max_cycles']} · {elapsed} min of {timeout} min"),
+        ]
+
+    @classmethod
+    def _chat(cls, state: _LeadState, messages: list[dict[str, str]], schema: dict[str, Any] | None = None,
+              *, timeout: float | None = None, round_index: int = 1) -> tuple[str, int | None]:
+        """One Lead model call, without tools; ``schema`` enforces the decision JSON. ``timeout``
+        bounds the call and raises TimeoutError."""
+        kwargs: dict[str, Any] = {"model": state.lead_model, "messages": messages,
+                                  "options": {"num_ctx": state.lead_num_ctx}}
+        if schema is not None:
+            kwargs["format"] = schema
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        with telemetry_bus.agent_context(state.run.trace_id, state.lead):
+            result = serialized_ollama_chat(**kwargs)
+        message = context_window.read_field(result, "message")
+        text = str(context_window.read_field(message, "content") or "").strip()
+        prompt = context_window.read_field(result, "prompt_eval_count")
+        telemetry_bus.log_event(state.run.trace_id, "AGENT_USAGE", state.lead, "orchestrator", stream_usage_data(
+            state.lead, state.lead_model, state.lead_num_ctx, prompt, context_window.read_field(result, "eval_count"),
+        ))
+        cls._context_usage(state, state.lead, "", round_index,
+                           int(prompt) if prompt else context_window.estimate_request(messages, ""),
+                           state.lead_num_ctx)
+        return text, prompt
+
+    @staticmethod
+    def _context_usage(state: _LeadState, agent: str, task_id: str, round_index: int,
+                       tokens: int, num_ctx: int) -> None:
+        """CONTEXT_USAGE: how full one model call's window was (counts only; the live gauge)."""
+        data: dict[str, Any] = {"agent_id": agent, "round": round_index, "estimated_tokens": tokens,
+                                "num_ctx": num_ctx, "percent": round(tokens / num_ctx * 100, 1) if num_ctx else 0.0}
+        if task_id:
+            data["task_id"] = task_id
+        telemetry_bus.log_event(state.run.trace_id, "CONTEXT_USAGE", agent, "orchestrator", data)
+
+    # --- Context entries (what each model call was given) ------------------------------
+
+    @staticmethod
+    def _post_context(state: _LeadState, *, agent: str, title: str, task_id: str, system: str,
+                      sections: list[tuple[str, str]], model: str, num_ctx: int, track_changes: bool,
+                      tools: int | None) -> None:
+        reserve = int(model_profiles.effective(model)["reply_reserve"])
+        rows = []
+        for name, text in sections:
+            changed = track_changes and state.previous_sections.get(name) != text
+            rows.append({"name": name, "text": text, "changed": bool(changed),
+                         "tokens": context_window.estimate_tokens(f"# {name}\n{text}")})
+        if track_changes:
+            state.previous_sections = dict(sections)
+        system_tokens = context_window.estimate_tokens(system) + context_window.MESSAGE_OVERHEAD
+        context_tokens = sum(row["tokens"] for row in rows) + context_window.MESSAGE_OVERHEAD
+        used = system_tokens + context_tokens + (tools or 0) + reserve
+        content: dict[str, Any] = {
+            "cycle": state.cycle, "task_id": task_id, "agent": agent, "model": model, "num_ctx": num_ctx,
+            "estimated_tokens": system_tokens + context_tokens + (tools or 0),
+            "percent": round(used / num_ctx * 100, 1) if num_ctx else 0.0,
+            "segments": {"system": system_tokens, "context": context_tokens, "tools": tools,
+                         "reply_reserve": reserve, "free": max(0, num_ctx - used)},
+            "system_prompt": system,
+            "sections": rows,
+        }
+        text = json.dumps(content, ensure_ascii=False)
+        if len(text) > squad_scratchpad.MAX_CONTENT_CHARS:
+            content["truncated"] = True
+            content["system_prompt"] = _lead_cap(system, 2000)
+            for row in rows:
+                row["text"] = _lead_cap(row["text"], 1500)
+            text = json.dumps(content, ensure_ascii=False)
+        squad_scratchpad.post(state.run.trace_id, agent, "context", title, text)
+
+    # --- Delegation -------------------------------------------------------------------
+
+    def _delegate(self, state: _LeadState, decision: dict[str, str]) -> None:
+        run, agent = state.run, decision["agent"]
+        previous = state.last_success()
+        task = {
+            "id": f"T{len(state.tasks) + 1}", "cycle": state.cycle, "agent": agent,
+            "task": decision["task"], "expected_output": decision["expected_output"], "status": "running",
+            "started_at": _now(), "ended_at": "", "result_entry_id": "", "error": "",
+        }
+        state.tasks.append(task)
+        squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
+                              f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
+        self._task_event(state, task)
+        output, error = self._run_task(state, task, previous)
+        task["ended_at"] = _now()
+        if error is None:
+            task["status"], text = "done", output
+            state.position = agent
+        elif isinstance(error, AgentTurnStopped):
+            # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
+            task["status"], task["error"] = error.reason, str(error)
+            text = f"{'Timed out' if error.reason == 'timed_out' else 'Cancelled'}: {error}"
+            if error.partial:
+                squad_scratchpad.post(run.trace_id, agent, "note", f"{task['id']} partial output", error.partial)
+        else:
+            task["status"], task["error"] = "failed", str(error)
+            text = f"Failed: {error}"
+        state.results[task["id"]] = text
+        entry = squad_scratchpad.post(run.trace_id, agent, "result", f"{task['id']} result ({task['status']})", text)
+        task["result_entry_id"] = entry["id"]
+        run.add_step(agent, "SUBAGENT_EXECUTION", "SUCCESS" if error is None else "ERROR",
+                     f"{task['id']}: {agent}", error_reason=task["error"] or None)
+        self._task_event(state, task)
+
+    def _run_task(self, state: _LeadState, task: dict[str, Any],
+                  previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
+        run, agent = state.run, task["agent"]
+        handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
+        if handler:
+            error = getattr(SequentialPattern, handler)(run)
+            if error:
+                return None, error
+            entries = (squad_scratchpad.get(run.trace_id, author=agent) or {}).get("entries", [])
+            return next((entry["content"] for entry in entries if entry["title"] == "result"), "Done."), None
+        sections = self.member_sections(state, task, previous)
+        prompt = task["task"] if agent == RAG_RETRIEVER_ID else _render_sections(sections, heading="")
+        model = state.member_models[agent]
+        self._post_context(state, agent=agent, title=f"{task['id']} member context", task_id=task["id"],
+                           system=state.member_prompts[agent], sections=sections, model=model,
+                           num_ctx=model_profiles.effective(model)["num_ctx"], track_changes=False, tools=None)
+        timeout_s = float(state.nodes.get(agent, {}).get("timeout_s") or LEAD_NODE_DEFAULTS["timeout_s"])
+        trace_id = run.trace_id
+
+        def report(info: dict[str, Any]) -> None:
+            self._context_usage(state, agent, task["id"], int(info["round"]),
+                                int(info["estimated_tokens"]), int(info["num_ctx"]))
+
+        try:
+            output = subagent_runner.run_agent_turn(
+                agent, prompt, run.request.parameters, trace_id=trace_id,
+                should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
+                deadline=min(time.monotonic() + timeout_s, state.deadline),
+                on_round=report,
+            )
+        except Exception as exc:
+            return None, exc
+        if not str(output or "").strip():
+            return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
+        return str(output), None
+
+    @staticmethod
+    def member_sections(state: _LeadState, task: dict[str, Any], previous: dict[str, Any] | None) -> list[tuple[str, str]]:
+        """What the member is given: the objective, the Lead's task, the expected output and the
+        latest successful result. rag-retriever takes the task text alone as its query."""
+        if task["agent"] == RAG_RETRIEVER_ID:
+            return [("Retrieval query", task["task"])]
+        sections = [
+            ("Squad objective:", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            (f"Your task ({task['id']}, assigned by the Lead):", task["task"]),
+            ("Expected output:", task["expected_output"] or "Not specified; return what the task asks for."),
+        ]
+        if previous:
+            sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
+                             _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
+        notepad = LeadPattern.notepad_section(state, task)
+        if notepad:
+            sections.append(("Squad notepad:", notepad))
+        sections.append(("Instructions:", "Work only on this task. Reply with your result; Novous saves it for the Lead."))
+        return sections
+
+    NOTEPAD_MAX_ENTRIES = 12
+
+    @staticmethod
+    def notepad_section(state: _LeadState, task: dict[str, Any]) -> str:
+        """For a member given the squad notepad tools: the exact agent and title of each entry it can
+        read, and that its reply is saved without it, so its prompt never has to explain either.
+        Empty for a member with neither tool."""
+        tools = set(state.tools.get(task["agent"]) or [])
+        can_read, can_write = "read_squad_scratchpad" in tools, "write_squad_scratchpad" in tools
+        if not (can_read or can_write):
+            return ""
+        lines = ["Novous saves your reply for the Lead; you do not need to write it."]
+        if can_read:
+            members = set(state.members)
+            entries = (squad_scratchpad.get(state.run.trace_id) or {}).get("entries", [])  # newest first
+            readable = [entry for entry in entries
+                        if entry.get("author") in members and entry.get("kind") in ("result", "note")]
+            if readable:
+                lines.append("Entries you can read with read_squad_scratchpad (pass exactly this agent and title):")
+                lines.extend(f"- agent {json.dumps(entry['author'])}, title {json.dumps(entry['title'])}"
+                             for entry in reversed(readable[:LeadPattern.NOTEPAD_MAX_ENTRIES]))
+            else:
+                lines.append("Nothing is in the squad notepad for you to read yet.")
+        if can_write:
+            lines.append(f"To leave extra notes that later steps can read, use write_squad_scratchpad "
+                         f"with agent {json.dumps(task['agent'])}.")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _task_event(state: _LeadState, task: dict[str, Any]) -> None:
+        run, running = state.run, task["status"] == "running"
+        telemetry_bus.log_event(run.trace_id, "TASK_STATUS", "orchestrator", task["agent"], {
+            "task_id": task["id"], "agent_id": task["agent"], "status": task["status"], "cycle": task["cycle"],
+        })
+        status = {"running": "running", "done": "success", "cancelled": "cancelled"}.get(task["status"], "error")
+        telemetry_bus.log_event(
+            run.trace_id, "AGENT_MESSAGE", "orchestrator" if running else task["agent"],
+            task["agent"] if running else "orchestrator",
+            {"summary": f"{task['id']} {'started' if running else task['status']}", "status": status},
+        )
+
+    # --- Consolidation ----------------------------------------------------------------
+
+    def _consolidate(self, state: _LeadState) -> str:
+        run = state.run
+        chosen, budget = [], LEAD_CAPS["final_total"]
+        for task in reversed(state.finished()):
+            block = f"## {task['id']} {task['agent']} ({task['status']})\n{_lead_cap(state.results.get(task['id']), LEAD_CAPS['final_each'])}"
+            if len(block) > budget:
+                break
+            chosen.append(block)
+            budget -= len(block)
+        sections = [
+            ("Objective", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            ("Outcome", state.outcome),
+            ("Task ledger", "\n".join(f"{task['id']} {task['agent']} - {task['status']} - {_one_line(task['task'])}"
+                                      for task in state.tasks) or "(no tasks)"),
+            ("Results", "\n\n".join(reversed(chosen)) or "(no results)"),
+        ]
+        system = f"{state.lead_prompt}\n\n{LEAD_CONSOLIDATION.format(outcome=state.outcome)}"
+        self._post_context(state, agent=state.lead, title=f"C{state.cycle} consolidation context", task_id="",
+                           system=system, sections=sections, model=state.lead_model,
+                           num_ctx=state.lead_num_ctx, track_changes=False, tools=0)
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", "orchestrator", state.lead,
+                                {"summary": "Consolidation started", "status": "running"})
+        # The answer may take longer than a decision: allow what is left of the run, at least 120 s.
+        timeout = max(120.0, state.deadline - time.monotonic())
+        try:
+            answer, _ = self._chat(state, [{"role": "system", "content": system},
+                                           {"role": "user", "content": _render_sections(sections)}],
+                                   timeout=timeout)
+        except TimeoutError as exc:
+            state.final_failed = True
+            answer = (f"The Lead did not finish the final answer within {timeout:.0f} s. "
+                      f"These are the squad's results as recorded:\n\n{sections[3][1]}")
+            run.add_step(state.lead, "CONSOLIDATION", "TIMED_OUT", "Final answer timed out", error_reason=str(exc))
+        else:
+            answer = answer or "The Lead returned an empty final answer."
+            run.add_step(state.lead, "CONSOLIDATION", "SUCCESS", f"Final answer ({state.outcome})")
+        squad_scratchpad.post(run.trace_id, state.lead, "summary", "Final answer", answer)
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", state.lead, "orchestrator", {
+            "summary": "Consolidation completed" if not state.final_failed else "Consolidation timed out",
+            "status": "success" if not state.final_failed else "timed_out",
+        })
+        return answer
 
 
 # --- Code Development Squad pipeline ---------------------------------------------------
@@ -37194,11 +42039,18 @@ class PipelineRegistry:
 
     PATTERNS: Dict[str, Type[BasePattern]] = {
         "sequential": SequentialPattern,
+        "lead": LeadPattern,
     }
 
-    def get_pattern(self, pattern_name: str | None) -> BasePattern:
+    def ensure_runnable(self, pattern_name: str | None) -> str:
+        """The normalized pattern, or ValueError when that pattern has no runner yet."""
         key = squad_registry.normalize_pattern((pattern_name or "sequential").lower().strip())
-        return self.PATTERNS[key]()
+        if key not in self.PATTERNS:
+            raise ValueError(f"'{key}' squads cannot run: no runner is registered for that pattern.")
+        return key
+
+    def get_pattern(self, pattern_name: str | None) -> BasePattern:
+        return self.PATTERNS[self.ensure_runnable(pattern_name)]()
 
     @staticmethod
     def resolve_pattern(request: OrchestrationRequest) -> str:
@@ -37362,6 +42214,10 @@ class OrchestrationRunService:
         if len(editor_code.encode("utf-8")) > MAX_EDITOR_CONTENT_BYTES:
             raise EditorBufferTooLargeError("The CodeBuilder editor buffer exceeds the 1 MB workflow limit.")
         request.pattern = squad_registry.normalize_pattern(request.pattern or squad["default_pattern"])
+        if squad["squad_id"] != CODE_SQUAD_ID:
+            pipeline_registry.ensure_runnable(request.pattern)
+            if request.pattern == "lead":
+                LeadPattern.pipeline_for(squad)  # refuse a squad with no lead or a broken pipeline up front
         if not self._capacity.acquire(blocking=False):
             raise RunCapacityError("Orchestration capacity is full. Try again after a run completes.")
         request.trace_id = f"tr_{uuid.uuid4().hex}"
@@ -37427,6 +42283,18 @@ code_squad_pipeline = CodeSquadPipeline()
 pipeline_registry = PipelineRegistry()
 run_service = OrchestrationRunService()
 
+
+def _announce_scratchpad_entry(run_id: str, entry: dict[str, Any], version: int, active: bool) -> None:
+    """SCRATCHPAD_ENTRY on the run's stream for each entry posted while the run is active."""
+    if active and telemetry_bus.has_trace(run_id):
+        telemetry_bus.log_event(run_id, "SCRATCHPAD_ENTRY", entry.get("author") or "orchestrator", "scratchpad", {
+            "entry_id": entry.get("id"), "kind": entry.get("kind"), "author": entry.get("author"),
+            "version": version,
+        })
+
+
+squad_scratchpad.add_listener(_announce_scratchpad_entry)
+
 ````
 
 ## `orchestration/schemas_orchestration.py`
@@ -37459,10 +42327,11 @@ class OrchestrationRequest(BaseModel):
     squad_id: Optional[str] = Field(
         default=None, description="Registered squad to associate with this run"
     )
-    pattern: Optional[Literal["sequential", "fanout", "router"]] = Field(
+    pattern: Optional[Literal["sequential", "fanout", "router", "lead"]] = Field(
         default=None,
         description=(
-            "Legacy execution strategy. All accepted values run sequentially; leave unset for the squad default."
+            "Execution strategy; leave unset for the squad default. 'fanout' and 'router' are legacy "
+            "aliases for 'sequential'. 'lead' squads cannot run until the Lead loop is built."
         ),
     )
     primary_agent: str = Field(
@@ -37480,7 +42349,8 @@ class OrchestrationRequest(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict, description="Custom parameters")
 
 
-SquadPattern = Literal["sequential", "fanout", "router"]
+# 'lead' is accepted so the registry can explain that Lead squads live in squad folders.
+SquadPattern = Literal["sequential", "fanout", "router", "lead"]
 
 
 class SquadCreateRequest(BaseModel):
@@ -37545,102 +42415,6 @@ class CodeSquadRunContext:
     @property
     def query(self) -> str:
         return self.request.user_query
-
-```
-
-## `orchestration/data/orchestration_squad_metrics.json`
-```json
-{
-  "code-squad": {
-    "total_runs": 55,
-    "successful_runs": 29,
-    "failed_runs": 26,
-    "average_duration_ms": 118754.29,
-    "last_duration_ms": 124955,
-    "last_status": "failing"
-  },
-  "rag-squad": {
-    "total_runs": 16,
-    "successful_runs": 14,
-    "failed_runs": 2,
-    "average_duration_ms": 7991.12,
-    "last_duration_ms": 8179,
-    "last_status": "degraded"
-  },
-  "x": {
-    "total_runs": 4,
-    "successful_runs": 4,
-    "failed_runs": 0,
-    "average_duration_ms": 61459.5,
-    "last_duration_ms": 36014,
-    "last_status": "healthy"
-  },
-  "planning": {
-    "total_runs": 1,
-    "successful_runs": 1,
-    "failed_runs": 0,
-    "average_duration_ms": 252775.0,
-    "last_duration_ms": 252775,
-    "last_status": "healthy"
-  }
-}
-
-```
-
-## `orchestration/data/orchestration_squads.json`
-```json
-{
-  "rag-squad": {
-    "squad_id": "rag-squad",
-    "name": "RAG Knowledge Squad",
-    "description": "Retrieves evidence from knowledge branches and prepares grounded answers.",
-    "primary_agent": "rag-presenter",
-    "subagents": [
-      "rag-retriever"
-    ],
-    "default_pattern": "sequential",
-    "max_parallel": 1
-  },
-  "code-squad": {
-    "squad_id": "code-squad",
-    "name": "Code Development Squad",
-    "description": "Plans code work, builds requested changes, and troubleshoots results.",
-    "primary_agent": "code-planer",
-    "subagents": [
-      "code-builder",
-      "tester",
-      "code-troubleshooter"
-    ],
-    "default_pattern": "sequential",
-    "max_parallel": 1
-  },
-  "x": {
-    "squad_id": "x",
-    "name": "x",
-    "description": "",
-    "primary_agent": "planner",
-    "subagents": [
-      "reporter"
-    ],
-    "default_pattern": "sequential",
-    "max_parallel": 1
-  },
-  "planning": {
-    "squad_id": "planning",
-    "name": "Planning",
-    "description": "plan X",
-    "primary_agent": "planning-agent",
-    "subagents": [
-      "analytical-agent",
-      "goals-examiner-agent",
-      "strategist-agent",
-      "prioritization-agent",
-      "task-decomposition-agent"
-    ],
-    "default_pattern": "sequential",
-    "max_parallel": 1
-  }
-}
 
 ```
 
@@ -37767,11 +42541,6 @@ __all__ = [
     "start_document_scanner",
     "start_scan",
 ]
-
-```
-
-## `ragMemory/instructions_for_mcp.md`
-```markdown
 
 ```
 
@@ -38546,6 +43315,20 @@ may contain agent output and code, and are stored locally until cleared.
 The REST endpoints under `/api/agent-memory/squad-scratchpads` list runs and
 read, add notes to, or delete an individual run. An active run cannot be deleted.
 
+### Live following (Lead runs)
+
+- **Entry versions:** each entry carries `seq`, the run's version when it was posted.
+  `GET /api/agent-memory/squad-scratchpads/{run_id}?after_version=N` returns only entries posted after
+  version `N`. Entries written before versions existed count as 0.
+- **Announcements:** while a run is active, every new entry is announced on the run's telemetry
+  stream as a `SCRATCHPAD_ENTRY` event, carrying the entry id, kind, author and version but never its
+  text. The viewer then fetches what is new. The hook is `SquadScratchpadService.add_listener`.
+- **Kinds:** Lead runs post four squad-only kinds: `context` (what a model call was given, as JSON),
+  `decision`, `task` and `result`.
+- **The view:** the dialog's **Context window** view groups the entries by model call. It follows a
+  running run live (**Live** badge, **Follow newest call**) and opens automatically when a Lead run
+  starts.
+
 ## Recalling memory
 
 `read_agent_scratchpad` is a paged recall, so repeated lookups in a long chat
@@ -38667,8 +43450,10 @@ def api_list_squad_scratchpads():
 
 
 @router.get("/api/agent-memory/squad-scratchpads/{run_id}")
-def api_read_squad_scratchpad(run_id: str, kind: str = "", author: str = ""):
-    run = squad_scratchpad.get(run_id, kind=kind, author=author)
+def api_read_squad_scratchpad(run_id: str, kind: str = "", author: str = "", after_version: int | None = None):
+    """A run's entries, newest first; ``after_version`` returns only entries posted after that
+    run version, so a live viewer can fetch just what is new."""
+    run = squad_scratchpad.get(run_id, kind=kind, author=author, after_version=after_version)
     if run is None:
         raise HTTPException(status_code=404, detail="Squad scratchpad not found.")
     return run
@@ -39130,11 +43915,19 @@ class SquadScratchpadService:
     PATH = COMPONENT_ROOT / "data" / "squad_scratchpad.json"
     MAX_ENTRIES = CodeScratchpadService.MAX_ENTRIES
     MAX_CONTENT_CHARS = CodeScratchpadService.MAX_CONTENT_CHARS
-    KINDS = CodeScratchpadService.KINDS
+    # Lead-driven squads add the context each model call received, Lead decisions, task
+    # assignments and member results. The coding scratchpad's kinds are unchanged.
+    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result"}
 
     def __init__(self):
         self._lock = threading.RLock()
         self._active: set[str] = set()
+        self._listeners: list = []
+
+    def add_listener(self, listener) -> None:
+        """Call ``listener(run_id, entry, version, active)`` after every post. Orchestration uses
+        this to announce new entries on a run's live stream; a failing listener is ignored."""
+        self._listeners.append(listener)
 
     def _read(self) -> dict[str, Any]:
         if not self.PATH.is_file():
@@ -39177,9 +43970,18 @@ class SquadScratchpadService:
             runs = self._read()
             if run_id not in runs:
                 raise KeyError(run_id)
+            version = runs[run_id].get("version", 0) + 1
+            # The run version at posting: lets a live viewer fetch only newer entries.
+            entry["seq"] = version
             runs[run_id]["entries"] = (runs[run_id]["entries"] + [entry])[-self.MAX_ENTRIES:]
-            runs[run_id]["version"] = runs[run_id].get("version", 0) + 1
+            runs[run_id]["version"] = version
             self._write(runs)
+            active = run_id in self._active
+        for listener in list(self._listeners):
+            try:
+                listener(run_id, entry, version, active)
+            except Exception:
+                pass
         return entry
 
     def finish(self, run_id: str, status: str) -> None:
@@ -39192,7 +43994,10 @@ class SquadScratchpadService:
             self._write(runs)
             self._active.discard(run_id)
 
-    def get(self, run_id: str, kind: str = "", author: str = "") -> dict[str, Any] | None:
+    def get(self, run_id: str, kind: str = "", author: str = "",
+            after_version: int | None = None) -> dict[str, Any] | None:
+        """A run with its entries, newest first. ``after_version`` keeps only entries posted after
+        that run version (entries written before entries carried a version count as 0)."""
         with self._lock:
             run = self._read().get(run_id)
             active = run_id in self._active
@@ -39203,7 +44008,8 @@ class SquadScratchpadService:
             **run, "status": "interrupted" if run["status"] == "running" and not active else run["status"],
             "total": len(entries),
             "entries": [entry for entry in reversed(entries)
-                        if (not kind or entry["kind"] == kind) and (not author or entry["author"] == author)],
+                        if (not kind or entry["kind"] == kind) and (not author or entry["author"] == author)
+                        and (after_version is None or entry.get("seq", 0) > after_version)],
         }
 
     def list_runs(self) -> list[dict[str, Any]]:
@@ -39427,11 +44233,18 @@ RAG database, the configuration files that record the author's private folder
 paths, and everything the author keeps inside ``workspace/`` other than the
 package source itself. The rules are expressed as patterns rather than as lists
 of personal file names, so the generated documents never disclose them.
+
+On top of those rules, only files that git tracks are documented: the documents
+describe the repository, so untracked and gitignored files (local data, saved
+test results, the library trash, builder drafts, squads a person is still
+building) never appear in them. Without git, the pattern rules alone apply.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39502,6 +44315,30 @@ def _norm(rel: str) -> str:
     return rel.replace("\\", "/")
 
 
+@lru_cache(maxsize=4)
+def _git_tracked(root: str) -> tuple[frozenset[str], frozenset[str]] | None:
+    """The files git tracks under ``root`` (including staged new files) and their folders;
+    None when git is not available, so the pattern rules alone decide."""
+    try:
+        listed = subprocess.run(["git", "ls-files", "-z", "--cached"], cwd=root,
+                                capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    files = frozenset(path.decode("utf-8", "replace") for path in listed.split(b"\0") if path)
+    folders = {"/".join(path.split("/")[:depth]) for path in files for depth in range(1, path.count("/") + 1)}
+    return files, frozenset(folders)
+
+
+def is_tracked_file(rel: str, root: Path = ROOT) -> bool:
+    tracked = _git_tracked(str(root))
+    return tracked is None or _norm(rel) in tracked[0]
+
+
+def is_tracked_dir(rel: str, root: Path = ROOT) -> bool:
+    tracked = _git_tracked(str(root))
+    return tracked is None or _norm(rel) in tracked[1]
+
+
 def is_private_dir(rel: str) -> bool:
     """True for directories that hold local, user-owned content."""
     rel = _norm(rel)
@@ -39555,7 +44392,7 @@ def iter_source_files(root: Path = ROOT):
         kept_dirs = []
         for name in sorted(dirnames):
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if name in EXCLUDE_DIRS or is_private_dir(child):
+            if name in EXCLUDE_DIRS or is_private_dir(child) or not is_tracked_dir(child, root):
                 continue
             kept_dirs.append(name)
         dirnames[:] = kept_dirs
@@ -39563,7 +44400,7 @@ def iter_source_files(root: Path = ROOT):
             if name in EXCLUDE_DIRS or is_skipped_name(name):
                 continue
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if is_private_content(child):
+            if is_private_content(child) or not is_tracked_file(child, root):
                 continue
             path = Path(dirpath) / name
             if not is_included_file(path):
@@ -39579,7 +44416,7 @@ def iter_tree(root: Path = ROOT):
         kept_dirs = []
         for name in sorted(dirnames):
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if name in EXCLUDE_DIRS or is_private_dir(child):
+            if name in EXCLUDE_DIRS or is_private_dir(child) or not is_tracked_dir(child, root):
                 continue
             kept_dirs.append(name)
             entries.append((child, True))
@@ -39588,7 +44425,7 @@ def iter_tree(root: Path = ROOT):
             if name in EXCLUDE_DIRS or is_skipped_name(name):
                 continue
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if is_private_file(child):
+            if is_private_file(child) or not is_tracked_file(child, root):
                 continue
             entries.append((child, False))
     entries.sort(key=lambda item: item[0])
@@ -39638,8 +44475,8 @@ with module-level singletons).
 
 - server.py: FastAPI app entrypoint serving the static UI and mounting every component router
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
-- orchestration/: sequential squad execution, deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
-- squads/: squad definitions and squad-folder management
+- orchestration/: squad execution (ordered and Lead-driven: the LeadPattern decision cycle with schema-enforced JSON decisions, a per-squad pipeline graph, limits and timeouts), deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
+- squads/: squad definitions, squad folders (library/squads/<id>/squad.json is the definition) and the Squad folders builder's one-call save, trash and drafts
 - library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon
@@ -39655,10 +44492,15 @@ with module-level singletons).
 - scripts/: documentation and migration generators
 - app_documentation/: maintained application guide and generated source snapshots
 
-Squad runs use one lead and ordered sub-agent steps. Each step receives the task
-and only the preceding step's result handoff; the lead synthesizes the final
-result. Orchestration runs are serialized and Ollama chat and embedding requests
-share a process-local inference lock."""
+Squads run in one of two patterns. Ordered squads run the sub-agent steps in a
+fixed order: each step receives the task and only the preceding step's result
+handoff, and the lead synthesizes the final result. Lead-driven squads let the
+Lead decide each step: it returns a JSON decision (delegate to an allowed agent,
+or finish), Novous validates it against the squad's pipeline graph and limits,
+runs the sub-agent, saves the result to the run's squad scratchpad, and after
+Finish the Lead writes the final answer (orchestration/LEAD_ORCHESTRATION.md).
+Orchestration runs are serialized and Ollama chat and embedding requests share a
+process-local inference lock."""
 
 
 def get_lang(ext: str) -> str:
@@ -39707,7 +44549,7 @@ def main():
         f.write("Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.\n\n")
         f.write("# NOVOUS APPLICATION SNAPSHOT\n\n")
         f.write("## 1) Overview\n\n")
-        f.write("Novous is a local-first agent workspace with a FastAPI backend and static frontend. It provides agent and tool management, knowledge retrieval, scratchpad memory, sandboxed file utilities, and a CodeBuilder pipeline. Squad runs use an ordered lead-and-sub-agent workflow designed to keep model context focused and serialize local inference work.\n\n")
+        f.write("Novous is a local-first agent workspace with a FastAPI backend and static frontend. It provides agent and tool management, knowledge retrieval, scratchpad memory, sandboxed file utilities, and a CodeBuilder pipeline. Squads run as ordered workflows or as Lead-driven squads, where the Lead picks each next step along a per-squad pipeline and Novous runs the mechanics; both keep model context focused and serialize local inference work.\n\n")
         f.write(f"Key components:\n{KEY_COMPONENTS}\n\n")
         f.write("## 2) Table of Contents\n\n")
         f.write("1. Overview\n")
@@ -39890,7 +44732,30 @@ Open **Squad Development** in the application. The Chat Agent remains available 
 prompt-writing conversations.
 
 **Prompt Starter** opens a separate editor containing the starter definition.
-Its **Novous Generic Prompt** default includes the generated YAML frontmatter and prompt;
+Its template list has four built-in templates:
+- **Novous Generic Prompt** (an agent);
+- **Novous Sub-agent YAML**;
+- **Lead (Novous Generic Lead Prompt)**, from `lead_prompt.md`;
+- **Lead squad sub-agent**, from `lead_subagent_prompt.md`.
+
+The Lead template mentions the squad's agents through `[SQUAD AGENTS]` and never tells the Lead
+how to call them. While it is open, AI fill writes Lead-specific Responsibilities and Execution
+Instructions. `[SQUAD NAME]`, `[SQUAD OBJECTIVE]` and `[SQUAD AGENTS]` are seeds, so AI fill never
+generates them.
+
+The Squad folders builder opens the Prompt Starter in draft mode, in its pop-out window:
+- **Opening:** clicking an agent on the canvas loads that agent's prompt, with its name, role and tools
+  as frontmatter.
+- **Tools:** **+ Add tools** works for sub-agents, and the picker has a **New tool…** button that
+  opens the Tool Builder for that agent.
+- **Edits:** they go back to the builder by themselves, so nothing is created as files here.
+- **Saving:** **Save squad** saves the whole squad from the window. While the squad is incomplete,
+  the builder keeps the work as a draft.
+
+See `orchestration/LEAD_ORCHESTRATION.md`, sections 8, 12 and 13. Section 8 also covers the Squad
+notepad section that Novous adds for members with the squad notepad tools.
+
+The **Novous Generic Prompt** default includes the generated YAML frontmatter and prompt;
 the sub-agent editor edits its generated prompt body while creation writes the
 standard sub-agent YAML metadata and tools. **Add tools** opens the categorized,
 filterable multi-select tool chooser used by the Editor Prompt Library. Selected
@@ -39985,6 +44850,20 @@ from core_engine.schemas_core_engine import AgentProfile
 from squad_developement import flow_design
 
 GENERIC_PROMPT_PATH = flow_design.ROOT / "generic_prompt.md"
+# Lead squads (orchestration/LEAD_ORCHESTRATION.md, section 12): the Lead's full definition and
+# the prompt body for a Lead squad's sub-agents.
+LEAD_PROMPT_PATH = flow_design.ROOT / "lead_prompt.md"
+LEAD_SUBAGENT_PROMPT_PATH = flow_design.ROOT / "lead_subagent_prompt.md"
+
+
+def lead_templates() -> dict:
+    """The Prompt Starter's Lead templates, keyed like its other defaults."""
+    found = {}
+    for key, path in (("lead", LEAD_PROMPT_PATH), ("lead_subagent", LEAD_SUBAGENT_PROMPT_PATH)):
+        if path.is_symlink():
+            raise ValueError("Prompt templates cannot be symbolic links.")
+        found[key] = {"prompt": path.read_text(encoding="utf-8")}
+    return found
 
 
 def get_generic_prompt() -> str:
@@ -40663,6 +45542,7 @@ def starter_defaults():
     return {
         "agent": invoke(agent_management.render_prompt_starter_definition),
         "subagent": invoke(squad_registry.default_subagent_template),
+        **invoke(agent_design.lead_templates),  # "lead" and "lead_subagent"
     }
 
 
@@ -40801,6 +45681,73 @@ def get_run(trace_id: str):
     if result is None:
         raise HTTPException(status_code=404, detail="Run is not complete.")
     return result
+
+```
+
+## `squad_developement/lead_prompt.md`
+```markdown
+---
+id: "[AGENT ID]"
+name: "[AGENT NAME]"
+description: ""
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools: []
+---
+
+# [AGENT NAME]
+
+## Role
+You are the Lead of the [SQUAD NAME] squad, responsible for coordinating its agents.
+
+## Purpose
+Coordinate the squad's specialized agents to accomplish the objective: [SQUAD OBJECTIVE].
+
+## Squad Agents
+[SQUAD AGENTS]
+
+## Responsibilities
+[RESPONSIBILITIES]
+
+## Execution Instructions
+[EXECUTION INSTRUCTIONS]
+
+## Boundaries
+- Operate within Novous orchestration controls.
+- Use only the agents Novous lists as available.
+- Review each agent's result before deciding the next step.
+- Do not fabricate results or completion.
+
+## Communication
+Communicate clearly, review findings, and consolidate the final output.
+
+```
+
+## `squad_developement/lead_subagent_prompt.md`
+```markdown
+# [SUB-AGENT NAME]
+
+## Role
+[ROLE]
+
+## Purpose
+[PURPOSE]
+
+## Instructions
+[INSTRUCTIONS]
+
+## Output Format
+[OUTPUT FORMAT]
+Return your result as your reply. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+
+## Boundaries
+- Work only on the task the Lead assigned in this turn.
+- Use only the tools listed for you, and check each tool result before relying on it.
+- If a tool fails or information is missing, say so in your reply instead of guessing.
+- Do not call or delegate to other agents; Novous coordinates the squad.
+- Do not claim to have read, written or changed anything unless a tool result confirms it.
 
 ```
 
@@ -41387,45 +46334,67 @@ __all__ = ["router"]
 
 ## `squads/interface_squad_folders.py`
 ```python
-"""Squads doorway: FastAPI routes for metadata squad folders."""
+"""Squads doorway: FastAPI routes for squad folders (``library/squads/<id>/``)."""
 
 from fastapi import APIRouter, HTTPException
 
 from squads.logic_squad_folders import squad_manager
-from squads.schemas_squad_folders import SquadRenameRequest, SquadRequest
+from squads.logic_squads import squad_architect
+from squads.schemas_squad_folders import SquadDraftSave, SquadFolderSave, SquadRenameRequest, SquadRequest
 
 router = APIRouter(tags=["Squad folders"])
 
 
+def _invoke(func, *args):
+    try:
+        return func(*args)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/api/squads")
 def api_list_squads():
-    return {"squads": squad_manager.list_squads()}
+    return {"squads": _invoke(squad_architect.list_folders)}
+
+
+@router.get("/api/squads/{squad_id}")
+def api_get_squad(squad_id: str):
+    return _invoke(squad_architect.folder_detail, squad_id)
 
 
 @router.post("/api/squads/create")
 def api_create_squad(req: SquadRequest):
-    try:
-        return squad_manager.create_squad(req.name, req.description)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _invoke(squad_architect.create_folder, req.name, req.description)
+
+
+@router.put("/api/squads/{squad_id}")
+def api_save_squad(squad_id: str, req: SquadFolderSave):
+    return _invoke(squad_architect.save_folder, squad_id, req)
+
+
+@router.put("/api/squads/{squad_id}/draft")
+def api_save_squad_draft(squad_id: str, req: SquadDraftSave):
+    """Keep the builder's unsaved work; it is restored when the squad is opened again."""
+    return _invoke(squad_manager.write_draft, squad_id, req.data, req.base)
+
+
+@router.delete("/api/squads/{squad_id}/draft")
+def api_delete_squad_draft(squad_id: str):
+    return {"deleted": _invoke(squad_manager.delete_draft, squad_id)}
 
 
 @router.post("/api/squads/rename")
 def api_rename_squad(req: SquadRenameRequest):
-    try:
-        return squad_manager.rename_squad(req.name, req.new_name)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _invoke(squad_manager.rename_squad, req.name, req.new_name)
 
 
 @router.post("/api/squads/delete")
 def api_delete_squad(req: SquadRequest):
-    try:
-        return squad_manager.delete_squad(req.name)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _invoke(squad_architect.delete_folder, req.name)
 
 ```
 
@@ -41546,90 +46515,429 @@ def detach_agent_tool(request: ToolAssignmentRequest):
 
 ## `squads/logic_squad_folders.py`
 ```python
-"""Metadata-folder management for squads in the Workspace tree."""
+"""Squad folders: one folder per squad under ``library/squads/<id>/``.
 
+A squad folder holds the squad's lead (``.md``), its sub-agents (``.yaml``) and ``squad.json``.
+A ``squad.json`` with a ``pattern`` key is the squad's full definition, and that alone makes it a
+squad. One with only ``name`` and ``description`` is a folder not yet saved as a squad.
+
+This module does folder and file work only and imports nothing from the registry at module level.
+``orchestration`` reads definitions from here, and ``squads.logic_squads`` composes it with the
+registry and the agent library."""
+
+import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+START, FINISH = "START", "FINISH"
+DEFINITION_FILE = "squad.json"
+DEFINITION_VERSION = 1
+# The builder's unsaved work for a squad (gitignored); a successful save removes it.
+DRAFT_FILE = ".builder-draft.json"
+DRAFT_MAX_BYTES = 2_000_000
+
+# Ranges for per-node settings and run limits a pipeline may override.
+NODE_LIMITS = {"max_calls": (1, 20), "timeout_s": (10, 3600)}
+PIPELINE_LIMITS = {
+    "max_cycles": (1, 50),
+    "max_invalid_retries": (0, 5),
+    "lead_timeout_s": (10, 1800),
+    "run_timeout_s": (60, 21600),
+}
+
+
+# --- Pipelines ---------------------------------------------------------------------------
+
+def derive_linear_pipeline(members: list[str]) -> dict[str, Any]:
+    """START -> m1 -> ... -> mN -> FINISH, for a squad without a drawn pipeline."""
+    chain = [START, *members, FINISH]
+    return {
+        "nodes": [{"agent": member} for member in members],
+        "edges": [[source, target] for source, target in zip(chain, chain[1:])],
+        "limits": {},
+        "layout": {},
+    }
+
+
+def normalize_pipeline(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Canonical pipeline shape: nodes keep known keys only, edges are [from, to] lists."""
+    raw = raw or {}
+    nodes = []
+    for node in raw.get("nodes") or []:
+        if isinstance(node, dict):
+            clean = {"agent": node.get("agent")}
+            for key in NODE_LIMITS:
+                if node.get(key) is not None:
+                    clean[key] = node[key]
+            nodes.append(clean)
+        else:
+            nodes.append(node)
+    edges = [list(edge) if isinstance(edge, (list, tuple)) else edge for edge in raw.get("edges") or []]
+    limits = raw.get("limits") or {}
+    layout = raw.get("layout") or {}
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "limits": dict(limits) if isinstance(limits, dict) else limits,
+        "layout": dict(layout) if isinstance(layout, dict) else layout,
+    }
+
+
+def _reachable(pairs: list[tuple[str, str]]) -> set[str]:
+    seen, todo = set(), [START]
+    while todo:
+        current = todo.pop()
+        for source, target in pairs:
+            if source == current and target not in seen:
+                seen.add(target)
+                todo.append(target)
+    return seen
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str]) -> list[str]:
+    """Every rule a pipeline breaks, as user-facing messages (empty when it is valid)."""
+    nodes, edges = pipeline.get("nodes"), pipeline.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return ["The pipeline needs a list of nodes and a list of edges."]
+    errors: list[str] = []
+    agents: list[str] = []
+    for node in nodes:
+        agent = node.get("agent") if isinstance(node, dict) else None
+        if not isinstance(agent, str) or not agent:
+            errors.append("Every pipeline node needs an agent id.")
+            continue
+        agents.append(agent)
+        for key, (low, high) in NODE_LIMITS.items():
+            value = node.get(key)
+            if value is not None and (not _is_count(value) or not low <= value <= high):
+                errors.append(f"Node '{agent}': {key} must be a whole number from {low} to {high}.")
+    unique = list(dict.fromkeys(agents))
+    repeated = [agent for agent in unique if agents.count(agent) > 1]
+    if repeated:
+        errors.append(f"An agent can appear only once in the pipeline: {', '.join(repeated)}.")
+    if lead and lead in unique:
+        errors.append(f"The lead '{lead}' cannot be a pipeline node.")
+    strangers = [agent for agent in unique if agent not in members and agent != lead]
+    if strangers:
+        errors.append(f"Pipeline nodes must be squad members: {', '.join(strangers)}.")
+
+    known = set(unique)
+    pairs: list[tuple[str, str]] = []
+    for edge in edges:
+        if not (isinstance(edge, list) and len(edge) == 2 and all(isinstance(part, str) for part in edge)):
+            errors.append("Every pipeline edge must be a [from, to] pair.")
+            continue
+        source, target = edge
+        if target == START:
+            errors.append("No edge may lead into START.")
+        elif source == FINISH:
+            errors.append("No edge may leave FINISH.")
+        elif source != START and source not in known:
+            errors.append(f"Edge from '{source}', which is not a pipeline node.")
+        elif target != FINISH and target not in known:
+            errors.append(f"Edge to '{target}', which is not a pipeline node.")
+        elif (source, target) in pairs:
+            errors.append(f"Duplicate edge {source} -> {target}.")
+        else:
+            pairs.append((source, target))
+    if not any(source == START for source, _ in pairs):
+        errors.append("START needs at least one outgoing edge.")
+    reachable = _reachable(pairs)
+    unreachable = [agent for agent in unique if agent not in reachable]
+    if unreachable:
+        errors.append(f"Not reachable from START: {', '.join(unreachable)}.")
+    if FINISH not in reachable:
+        errors.append("FINISH is not reachable from START.")
+
+    limits = pipeline.get("limits", {})
+    if not isinstance(limits, dict):
+        errors.append("Pipeline limits must be a mapping.")
+    else:
+        for key, value in limits.items():
+            if key not in PIPELINE_LIMITS:
+                errors.append(f"Unknown pipeline limit '{key}'; known limits: {', '.join(PIPELINE_LIMITS)}.")
+                continue
+            low, high = PIPELINE_LIMITS[key]
+            if not _is_count(value) or not low <= value <= high:
+                errors.append(f"Limit {key} must be a whole number from {low} to {high}.")
+    layout = pipeline.get("layout", {})
+    if not isinstance(layout, dict) or not all(
+        isinstance(point, dict) and all(isinstance(point.get(axis), (int, float)) for axis in ("x", "y"))
+        for point in layout.values()
+    ):
+        errors.append("Pipeline layout must map node ids to {x, y} positions.")
+    return list(dict.fromkeys(errors))
+
+
+# --- Folders -----------------------------------------------------------------------------
 
 class SquadManager:
-    """Manage squad metadata folders under ``workspace/squads``."""
+    """Manage squad folders under ``library/squads``."""
 
-    SQUAD_ROOT = Path(__file__).resolve().parents[1] / "workspace" / "squads"
+    SQUAD_ROOT = REPO_ROOT / "library" / "squads"
+    # Deleted squads are moved here; the library scanner skips dot-folders.
+    TRASH_ROOT = REPO_ROOT / "library" / ".trash"
+    # Where the former metadata-only squad folders lived.
+    LEGACY_ROOT = REPO_ROOT / "workspace" / "squads"
+    ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     _NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,63}$")
 
-    def _slug(self, name: str) -> str:
+    @staticmethod
+    def slug(name: str) -> str:
         return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
 
-    def _validate(self, name: str) -> str:
+    def _validate_name(self, name: str) -> str:
         name = name.strip()
         if not self._NAME_PATTERN.match(name):
             raise ValueError("Squad name must be 1-64 chars (letters, digits, spaces, '-', '_').")
         return name
 
-    def list_squads(self) -> list[dict]:
-        squads = []
+    def folder(self, squad_id: str) -> Path:
+        """The folder path for a squad id (it may not exist yet)."""
+        if not isinstance(squad_id, str) or not self.ID_PATTERN.match(squad_id):
+            raise ValueError("Squad ids use lowercase letters, digits, '-' or '_' (max 64).")
+        path = self.SQUAD_ROOT / squad_id
+        if path.is_symlink():
+            raise ValueError("Squad folders cannot be symbolic links.")
+        return path
+
+    def _folder_ids(self) -> list[str]:
         if not self.SQUAD_ROOT.is_dir():
-            return squads
-        for child in sorted(self.SQUAD_ROOT.iterdir(), key=lambda path: path.name.lower()):
-            if not child.is_dir():
+            return []
+        return sorted(
+            (child.name for child in self.SQUAD_ROOT.iterdir()
+             if child.is_dir() and not child.is_symlink() and self.ID_PATTERN.match(child.name)),
+            key=str.lower,
+        )
+
+    def resolve(self, name_or_id: str) -> str | None:
+        """A folder id from an id, a name's slug, or a saved display name."""
+        value = str(name_or_id or "").strip()
+        ids = self._folder_ids()
+        if value in ids:
+            return value
+        if self.slug(value) in ids:
+            return self.slug(value)
+        for squad_id in ids:
+            try:
+                data = self.read_definition(squad_id) or {}
+            except ValueError:
                 continue
-            meta_file = child / "squad.json"
-            if meta_file.is_file():
-                try:
-                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    meta = {}
-            else:
-                meta = {}
-            squads.append({
-                "id": child.name,
-                "name": meta.get("name", child.name),
-                "description": meta.get("description", ""),
-                "path": f"squads/{child.name}",
+            if str(data.get("name", "")).strip().lower() == value.lower():
+                return squad_id
+        return None
+
+    def read_definition(self, squad_id: str) -> dict[str, Any] | None:
+        """The folder's ``squad.json``; None when there is none. Raises ValueError when unreadable."""
+        path = self.folder(squad_id) / DEFINITION_FILE
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read {squad_id}/{DEFINITION_FILE}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{squad_id}/{DEFINITION_FILE} must contain a JSON object.")
+        data["id"] = squad_id
+        return data
+
+    def definitions(self) -> dict[str, dict[str, Any]]:
+        """Every folder whose ``squad.json`` is a full squad definition (it has a ``pattern``).
+        A folder whose file cannot be read is skipped here and reported by ``list_squads``."""
+        found = {}
+        for squad_id in self._folder_ids():
+            try:
+                data = self.read_definition(squad_id)
+            except ValueError:
+                continue
+            if data and data.get("pattern"):
+                found[squad_id] = data
+        return found
+
+    def write_definition(self, squad_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Atomically write ``squad.json`` with a stable key order."""
+        folder = self.folder(squad_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        order = ["version", "id", "name", "description", "objective", "pattern", "lead", "members", "pipeline"]
+        record = {"version": DEFINITION_VERSION, **data, "id": squad_id}
+        ordered = {key: record[key] for key in order if key in record}
+        ordered.update({key: value for key, value in record.items() if key not in ordered})
+        self._write_json(folder / DEFINITION_FILE, ordered, prefix=".squad.")
+        return ordered
+
+    @staticmethod
+    def _write_json(path: Path, data: Any, prefix: str) -> None:
+        handle, temporary = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=path.parent)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+            os.replace(temporary, path)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+            raise
+
+    def definition_version(self, squad_id: str) -> str:
+        """A short fingerprint of ``squad.json`` (empty when there is none), to tell whether the saved
+        squad changed after a builder draft was made."""
+        path = self.folder(squad_id) / DEFINITION_FILE
+        return hashlib.sha1(path.read_bytes()).hexdigest()[:12] if path.is_file() else ""
+
+    # --- Builder drafts: unsaved work kept so an unfinished squad can be continued later ----
+
+    def read_draft(self, squad_id: str) -> dict[str, Any] | None:
+        """The builder's unsaved draft for a squad, or None (also when the file is unreadable)."""
+        path = self.folder(squad_id) / DRAFT_FILE
+        if not path.is_file():
+            return None
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return stored if isinstance(stored, dict) and isinstance(stored.get("data"), dict) else None
+
+    def write_draft(self, squad_id: str, data: dict[str, Any], base: str = "") -> dict[str, Any]:
+        """Keep the builder's draft (any JSON object up to 2 MB) next to the squad's definition."""
+        folder = self.folder(squad_id)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Squad folder not found: {squad_id}")
+        if not isinstance(data, dict):
+            raise ValueError("A squad draft must be a JSON object.")
+        stored = {
+            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "base": str(base or "")[:64],
+            "data": data,
+        }
+        if len(json.dumps(stored, ensure_ascii=False).encode("utf-8")) > DRAFT_MAX_BYTES:
+            raise ValueError("The squad draft is larger than 2 MB.")
+        self._write_json(folder / DRAFT_FILE, stored, prefix=".draft.")
+        return {"saved_at": stored["saved_at"], "base": stored["base"]}
+
+    def delete_draft(self, squad_id: str) -> bool:
+        path = self.folder(squad_id) / DRAFT_FILE
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+
+    def list_squads(self) -> list[dict[str, Any]]:
+        squads = []
+        for squad_id in self._folder_ids():
+            entry = {
+                "id": squad_id, "name": squad_id, "description": "",
+                "path": f"library/squads/{squad_id}", "pattern": "", "lead": "", "members": 0,
+                "has_definition": False, "error": "",
+            }
+            try:
+                data = self.read_definition(squad_id) or {}
+            except ValueError as exc:
+                data, entry["error"] = {}, str(exc)
+            members = data.get("members")
+            entry.update({
+                "name": str(data.get("name") or squad_id),
+                "description": str(data.get("description") or ""),
+                "pattern": str(data.get("pattern") or ""),
+                "lead": str(data.get("lead") or ""),
+                "members": len(members) if isinstance(members, list) else 0,
+                "has_definition": bool(data.get("pattern")),
             })
+            squads.append(entry)
         return squads
 
-    def create_squad(self, name: str, description: str = "") -> dict:
-        name = self._validate(name)
-        slug = self._slug(name)
-        squad_dir = self.SQUAD_ROOT / slug
-        if squad_dir.exists():
+    def create_squad(self, name: str, description: str = "") -> dict[str, Any]:
+        """Create a folder with a skeleton ``squad.json`` (not a squad until it is saved)."""
+        name = self._validate_name(name)
+        squad_id = self.slug(name)
+        folder = self.folder(squad_id)
+        if folder.exists():
             raise ValueError(f"Squad already exists: {name}")
-        squad_dir.mkdir(parents=True)
-        meta = {"name": name, "description": description.strip(), "id": slug}
-        (squad_dir / "squad.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        folder.mkdir(parents=True)
+        meta = self.write_definition(squad_id, {"name": name, "description": description.strip()})
         return {"created": True, "squad": meta}
 
-    def rename_squad(self, old_name: str, new_name: str) -> dict:
-        new_name = self._validate(new_name)
-        src = self.SQUAD_ROOT / self._slug(old_name)
-        if not src.is_dir():
-            raise FileNotFoundError(f"Squad not found: {old_name}")
-        dst = self.SQUAD_ROOT / self._slug(new_name)
-        if dst.exists():
-            raise ValueError(f"Squad already exists: {new_name}")
-        src.rename(dst)
-        meta_file = dst / "squad.json"
-        meta = {}
-        if meta_file.is_file():
-            try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                meta = {}
-        meta["name"] = new_name
-        meta["id"] = dst.name
-        meta_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-        return {"renamed": True, "squad": meta}
-
-    def delete_squad(self, name: str) -> dict:
-        squad_dir = self.SQUAD_ROOT / self._slug(name)
-        if not squad_dir.is_dir():
+    def rename_squad(self, name: str, new_name: str) -> dict[str, Any]:
+        """Change a squad's display name. The folder id stays, so registry keys and metrics hold."""
+        squad_id = self.resolve(name)
+        if squad_id is None:
             raise FileNotFoundError(f"Squad not found: {name}")
-        shutil.rmtree(squad_dir)
-        return {"deleted": True, "id": squad_dir.name}
+        new_name = self._validate_name(new_name)
+        data = self.read_definition(squad_id) or {}
+        data["name"] = new_name
+        return {"renamed": True, "squad": self.write_definition(squad_id, data)}
+
+    @staticmethod
+    def builtin_ids() -> frozenset[str]:
+        from orchestration.logic_orchestration import squad_registry  # lazy: avoids an import cycle
+
+        return frozenset(squad_registry.DEFAULT_DEFINITIONS)
+
+    def _trash_target(self, label: str, extension: str = "") -> Path:
+        """A free ``library/.trash/<label>-<timestamp>[-n]<extension>`` path."""
+        self.TRASH_ROOT.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = self.TRASH_ROOT / f"{label}-{stamp}{extension}"
+        suffix = 2
+        while target.exists():
+            target = self.TRASH_ROOT / f"{label}-{stamp}-{suffix}{extension}"
+            suffix += 1
+        return target
+
+    @staticmethod
+    def _shown(path: Path) -> str:
+        return path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path)
+
+    def delete_squad(self, name: str) -> dict[str, Any]:
+        """Move a squad folder to ``library/.trash/<id>-<timestamp>/``; built-in squads are refused."""
+        squad_id = self.resolve(name)
+        if squad_id is None:
+            raise FileNotFoundError(f"Squad not found: {name}")
+        if squad_id in self.builtin_ids():
+            raise ValueError(f"'{squad_id}' is a built-in squad and cannot be deleted.")
+        target = self._trash_target(squad_id)
+        shutil.move(str(self.folder(squad_id)), str(target))
+        return {"deleted": True, "id": squad_id, "trash": self._shown(target)}
+
+    def trash_file(self, squad_id: str, path: Path) -> str:
+        """Move one agent file out of a squad folder to ``library/.trash/<id>-<name>-<timestamp><ext>``."""
+        folder = self.folder(squad_id)
+        if path.is_symlink() or not path.is_file() or path.parent.resolve() != folder.resolve():
+            raise ValueError(f"{path.name} is not a file in the squad folder '{squad_id}'.")
+        target = self._trash_target(f"{squad_id}-{path.stem}", path.suffix)
+        shutil.move(str(path), str(target))
+        return self._shown(target)
+
+    def migrate_legacy(self) -> list[str]:
+        """Move ``workspace/squads/<x>/squad.json`` into ``library/squads/<x>/`` once each."""
+        moved = []
+        if not self.LEGACY_ROOT.is_dir():
+            return moved
+        for child in sorted(self.LEGACY_ROOT.iterdir()):
+            source = child / DEFINITION_FILE
+            if not child.is_dir() or child.is_symlink() or not source.is_file() or not self.ID_PATTERN.match(child.name):
+                continue
+            target = self.SQUAD_ROOT / child.name / DEFINITION_FILE
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+            moved.append(child.name)
+            if not any(child.iterdir()):
+                child.rmdir()
+        if self.LEGACY_ROOT.is_dir() and not any(self.LEGACY_ROOT.iterdir()):
+            self.LEGACY_ROOT.rmdir()
+        return moved
 
 
 squad_manager = SquadManager()
@@ -41650,12 +46958,22 @@ each concern; it never runs an LLM itself:
 - registered tools                 -> ``core_engine.tool_catalog``
 """
 
+import json
+import re
+from pathlib import Path
 from typing import Any
 
+import yaml
+
+from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
-from orchestration.logic_orchestration import CODE_SQUAD_ID, squad_registry
+from orchestration.logic_orchestration import CODE_SQUAD_ID, PROGRAMMATIC_SQUAD_STEPS, squad_registry
+from squads.logic_squad_folders import (
+    DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
+)
+from squads.schemas_squad_folders import FolderAgentDraft, SquadFolderSave
 from squads.schemas_squads import BlueprintValidation, SquadBlueprint, SquadMember
 
 # Tools the workflow uses for scratchpad inspection and member handoffs.
@@ -41937,6 +47255,338 @@ class SquadArchitect:
             return self.describe_agent(created.get("subagent_id") or agent_id)
         raise ValueError(f"Unknown member kind: {kind}")
 
+    # --- Squad folders (library/squads/<id>/) ----------------------------------------
+
+    DEFAULT_MODEL = "qwen2.5-coder:14b"
+    _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/-]{1,100}$")
+    # Markdown frontmatter is read by a line parser that strips quotes but does not unescape.
+    _UNSAFE_LABEL = re.compile(r'["\\\r\n]')
+
+    def list_folders(self) -> list[dict[str, Any]]:
+        """Every squad folder with its registry state: what the Squad folders page lists."""
+        folders = squad_manager.list_squads()
+        squads = {squad["squad_id"]: squad for squad in squad_registry.list_squads()}
+        builtin = squad_manager.builtin_ids()
+        for entry in folders:
+            squad = squads.get(entry["id"])
+            entry["registered"] = squad is not None
+            entry["builtin"] = entry["id"] in builtin
+            entry["dedicated_pipeline"] = entry["id"] == CODE_SQUAD_ID
+            entry["health"] = squad["metrics"]["last_status"] if squad else ""
+            if squad and not entry["has_definition"]:
+                entry.update({
+                    "name": squad["name"], "description": squad.get("description", ""),
+                    "pattern": squad["default_pattern"], "lead": squad.get("primary_agent", ""),
+                    "members": len(squad.get("subagents", [])),
+                })
+        return folders
+
+    def create_folder(self, name: str, description: str = "") -> dict[str, Any]:
+        """A new, empty squad folder; refuses an id a registry-only squad already uses."""
+        squad_id = squad_manager.slug(name)
+        if squad_id and squad_registry.get_squad(squad_id) and not squad_manager.folder(squad_id).exists():
+            raise ValueError(f"A registered squad already uses the id '{squad_id}'; choose another name.")
+        return squad_manager.create_squad(name, description)
+
+    def folder_detail(self, squad_id: str) -> dict[str, Any]:
+        """A squad folder for the builder: its definition, pipeline and each node with its prompt."""
+        folder = squad_manager.folder(squad_id)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Squad folder not found: {squad_id}")
+        data = squad_manager.read_definition(squad_id) or {}
+        registered = squad_registry.get_squad(squad_id)
+        if data.get("pattern"):
+            definition = dict(data)
+        else:
+            source = registered or {}
+            definition = {
+                "version": 1, "id": squad_id,
+                "name": data.get("name") or source.get("name") or squad_id,
+                "description": data.get("description", source.get("description", "")),
+                "objective": "", "pattern": source.get("default_pattern", ""),
+                "lead": source.get("primary_agent", ""), "members": list(source.get("subagents", [])),
+            }
+        lead = str(definition.get("lead") or "")
+        members = [str(member) for member in definition.get("members") or []]
+        stored = definition.get("pipeline")
+        pipeline = normalize_pipeline(stored) if isinstance(stored, dict) else derive_linear_pipeline(members)
+        nodes = {}
+        with library_sources.prefer_folder(folder):
+            for agent_id in [agent for agent in [lead, *members] if agent]:
+                nodes[agent_id] = self._folder_node(folder, agent_id)
+        return {
+            "squad": {**definition, "pipeline": pipeline},
+            "has_definition": bool(data.get("pattern")),
+            "registered": registered is not None,
+            "builtin": squad_id in squad_manager.builtin_ids(),
+            "dedicated_pipeline": squad_id == CODE_SQUAD_ID,
+            "pipeline_errors": validate_pipeline(pipeline, lead, members) if (lead or members) else [],
+            "nodes": nodes,
+            "version": squad_manager.definition_version(squad_id),
+            "draft": squad_manager.read_draft(squad_id),
+        }
+
+    def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
+        if agent_id in PROGRAMMATIC_SQUAD_STEPS:
+            return {"id": agent_id, "kind": "programmatic", "name": agent_id, "in_folder": False}
+        node = self._describe_or_none(agent_id)
+        if node is None:
+            return {"id": agent_id, "missing": True}
+        kind = agent_library.definition_kind(agent_id)
+        path = agent_library._definition_file(kind, agent_id)
+        if kind == "prompt":
+            model = agent_library.load_agent_definition_from_md(path).model
+        else:
+            model = str(agent_library.parse_subagent_yaml(agent_id)[0].get("model") or "")
+        return {
+            **node, "model": model, "prompt": self.get_agent_prompt(agent_id) or "",
+            "in_folder": path.parent.resolve() == folder.resolve(),
+        }
+
+    def save_folder(self, squad_id: str, draft: SquadFolderSave) -> dict[str, Any]:
+        """Save the whole squad-builder draft: validate everything, write the agent files and then
+        squad.json. A failure part-way restores every file this call changed or created."""
+        folder = squad_manager.folder(squad_id)
+        if squad_id == CODE_SQUAD_ID:
+            raise ValueError("code-squad runs its own plan/build/test/fix pipeline and cannot be redefined here.")
+        plan, pipeline = self._plan_folder_save(folder, draft)
+        member_ids = [member.agent_id for member in draft.members]
+        removed = self._removed_agents(squad_id, {draft.lead.agent_id, *member_ids})
+        created: list[Path] = []
+        backups: dict[Path, bytes] = {}
+        created_folder = not folder.exists()
+        definition_path = folder / DEFINITION_FILE
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if definition_path.exists():
+                backups[definition_path] = definition_path.read_bytes()
+            with library_sources.prefer_folder(folder):
+                for kind, agent, path, exists in plan:
+                    if exists:
+                        backups[path] = path.read_bytes()
+                        self._update_agent_file(kind, path, agent)
+                    else:
+                        self._create_agent_file(kind, path, agent)
+                        created.append(path)
+                    agent_library.set_agent_tools(kind, agent.agent_id, list(agent.tools), mode="agent")
+                    self._check_agent_file(kind, path, agent)
+                squad_registry._validate_definition(draft.name, draft.lead.agent_id, member_ids)
+            if definition_path not in backups:
+                created.append(definition_path)
+            squad_manager.write_definition(squad_id, {
+                "name": draft.name.strip(),
+                "description": draft.description.strip(),
+                "objective": draft.objective.strip(),
+                "pattern": "lead",
+                "lead": draft.lead.agent_id,
+                "members": member_ids,
+                "pipeline": pipeline,
+            })
+        except Exception:
+            for path, content in backups.items():
+                path.write_bytes(content)
+            for path in reversed(created):
+                path.unlink(missing_ok=True)
+            if created_folder and folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+            raise
+        removed_files = self._trash_removed_agents(squad_id, folder, removed)
+        squad_manager.delete_draft(squad_id)  # the unsaved work is now the saved squad
+        return {**self.folder_detail(squad_id), "removed_files": removed_files}
+
+    @staticmethod
+    def _removed_agents(squad_id: str, kept: set[str]) -> list[str]:
+        """Agents the saved definition had (Lead or member) that this save leaves out."""
+        try:
+            previous = squad_manager.read_definition(squad_id) or {}
+        except ValueError:
+            return []
+        if not previous.get("pattern"):
+            return []
+        before = [previous.get("lead"), *(previous.get("members") or [])]
+        return [agent_id for agent_id in dict.fromkeys(before)
+                if isinstance(agent_id, str) and agent_id and agent_id not in kept]
+
+    def _trash_removed_agents(self, squad_id: str, folder: Path, removed: list[str]) -> list[dict[str, str]]:
+        """Runs after squad.json is saved. Files of removed agents in this squad's folder move to
+        library/.trash, except in built-in squads or while another squad still uses the agent."""
+        if not removed:
+            return []
+        builtin = squad_id in squad_manager.builtin_ids()
+        users: dict[str, str] = {}
+        for squad in squad_registry.list_squads():
+            if squad["squad_id"] != squad_id:
+                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+                    users.setdefault(agent_id, squad["squad_id"])
+        results = []
+        for agent_id in removed:
+            for path in (folder / f"{agent_id}.md", folder / f"{agent_id}.yaml"):
+                if not path.is_file():
+                    continue
+                entry = {"agent_id": agent_id, "file": path.name}
+                if builtin:
+                    entry["kept"] = "built-in squads keep their agent files"
+                elif agent_id in users:
+                    entry["kept"] = f"squad '{users[agent_id]}' still uses it"
+                else:
+                    try:
+                        entry["trash"] = squad_manager.trash_file(squad_id, path)
+                    except (OSError, ValueError) as exc:
+                        entry["kept"] = f"it could not be moved ({exc})"
+                results.append(entry)
+        return results
+
+    def _plan_folder_save(self, folder: Path, draft: SquadFolderSave) -> tuple[list[tuple], dict[str, Any]]:
+        """Check the whole draft before anything is written; every problem is reported at once."""
+        errors: list[str] = []
+        agents = [("prompt", draft.lead), *(("subagent", member) for member in draft.members)]
+        ids = [agent.agent_id for _, agent in agents]
+        repeated = sorted({agent_id for agent_id in ids if ids.count(agent_id) > 1})
+        if repeated:
+            errors.append(f"Each agent id may appear once (the lead is not a member): {', '.join(repeated)}.")
+        if not draft.name.strip():
+            errors.append("Squad name is required.")
+        plan = []
+        for kind, agent in agents:
+            label = "Lead" if kind == "prompt" else f"Member '{agent.agent_id}'"
+            if not agent_management._ID_PATTERN.match(agent.agent_id):
+                errors.append(f"{label}: ids use lowercase letters, digits, '-' or '_' (max 64).")
+                continue
+            if not agent.name.strip():
+                errors.append(f"{label}: a name is required.")
+            if self._UNSAFE_LABEL.search(agent.name) or self._UNSAFE_LABEL.search(agent.description):
+                errors.append(f"{label}: names and descriptions cannot contain double quotes, backslashes or line breaks.")
+            if agent.model and not self._MODEL_PATTERN.match(agent.model):
+                errors.append(f"{label}: '{agent.model}' is not a valid model name.")
+            if len(set(agent.tools)) != len(agent.tools):
+                errors.append(f"{label}: tools must not repeat.")
+            if "call_subagent" in agent.tools:
+                errors.append(f"{label}: call_subagent is not allowed; Novous starts squad agents itself.")
+            unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
+            if unknown:
+                errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
+            if kind == "subagent" and agent.agent_id in PROGRAMMATIC_SQUAD_STEPS:
+                if agent.tools:
+                    errors.append(f"{label} is a programmatic step and takes no tools.")
+                continue
+            local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
+            other = (agent_library.find_subagent_file if kind == "prompt" else agent_library.find_library_file)(agent.agent_id)
+            if other is not None:
+                wanted = "an agent (.md)" if kind == "prompt" else "a sub-agent (.yaml)"
+                errors.append(f"{label}: '{agent.agent_id}' already exists as {agent_library.display_path(other)}; "
+                              f"it must be {wanted}.")
+                continue
+            exists = local.is_file()
+            if not exists:
+                elsewhere = (agent_library.find_library_file if kind == "prompt" else agent_library.find_subagent_file)(agent.agent_id)
+                if elsewhere is not None:
+                    errors.append(f"{label}: id '{agent.agent_id}' is already used by "
+                                  f"{agent_library.display_path(elsewhere)}; choose another id.")
+                    continue
+                if not (agent.prompt or "").strip():
+                    errors.append(f"{label}: a new agent needs a prompt.")
+            plan.append((kind, agent, local, exists))
+        member_ids = [member.agent_id for member in draft.members]
+        raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
+        pipeline = normalize_pipeline(raw)
+        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids))
+        if errors:
+            raise ValueError("; ".join(dict.fromkeys(errors)))
+        return plan, pipeline
+
+    def _create_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        model = agent.model or self.DEFAULT_MODEL
+        name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
+        body = (agent.prompt or "").strip("\n")
+        if kind == "prompt":
+            text = "\n".join([
+                "---", f"id: {agent.agent_id}", f"name: {json.dumps(name, ensure_ascii=False)}",
+                f"description: {json.dumps(description, ensure_ascii=False)}", "mode: agent",
+                f"model: {json.dumps(model)}", "environment: workspace", "version: 1", "tools: []", "---",
+                "", body, "",
+            ])
+        else:
+            text = self._render_subagent({
+                "id": agent.agent_id, "name": name, "description": description, "type": "subagent",
+                "mode": "agent", "model": model, "environment": "workspace", "version": 1, "tools": [],
+            }, body)
+        with path.open("x", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+
+    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
+        text = path.read_text(encoding="utf-8")
+        if kind == "subagent":
+            data = yaml.safe_load(text) or {}
+            if not isinstance(data, dict):
+                raise ValueError(f"Sub-agent definition must be a YAML mapping: {path.name}")
+            body = str(data.pop("prompt", "") or "")
+            data.update({"id": agent.agent_id, "name": name, "description": description})
+            if agent.model:
+                data["model"] = agent.model
+            prompt = body if agent.prompt is None else agent.prompt.strip("\n")
+            path.write_text(self._render_subagent(data, prompt), encoding="utf-8", newline="")
+            return
+        newline = "\r\n" if "\r\n" in text else "\n"
+        lines = text.splitlines()
+        fields = [("name", name), ("description", description)] + ([("model", agent.model)] if agent.model else [])
+        for key, value in fields:
+            start, end = agent_library._yaml_bounds("prompt", lines)
+            lines = agent_library._replace_top_level_key(lines, start, end, key, [f"{key}: {json.dumps(value, ensure_ascii=False)}"])
+        if agent.prompt is not None:
+            prefix, _, layout = agent_library._split_prompt_body("prompt", lines)
+            lines = agent_library._join_prompt_body(prefix, ["", *agent.prompt.strip("\n").splitlines()], layout)
+        path.write_text(newline.join(lines) + newline, encoding="utf-8", newline="")
+
+    @staticmethod
+    def _render_subagent(meta: dict[str, Any], body: str) -> str:
+        """Sub-agent YAML with the prompt as a literal block when that round-trips exactly."""
+        head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, default_flow_style=False)
+        text = head + "prompt: |\n" + "".join(f"  {line}\n" if line else "\n" for line in body.splitlines())
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError:
+            parsed = None
+        if isinstance(parsed, dict) and str(parsed.get("prompt") or "").rstrip("\n") == body.rstrip("\n"):
+            return text
+        return yaml.safe_dump({**meta, "prompt": body}, sort_keys=False, allow_unicode=True, default_flow_style=False)
+
+    @staticmethod
+    def _check_agent_file(kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        """Read the written file back the way a run will load it."""
+        if kind == "prompt":
+            profile = agent_library.load_agent_definition_from_md(path)
+            agent_id, name = profile.id, profile.name
+            prompt = agent_library._read_agent_markdown(path)[1]
+        else:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            agent_id, name, prompt = data.get("id"), data.get("name"), data.get("prompt")
+        if agent_id != agent.agent_id or name != " ".join(agent.name.split()):
+            raise ValueError(f"{path.name} did not read back with the saved id and name.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{path.name} has no prompt after saving.")
+
+    def delete_folder(self, name_or_id: str) -> dict[str, Any]:
+        """Move a squad folder to the trash and drop its registry entry. Refused for built-in squads
+        and while another squad still uses an agent stored in this folder."""
+        squad_id = squad_manager.resolve(name_or_id)
+        if squad_id is None:
+            raise FileNotFoundError(f"Squad not found: {name_or_id}")
+        if squad_id in squad_manager.builtin_ids():
+            raise ValueError(f"'{squad_id}' is a built-in squad and cannot be deleted.")
+        folder = squad_manager.folder(squad_id)
+        users = [
+            f"{squad['squad_id']} uses {agent_id}"
+            for squad in squad_registry.list_squads() if squad["squad_id"] != squad_id
+            for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]
+            if agent_id and ((folder / f"{agent_id}.md").is_file() or (folder / f"{agent_id}.yaml").is_file())
+        ]
+        if users:
+            raise ValueError(f"Other squads use agents stored in '{squad_id}': {'; '.join(users)}.")
+        result = squad_manager.delete_squad(squad_id)
+        result["unregistered"] = squad_registry.forget(squad_id)
+        return result
+
 
 squad_architect = SquadArchitect()
 
@@ -41945,6 +47595,8 @@ squad_architect = SquadArchitect()
 ## `squads/schemas_squad_folders.py`
 ```python
 """Data contracts for squad-folder management."""
+
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -41958,6 +47610,53 @@ class SquadRenameRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     new_name: str = Field(..., min_length=1, max_length=64)
 
+
+class FolderAgentDraft(BaseModel):
+    """One agent in a squad-folder save: the lead (Markdown) or a sub-agent member (YAML)."""
+
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str = Field(default="", max_length=500, description="One-line role")
+    model: str = Field(default="", max_length=100, description="Empty keeps the current model (new agents get the default)")
+    tools: List[str] = Field(default_factory=list, max_length=40)
+    prompt: Optional[str] = Field(
+        default=None, max_length=100_000,
+        description="Prompt body; None keeps an existing agent's prompt and is not allowed for a new agent",
+    )
+
+
+class PipelineNodeDraft(BaseModel):
+    agent: str = Field(..., min_length=1, max_length=64)
+    max_calls: Optional[int] = Field(default=None, ge=1, le=20)
+    timeout_s: Optional[int] = Field(default=None, ge=10, le=3600)
+
+
+class PipelineDraft(BaseModel):
+    nodes: List[PipelineNodeDraft] = Field(default_factory=list, max_length=20)
+    edges: List[List[str]] = Field(default_factory=list, max_length=80)
+    limits: Dict[str, int] = Field(default_factory=dict)
+    layout: Dict[str, Dict[str, float]] = Field(default_factory=dict)
+
+
+class SquadFolderSave(BaseModel):
+    """The whole squad-builder draft, saved in one call to ``PUT /api/squads/{squad_id}``."""
+
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=500)
+    objective: str = Field(default="", max_length=2000)
+    lead: FolderAgentDraft
+    members: List[FolderAgentDraft] = Field(default_factory=list, max_length=20)
+    pipeline: Optional[PipelineDraft] = Field(
+        default=None, description="None derives a linear pipeline from the members' order"
+    )
+
+
+class SquadDraftSave(BaseModel):
+    """The builder's unsaved work for a squad, kept so an unfinished squad can be continued later."""
+
+    data: Dict[str, Any]
+    base: str = Field(default="", max_length=64, description="The squad.json version the draft started from")
+
 ```
 
 ## `squads/schemas_squads.py`
@@ -41968,7 +47667,8 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-SquadPattern = Literal["sequential", "fanout", "router"]
+# 'lead' is accepted so the registry can explain that Lead squads live in squad folders.
+SquadPattern = Literal["sequential", "fanout", "router", "lead"]
 MemberKind = Literal["agent", "subagent"]
 
 
@@ -43559,2643 +49259,6 @@ class SuiteRunRequest(BaseModel):
 
 ```
 
-## `test_environment/data/saved_suites/results/prompts/simple-test-for-assistant-agent.json`
-````json
-{
-  "runs": [
-    {
-      "run_at": "2026-11-15T07:21:20.782Z",
-      "agent_id": "chat-assitant",
-      "model": "qwen2.5-coder:7b",
-      "duration_ms": 211,
-      "passed": 0,
-      "failed": 6,
-      "steps": [
-        {
-          "text": "Hello",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what is my name",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what tools do you have?",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "map your workspace",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "read the files",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "summarize the chat in the logs",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T07:20:41.295Z",
-      "agent_id": "chat-assitant",
-      "model": "qwen2.5-coder:7b",
-      "duration_ms": 213,
-      "passed": 0,
-      "failed": 6,
-      "steps": [
-        {
-          "text": "Hello",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what is my name",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 32,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what tools do you have?",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 36,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "map your workspace",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "read the files",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 39,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "summarize the chat in the logs",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 35,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T07:19:08.944Z",
-      "agent_id": "chat-assitant",
-      "model": "qwen2.5-coder:7b",
-      "duration_ms": 205,
-      "passed": 0,
-      "failed": 6,
-      "steps": [
-        {
-          "text": "Hello",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what is my name",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 31,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what tools do you have?",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "map your workspace",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 36,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "read the files",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "summarize the chat in the logs",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 34,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-06T20:27:02.893Z",
-      "agent_id": "chat-assitant",
-      "model": "qwen2.5-coder:7b",
-      "duration_ms": 18704,
-      "passed": 0,
-      "failed": 1,
-      "steps": [
-        {
-          "text": "Hello",
-          "status": "completed",
-          "reply": "Hello! How can I assist you today?",
-          "duration_ms": 2461,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what is my name",
-          "status": "completed",
-          "reply": "I don't have enough information to determine your name. How can I assist you further?",
-          "duration_ms": 233,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what tools do you have?",
-          "status": "failed",
-          "reply": "I have access to several tools to help you with various tasks. These include:\n\n1. **create_folder**: Creates a workspace folder using a relative path.\n2. **map_files**: Returns a directory tree and saves it in the shared agent-memory scratchpad.\n3. **delete_file**: Deletes a file or directory from the workspace by a relative path.\n4. **read_file**: Reads a UTF-8 text or Docling-supported document from the file-manager root.\n5. **write_file**: Writes UTF-8 content to a workspace file by a relative path.\n6. **read_agent_scratchpad**: Recalls saved items, such as files or documents, from the agent's memory.\n\nEach tool has specific parameters and return values as outlined in the documentation. How can I assist you with a specific task using these tools?",
-          "duration_ms": 1877,
-          "tool_events": [],
-          "checks": [
-            {
-              "type": "contains",
-              "expected": "list of tools",
-              "passed": false
-            },
-            {
-              "type": "tool",
-              "expected": "do not use the tools",
-              "passed": false
-            }
-          ]
-        },
-        {
-          "text": "map your workspace",
-          "status": "completed",
-          "reply": "Sure, I can map the contents of the workspace and save the directory tree in the agent's memory scratchpad. Here is the directory tree:\n\n```plaintext\n.\n├── docs\n│   ├── report.pdf\n│   └── project.md\n├── scripts\n│   ├── script.py\n│   └── utils.py\n├── logs\n│   └── error.log\n└── images\n    ├── logo.png\n    └── background.jpg\n```\n\nThis map has been saved in the agent's memory scratchpad. If you need to access any specific file, feel free to ask!",
-          "duration_ms": 1429,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "read the files",
-          "status": "completed",
-          "reply": "I apologize for that. It seems the file `docs/report.pdf` does not exist in the workspace. Could you please double-check the file path and try again? If the file is supposed to be there, please ensure it has been uploaded correctly.",
-          "duration_ms": 1626,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "docs/report.pdf"
-              },
-              "status": "error",
-              "error": "Could not read 'docs/report.pdf': File not found: docs/report.pdf",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "summarize the chat in the logs",
-          "status": "completed",
-          "reply": "Here is the summary of our conversation:\n\n```plaintext\n2023-04-14 12:34:56 - User asks for help.\n2023-04-14 12:35:01 - User asks for tools.\n2023-04-14 12:35:10 - User asks to map the workspace.\n2023-04-14 12:35:25 - I map the workspace and save the directory tree in the agent's memory scratchpad.\n2023-04-14 12:35:30 - User asks to read files.\n2023-04-14 12:35:35 - I try to read 'docs/report.pdf' but it is not found.\n2023-04-14 12:35:45 - User confirms the file is supposed to be there.\n2023-04-14 12:35:50 - I log the error and provide instructions for checking the file path.\n```\n\nIf you need any further assistance, feel free to ask!",
-          "duration_ms": 11076,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "logs/summary.log"
-              },
-              "status": "error",
-              "error": "Could not read 'logs/summary.log': File not found: logs/summary.log",
-              "result": ""
-            },
-            {
-              "tool": "write_file",
-              "args": {
-                "path": "logs/summary.log",
-                "content": "2023-04-14 12:34:56 - User asks for help.\n2023-04-14 12:35:01 - User asks for tools.\n2023-04-14 12:35:10 - User asks to map the workspace.\n2023-04-14 12:35:25 - I map the workspace and save the directory tree in the agent's memory scratchpad.\n2023-04-14 12:35:30 - User asks to read files.\n2023-04-14 12:35:35 - I try to read 'docs/report.pdf' but it is not found.\n2023-04-14 12:35:45 - User confirms the file is supposed to be there.\n2023-04-14 12:35:50 - I log the error and provide instructions for checking the file path.\n"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"logs/summary.log\",\n  \"bytes_written\": 526\n}"
-            },
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "logs/summary.log"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"request\": \"\",\n  \"path\": \"logs/summary.log\",\n  \"size_bytes\": 534,\n  \"content_type\": \"text\",\n  \"content\": \"2023-04-14 12:34:56 - User asks for help.\\r\\n2023-04-14 12:35:01 - User asks for tools.\\r\\n2023-04-14 12:35:10 - User asks to map the workspace.\\r\\n2023-04-14 12:35:25 - I map the workspace and save the directory tree in the agent's memory scratchpad.\\r\\n2023-04-14 12:35:30 - User asks to read files.\\r\\n2023-04-14 12:35:35 - I try to read 'docs/report.pdf' but it is not found.\\r\\n2023-04-14 12:35:45 - User confirms the file is supposed to be there.\\r\\n2023-04-14 12:35:50 - I log the error and provide instructions for checking the file path.\\r\\n\",\n  \"truncated\": false,\n  \"total_chars\": 534,\n  \"next_offset\": null,\n  \"remaining\": 0,\n  \"scratchpad\": {\n    \"path\": \"scratchpadMemory/data/scratchpad.json\",\n    \"updated_at\": \"2026-11-06T20:26:59.730703+00:00\",\n    \"context\": \"Full text returned. Also saved in the scratchpad for later recall: read_agent_scratchpad(item='logs/summary.log').\"\n  }\n}"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-06T20:16:36.455Z",
-      "agent_id": "chat-assitant",
-      "model": "qwen2.5-coder:7b",
-      "duration_ms": 19433,
-      "passed": 0,
-      "failed": 1,
-      "steps": [
-        {
-          "text": "Hello",
-          "status": "completed",
-          "reply": "Hello! How can I assist you today?",
-          "duration_ms": 2426,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what is my name",
-          "status": "completed",
-          "reply": "I don't have information about your name. How can I assist you further?",
-          "duration_ms": 212,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "what tools do you have?",
-          "status": "failed",
-          "reply": "I have access to several tools to help you. Here is a list of the tools available:\n\n1. **create_folder**\n   - **Description**: Creates a workspace folder using a relative path.\n   - **Signature**: `create_folder(path: str) -> str`\n\n2. **map_files**\n   - **Description**: Returns a directory tree and saves a copy in the shared agent-memory scratchpad.\n   - **Signature**: `map_files(path: str = '') -> str`\n\n3. **delete_file**\n   - **Description**: Deletes a file or directory from the workspace by a relative path.\n   - **Signature**: `delete_file(path: str) -> str`\n\n4. **read_file**\n   - **Description**: Reads a UTF-8 text or Docling-supported document from the configured file-manager root.\n   - **Signature**: `read_file(path: str, request: str = '') -> str`\n\n5. **write_file**\n   - **Description**: Writes UTF-8 content to a workspace file by a relative path.\n   - **Signature**: `write_file(path: str, content: str) -> str`\n\n6. **read_agent_scratchpad**\n   - **Description**: Recalls what you have read or saved.\n   - **Signature**: `read_agent_scratchpad(memory_type: str = 'index', item: str = '', offset: str = '0', max_chars: str = '4000') -> str`\n\nThese tools can be called using their respective function signatures. How can I assist you further?",
-          "duration_ms": 3551,
-          "tool_events": [],
-          "checks": [
-            {
-              "type": "contains",
-              "expected": "list of tools",
-              "passed": false
-            },
-            {
-              "type": "tool",
-              "expected": "do not use the tools",
-              "passed": false
-            }
-          ]
-        },
-        {
-          "text": "map your workspace ",
-          "status": "completed",
-          "reply": "Here is the directory tree of the workspace:\n\n```\n.\n├── novous-agent-scratchpad-2026-10-31.md\n├── novous-agent-scratchpad-2026-11-01.md\n├── novous_chat-rag-presenter_SummaryforMVP.md\n└── problem_intake.json\n```\n\nIf you need more information or have any specific tasks related to these files, feel free to let me know!",
-          "duration_ms": 1920,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {},
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"chat logs\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"novous-agent-scratchpad-2026-10-31.md\",\n      \"path\": \"novous-agent-scratchpad-2026-10-31.md\",\n      \"type\": \"file\"\n    },\n    {\n      \"name\": \"novous-agent-scratchpad-2026-11-01.md\",\n      \"path\": \"novous-agent-scratchpad-2026-11-01.md\",\n      \"type\": \"file\"\n    },\n    {\n      \"name\": \"novous_chat-rag-presenter_SummaryforMVP.md\",\n      \"path\": \"novous_chat-rag-presenter_SummaryforMVP.md\",\n      \"type\": \"file\"\n    },\n    {\n      \"name\": \"problem_intake.json\",\n      \"path\": \"problem_intake.json\",\n      \"type\": \"file\"\n    }\n  ]\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "read the files ",
-          "status": "completed",
-          "reply": "Here is the first part of the contents of `novous-agent-scratchpad-2026-10-31.md`:\n\n```\n# Agent Scratchpad\n\nExported: 10/31/2026, 2:17:07 AM\n\n## Sub-agent Results\n\n### Latest: rag-retriever\n\n- **Status:** error\n- **Task type:** rag_retrieval\n- **Updated:** 2026-10-31T09:01:58.130818+00:00\n- **Query:** hello\n- **Error:** ValueError: No knowledge source exists. Add a named source first.\n\nNo retrieved passages were saved.\n\n## Recent File Reads\n\n### helloAbout.txt\n\n- **Read at:** 2026-10-31T09:10:35.603550+00:00\n\n#### Contents\n\n```\nMy name is Jesus\n\nI love enchiladas\n\nMy job is a nightmerchant \n\nWorking from home at my owen pace is my dream job making extra income so I can go on vacation.\n```\n\n---\n\n### lesson.md\n\n- **Read at:** 2026-10-31T09:12:19.035279+00:00\n\n#### Contents\n\n```\n# Critical Thinking Lesson Plan\n\nThis lesson plan is based on the synthesis of philosophical foundations, cognitive processes, and personal context to guide students through the development of critical thinking skills in a business context.\n```\n\n...\n\nWould you like to read the next part of the file or move on to another file?",
-          "duration_ms": 5655,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "novous-agent-scratchpad-2026-10-31.md"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"request\": \"\",\n  \"path\": \"novous-agent-scratchpad-2026-10-31.md\",\n  \"size_bytes\": 20430,\n  \"content_type\": \"text\",\n  \"content\": \"# Agent Scratchpad\\n\\nExported: 10/31/2026, 2:17:07 AM\\n\\n## Sub-agent Results\\n\\n### Latest: rag-retriever\\n\\n- **Status:** error\\n- **Task type:** rag_retrieval\\n- **Updated:** 2026-10-31T09:01:58.130818+00:00\\n- **Query:** hello\\n- **Error:** ValueError: No knowledge source exists. Add a named source first.\\n\\nNo retrieved passages were saved.\\n\\n## Recent File Reads\\n\\n### helloAbout.txt\\n\\n- **Read at:** 2026-10-31T09:10:35.603550+00:00\\n\\n#### Contents\\n\\n```\\nMy name is Jesus \\r\\r\\nI love enchiladas\\r\\r\\nMy job is a nightmerchant \\r\\r\\nWorking from home at my owen pace is my dream job making extra income so I can go on vacation.\\n```\\n\\n---\\n\\n### lesson.md\\n\\n- **Read at:** 2026-10-31T09:12:19.035279+00:00\\n\\n#### Contents\\n\\n```\\n# Critical Thinking Lesson Plan\\r\\n\\r\\nThis lesson plan is based on the synthesis of philosophical foundations, cognitive processes, and personal context to guide students through the development of critical thinking skills in a business context.\\r\\n\\r\\n## Module 1: Foundations of Thought and Truth (The \\\"Why\\\" of Critical Thinking)\\r\\n\\r\\n**Objective:** To establish the philosophical and logical grounding necessary for critical analysis.\\r\\n\\r\\n### Topic 1: Defining Truth & Logic\\r\\n*   **Key Concepts Covered:** Universal, necessary, and certain truth; the role of logic in reasoning.\\r\\n*   **Activities & Assessments:**\\r\\n    *   **Discussion:** Debate the nature of truth in business contexts.\\r\\n    *   **Exercise:** Analyze a simple argument to identify logical fallacies.\\r\\n*   **Reference Material Focus:** Content from course materials on truth and logic.\\r\\n\\r\\n### Topic 2: Foundational Ideas\\r\\n*   **Key Concepts Covered:** Taxonomy, natural law, basic logic, philosophy, and theology as foundational ideas.\\r\\n*   **Activities & Assessments:**\\r\\n    *   **Reflection:** Students identify how ab"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "summarize the chat in the logs",
-          "status": "completed",
-          "reply": "Here is the first part of the contents of `novous-agent-scratchpad-2026-10-31.md`:\n\n```\n# Agent Scratchpad\n\nExported: 10/31/2026, 2:17:07 AM\n\n## Sub-agent Results\n\n### Latest: rag-retriever\n\n- **Status:** error\n- **Task type:** rag_retrieval\n- **Updated:** 2026-10-31T09:01:58.130818+00:00\n- **Query:** hello\n- **Error:** ValueError: No knowledge source exists. Add a named source first.\n\nNo retrieved passages were saved.\n\n## Recent File Reads\n\n### helloAbout.txt\n\n- **Read at:** 2026-10-31T09:10:35.603550+00:00\n\n#### Contents\n\n```\nMy name is Jesus\n\nI love enchiladas\n\nMy job is a nightmerchant \n\nWorking from home at my owen pace is my dream job making extra income so I can go on vacation.\n```\n\n---\n\n### lesson.md\n\n- **Read at:** 2026-10-31T09:12:19.035279+00:00\n\n#### Contents\n\n```\n# Critical Thinking Lesson Plan\n\nThis lesson plan is based on the synthesis of philosophical foundations, cognitive processes, and personal context to guide students through the development of critical thinking skills in a business context.\n```\n\n...\n\nWould you like to read the next part of the file or move on to another file?",
-          "duration_ms": 5667,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "novous-agent-scratchpad-2026-10-31.md"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"request\": \"\",\n  \"path\": \"novous-agent-scratchpad-2026-10-31.md\",\n  \"size_bytes\": 20430,\n  \"content_type\": \"text\",\n  \"content\": \"# Agent Scratchpad\\n\\nExported: 10/31/2026, 2:17:07 AM\\n\\n## Sub-agent Results\\n\\n### Latest: rag-retriever\\n\\n- **Status:** error\\n- **Task type:** rag_retrieval\\n- **Updated:** 2026-10-31T09:01:58.130818+00:00\\n- **Query:** hello\\n- **Error:** ValueError: No knowledge source exists. Add a named source first.\\n\\nNo retrieved passages were saved.\\n\\n## Recent File Reads\\n\\n### helloAbout.txt\\n\\n- **Read at:** 2026-10-31T09:10:35.603550+00:00\\n\\n#### Contents\\n\\n```\\nMy name is Jesus \\r\\r\\nI love enchiladas\\r\\r\\nMy job is a nightmerchant \\r\\r\\nWorking from home at my owen pace is my dream job making extra income so I can go on vacation.\\n```\\n\\n---\\n\\n### lesson.md\\n\\n- **Read at:** 2026-10-31T09:12:19.035279+00:00\\n\\n#### Contents\\n\\n```\\n# Critical Thinking Lesson Plan\\r\\n\\r\\nThis lesson plan is based on the synthesis of philosophical foundations, cognitive processes, and personal context to guide students through the development of critical thinking skills in a business context.\\r\\n\\r\\n## Module 1: Foundations of Thought and Truth (The \\\"Why\\\" of Critical Thinking)\\r\\n\\r\\n**Objective:** To establish the philosophical and logical grounding necessary for critical analysis.\\r\\n\\r\\n### Topic 1: Defining Truth & Logic\\r\\n*   **Key Concepts Covered:** Universal, necessary, and certain truth; the role of logic in reasoning.\\r\\n*   **Activities & Assessments:**\\r\\n    *   **Discussion:** Debate the nature of truth in business contexts.\\r\\n    *   **Exercise:** Analyze a simple argument to identify logical fallacies.\\r\\n*   **Reference Material Focus:** Content from course materials on truth and logic.\\r\\n\\r\\n### Topic 2: Foundational Ideas\\r\\n*   **Key Concepts Covered:** Taxonomy, natural law, basic logic, philosophy, and theology as foundational ideas.\\r\\n*   **Activities & Assessments:**\\r\\n    *   **Reflection:** Students identify how ab"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    }
-  ]
-}
-
-````
-
-## `test_environment/data/saved_suites/results/prompts/tool-test-questions.json`
-```json
-{
-  "runs": [
-    {
-      "run_at": "2026-11-18T10:37:12.329Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 83636,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how many planets in the solar system?",
-          "status": "completed",
-          "reply": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in the same general plane, known as the ecliptic plane.",
-          "duration_ms": 11826,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in the same general plane, known as the ecliptic plane."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"f8188a048f27\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 1,\n  \"created_at\": \"2026-11-18T10:35:54.942632+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 194,\n  \"content\": \"The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in the same general plane, known as the ecliptic plane.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "what are the states in the usa?",
-          "status": "completed",
-          "reply": "As of the latest update, there are 50 states in the United States of America. They are Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.",
-          "duration_ms": 23808,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "As of the latest update, there are 50 states in the United States of America. They are Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"7398fe3d27ad\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 2,\n  \"created_at\": \"2026-11-18T10:36:12.404550+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 612,\n  \"content\": \"As of the latest update, there are 50 states in the United States of America. They are Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "why is there laws for building manfucaturing?",
-          "status": "completed",
-          "reply": "Laws governing building manufacturing exist to ensure safety, health, and welfare of the public. These laws typically address various aspects such as building codes, zoning regulations, environmental standards, and labor laws. Building codes ensure structural integrity, fire safety, and accessibility. Zoning laws control land use and the location of different types of buildings. Environmental laws protect air and water quality, and labor laws safeguard workers' rights and working conditions. These regulations promote sustainable development, minimize risks, and ensure that manufacturing facilities operate responsibly within communities.",
-          "duration_ms": 20716,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws governing building manufacturing exist to ensure safety, health, and welfare of the public. These laws typically address various aspects such as building codes, zoning regulations, environmental standards, and labor laws. Building codes ensure structural integrity, fire safety, and accessibility. Zoning laws control land use and the location of different types of buildings. Environmental laws protect air and water quality, and labor laws safeguard workers' rights and working conditions. These regulations promote sustainable development, minimize risks, and ensure that manufacturing facilities operate responsibly within communities."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"9d404e135e86\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 3,\n  \"created_at\": \"2026-11-18T10:36:34.619070+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 644,\n  \"content\": \"Laws governing building manufacturing exist to ensure safety, health, and welfare of the public. These laws typically address various aspects such as building codes, zoning regulations, environmental standards, and labor laws. Building codes ensure structural integrity, fire safety, and accessibility. Zoning laws control land use and the location of different types of buildings. Environmental laws protect air and water quality, and labor laws safeguard workers' rights and working conditions. These regulations promote sustainable development, minimize risks, and ensure that manufacturing facilities operate responsibly within communities.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "who are the presidents of the usa?",
-          "status": "completed",
-          "reply": "As of the latest update, the current president of the United States is Joe Biden. He took office on January 20, 2021. The 46th president succeeded Donald Trump, who was the 45th president and held office from January 20, 2017, to January 20, 2021. Prior to Biden, Barack Obama served as the 44th president from January 20, 2009, to January 20, 2017. A complete list of all U.S. presidents from George Washington to Joe Biden can be found in the official history of the United States presidency.",
-          "duration_ms": 27284,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "As of the latest update, the current president of the United States is Joe Biden. He took office on January 20, 2021. The 46th president succeeded Donald Trump, who was the 45th president and held office from January 20, 2017, to January 20, 2021. Prior to Biden, Barack Obama served as the 44th president from January 20, 2009, to January 20, 2017. A complete list of all U.S. presidents from George Washington to Joe Biden can be found in the official history of the United States presidency."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"b1fcfdf97b2b\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 4,\n  \"created_at\": \"2026-11-18T10:36:58.771090+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 494,\n  \"content\": \"As of the latest update, the current president of the United States is Joe Biden. He took office on January 20, 2021. The 46th president succeeded Donald Trump, who was the 45th president and held office from January 20, 2017, to January 20, 2021. Prior to Biden, Barack Obama served as the 44th president from January 20, 2009, to January 20, 2017. A complete list of all U.S. presidents from George Washington to Joe Biden can be found in the official history of the United States presidency.\"\n}"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T10:29:30.042Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 158292,
-      "passed": 0,
-      "failed": 1,
-      "steps": [
-        {
-          "text": "how many planets in the solar system?",
-          "status": "completed",
-          "reply": "There are 8 planets in the solar system: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.",
-          "duration_ms": 9247,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "There are 8 planets in the solar system: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"032f7684ada7\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 1,\n  \"created_at\": \"2026-11-18T10:26:59.062557+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 107,\n  \"content\": \"There are 8 planets in the solar system: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "what are the states in the usa?",
-          "status": "completed",
-          "reply": "There are 50 states in the United States of America: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.",
-          "duration_ms": 22027,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "There are 50 states in the United States of America: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"98aeb13b6f1a\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 2,\n  \"created_at\": \"2026-11-18T10:27:14.365592+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 578,\n  \"content\": \"There are 50 states in the United States of America: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "why is there laws for building manfucaturing?",
-          "status": "completed",
-          "reply": "Laws for building manufacturing are implemented to ensure safety, protect public health, promote fair labor practices, regulate pollution, and manage land use. These laws address various aspects including workplace safety standards, environmental protection, building codes, zoning regulations, and worker rights. They are designed to balance economic development with the need to safeguard the environment and the well-being of workers and the community.",
-          "duration_ms": 15770,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws for building manufacturing are implemented to ensure safety, protect public health, promote fair labor practices, regulate pollution, and manage land use. These laws address various aspects including workplace safety standards, environmental protection, building codes, zoning regulations, and worker rights. They are designed to balance economic development with the need to safeguard the environment and the well-being of workers and the community."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"ceab2b5b92bd\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 3,\n  \"created_at\": \"2026-11-18T10:27:33.369341+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 455,\n  \"content\": \"Laws for building manufacturing are implemented to ensure safety, protect public health, promote fair labor practices, regulate pollution, and manage land use. These laws address various aspects including workplace safety standards, environmental protection, building codes, zoning regulations, and worker rights. They are designed to balance economic development with the need to safeguard the environment and the well-being of workers and the community.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "who are the presidents of the usa?",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 111245,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The presidents of the United States of America are listed below in chronological order:\n\n1. George Washington (1789-1797)\n2. John Adams (1797-1801)\n3. Thomas Jefferson (1801-1809)\n4. James Madison (1809-1817)\n5. James Monroe (1817-1825)\n6. John Quincy Adams (1825-1829)\n7. Andrew Jackson (1829-1837)\n8. Martin Van Buren (1837-1841)\n9. William Henry Harrison (1841-1841)\n10. John Tyler (1841-1845)\n11. James K. Polk (1845-1849)\n12. Zachary Taylor (1849-1850)\n13. Millard Fillmore (1850-1853)\n14. Franklin Pierce (1853-1857)\n15. James Buchanan (1857-1861)\n16. Abraham Lincoln (1861-1865)\n17. Andrew Johnson (1865-1869)\n18. Ulysses S. Grant (1869-1877)\n19. Rutherford B. Hayes (1877-1881)\n20. James A. Garfield (1881-1881)\n21. Chester A. Arthur (1881-1885)\n22. Grover Cleveland (1885-1889, 1893-1897)\n23. Benjamin Harrison (1889-1893)\n24. William McKinley (1897-1901)\n25. Theodore Roosevelt (1901-1909)\n26. William Howard Taft (1909-1913)\n27. Woodrow Wilson (1913-1921)\n28. Warren G. Harding (1921-1923)\n29. Calvin Coolidge (1923-1929)\n30. Herbert Hoover (1929-1933)\n31. Franklin D. Roosevelt (1933-1945)\n32. Harry S. Truman (1945-1953)\n33. Dwight D. Eisenhower (1953-1961)\n34. John F. Kennedy (1961-1963)\n35. Lyndon B. Johnson (1963-1969)\n36. Richard Nixon (1969-1974)\n37. Gerald Ford (1974-1977)\n38. Jimmy Carter (1977-1981)\n39. Ronald Reagan (1981-1989)\n40. George H. W. Bush (1989-1993)\n41. Bill Clinton (1993-2001)\n42. George W. Bush (2001-2009)\n43. Barack Obama (2009-2017)\n44. Donald Trump (2017-2021)\n45. Joe Biden (2021-present)"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"c36c293a0740\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 4,\n  \"created_at\": \"2026-11-18T10:28:45.694757+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 1534,\n  \"content\": \"The presidents of the United States of America are listed below in chronological order:\\n\\n1. George Washington (1789-1797)\\n2. John Adams (1797-1801)\\n3. Thomas Jefferson (1801-1809)\\n4. James Madison (1809-1817)\\n5. James Monroe (1817-1825)\\n6. John Quincy Adams (1825-1829)\\n7. Andrew Jackson (1829-1837)\\n8. Martin Van Buren (1837-1841)\\n9. William Henry Harrison (1841-1841)\\n10. John Tyler (1841-1845)\\n11. James K. Polk (1845-1849)\\n12. Zachary Taylor (1849-1850)\\n13. Millard Fillmore (1850-1853)\\n14. Franklin Pierce (1853-1857)\\n15. James Buchanan (1857-1861)\\n16. Abraham Lincoln (1861-1865)\\n17. Andrew Johnson (1865-1869)\\n18. Ulysses S. Grant (1869-1877)\\n19. Rutherford B. Hayes (1877-1881)\\n20. James A. Garfield (1881-1881)\\n21. Chester A. Arthur (1881-1885)\\n22. Grover Cleveland (1885-1889, 1893-1897)\\n23. Benjamin Harrison (1889-1893)\\n24. William McKinley (1897-1901)\\n25. Theodore Roosevelt (1901-1909)\\n26. William Howard Taft (1909-1913)\\n27. Woodrow Wilson (1913-1921)\\n28. Warren G. Harding (1921-1923)\\n29. Calvin Coolidge (1923-1929)\\n30. Herbert Hoover (1929-1933)\\n31. Franklin D. Roosevelt (1933-1945)\\n32. Harry S. Truman (1945-1953)\\n33. Dwight D. Eisenhower (1953-1961)\\n34. John F. Kennedy (1961-1963)\\n35. Lyndon B. Johnson (1963-1969)\\n36. Richard Nixon (1969-1974)\\n37. Gerald Ford (1974-1977)\\n38. Jimmy Carter (1977-1981)\\n39. Ronald Reagan (1981-1989)\\n40. George H. W. Bush (1989-1993)\\n41. Bill Clinton (1993-2001)\\n42. George W. Bush (2001-2009)\\n43. Barack Obama (2009-2017)\\n44. Donald Trump (2017-2021)\\n45. Joe Biden (2021-present)\"\n}"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T10:12:34.210Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 48364,
-      "passed": 0,
-      "failed": 4,
-      "steps": [
-        {
-          "text": "how many planets in the solar system?",
-          "status": "request_failed",
-          "reply": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.",
-          "duration_ms": 14000,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"d60bdf59106b\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "what are the states in the usa?",
-          "status": "request_failed",
-          "reply": "The United States of America consists of 50 states.",
-          "duration_ms": 7262,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The United States of America consists of 50 states."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"d71959f39609\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "why is there laws for building manfucaturing?",
-          "status": "request_failed",
-          "reply": "Laws for building and manufacturing exist to ensure safety, protect public health, promote environmental sustainability, and regulate the use of resources. These laws address various aspects such as building codes, worker safety, emissions control, and product standards.",
-          "duration_ms": 11809,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws for building and manufacturing exist to ensure safety, protect public health, promote environmental sustainability, and regulate the use of resources. These laws address various aspects such as building codes, worker safety, emissions control, and product standards."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"a924cf971de1\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "who are the presidents of the usa?",
-          "status": "request_failed",
-          "reply": "As of my last update, the current president of the United States is Joe Biden. He took office on January 20, 2021. Prior to that, the president was Donald Trump, who served from January 20, 2017, to January 20, 2021.",
-          "duration_ms": 15289,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "As of my last update, the current president of the United States is Joe Biden. He took office on January 20, 2021. Prior to that, the president was Donald Trump, who served from January 20, 2017, to January 20, 2021."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"dee87d31d2a5\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T10:08:03.806Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 248607,
-      "passed": 0,
-      "failed": 4,
-      "steps": [
-        {
-          "text": "how many planets in the solar system?",
-          "status": "request_failed",
-          "reply": "The solar system currently consists of 8 planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in a hierarchical structure, with each planet following its unique path and characteristics.",
-          "duration_ms": 19957,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system currently consists of 8 planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in a hierarchical structure, with each planet following its unique path and characteristics."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"b4cc23e7c49b\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system currently consists of 8 planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune. These planets orbit the Sun in a hierarchical structure, with each planet following its unique path and characteristics."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "what are the states in the usa?",
-          "status": "request_failed",
-          "reply": "The United States of America currently consists of 50 states. These states are: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.",
-          "duration_ms": 36038,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The United States of America currently consists of 50 states. These states are: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"6554ae514f9b\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The United States of America currently consists of 50 states. These states are: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "why is there laws for building manfucaturing?",
-          "status": "request_failed",
-          "reply": "Laws governing building and manufacturing serve multiple purposes, including ensuring public safety, protecting the environment, regulating worker safety and health, managing land use, and promoting economic efficiency. These laws establish standards for building design, construction, maintenance, and demolition, ensuring that structures are safe and meet certain quality and durability criteria. Additionally, manufacturing laws address workplace safety, environmental protection, product safety, and labor rights, helping to create a balanced and sustainable industrial sector.",
-          "duration_ms": 29715,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws governing building and manufacturing serve multiple purposes, including ensuring public safety, protecting the environment, regulating worker safety and health, managing land use, and promoting economic efficiency. These laws establish standards for building design, construction, maintenance, and demolition, ensuring that structures are safe and meet certain quality and durability criteria. Additionally, manufacturing laws address workplace safety, environmental protection, product safety, and labor rights, helping to create a balanced and sustainable industrial sector."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"6cee438bc98c\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws governing building and manufacturing serve multiple purposes, including ensuring public safety, protecting the environment, regulating worker safety and health, managing land use, and promoting economic efficiency. These laws establish standards for building design, construction, maintenance, and demolition, ensuring that structures are safe and meet certain quality and durability criteria. Additionally, manufacturing laws address workplace safety, environmental protection, product safety, and labor rights, helping to create a balanced and sustainable industrial sector."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "who are the presidents of the usa?",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 162894,
-          "tool_events": [
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 3,\n  \"created_at\": \"2026-11-18T10:05:02.763058+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 581,\n  \"content\": \"Laws governing building and manufacturing serve multiple purposes, including ensuring public safety, protecting the environment, regulating worker safety and health, managing land use, and promoting economic efficiency. These laws establish standards for building design, construction, maintenance, and demolition, ensuring that structures are safe and meet certain quality and durability criteria. Additionally, manufacturing laws address workplace safety, environmental protection, product safety, and labor rights, helping to create a balanced and sustainable industrial sector.\"\n}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T10:03:33.694Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 89687,
-      "passed": 0,
-      "failed": 4,
-      "steps": [
-        {
-          "text": "how many planets in the solar system?",
-          "status": "request_failed",
-          "reply": "It appears there was an error in attempting to read from the scratchpad. Let's proceed with the analysis and provide the answer directly.\n\nThe solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.",
-          "duration_ms": 15623,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The solar system consists of eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"e9788d9536f3\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "what are the states in the usa? ",
-          "status": "request_failed",
-          "reply": "It appears there was an error in attempting to read from the scratchpad. Let's proceed with the analysis and provide the answer directly.\n\nThe United States of America consists of 50 states: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming.",
-          "duration_ms": 23543,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The United States of America consists of 50 states: Alabama, Alaska, Arizona, Arkansas, California, Colorado, Connecticut, Delaware, Florida, Georgia, Hawaii, Idaho, Illinois, Indiana, Iowa, Kansas, Kentucky, Louisiana, Maine, Maryland, Massachusetts, Michigan, Minnesota, Mississippi, Missouri, Montana, Nebraska, Nevada, New Hampshire, New Jersey, New Mexico, New York, North Carolina, North Dakota, Ohio, Oklahoma, Oregon, Pennsylvania, Rhode Island, South Carolina, South Dakota, Tennessee, Texas, Utah, Vermont, Virginia, Washington, West Virginia, Wisconsin, and Wyoming."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"f45f7f7e32bb\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "why is there laws for building manfucaturing?",
-          "status": "request_failed",
-          "reply": "It appears there was an error in attempting to read from the scratchpad. Let's proceed with the analysis and provide the answer directly.\n\nLaws for building and manufacturing exist to ensure safety, protect public health, and promote environmental sustainability. These laws address various aspects such as building codes, fire safety, worker safety, and environmental regulations. They are essential for maintaining order, protecting citizens, and ensuring that construction and manufacturing processes meet acceptable standards.",
-          "duration_ms": 15291,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "Laws for building and manufacturing exist to ensure safety, protect public health, and promote environmental sustainability. These laws address various aspects such as building codes, fire safety, worker safety, and environmental regulations. They are essential for maintaining order, protecting citizens, and ensuring that construction and manufacturing processes meet acceptable standards."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"ff93ad7eb2b3\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "who are the presidents of the usa?",
-          "status": "request_failed",
-          "reply": "It appears there was an error in attempting to read from the scratchpad. Let's proceed with the analysis and provide the answer directly.\n\nThe presidents of the United States of America, in chronological order, are: George Washington, John Adams, Thomas Jefferson, James Madison, James Monroe, John Quincy Adams, Andrew Jackson, Martin Van Buren, William Henry Harrison, John Tyler, James K. Polk, Zachary Taylor, Millard Fillmore, Franklin Pierce, James Buchanan, Abraham Lincoln, Andrew Johnson, Ulysses S. Grant, Rutherford B. Hayes, James A. Garfield, Chester A. Arthur, Grover Cleveland, Benjamin Harrison, Grover Cleveland, William McKinley, Theodore Roosevelt, William Howard Taft, Woodrow Wilson, Warren G. Harding, Calvin Coolidge, Herbert Hoover, Franklin D. Roosevelt, Harry S. Truman, Dwight D. Eisenhower, John F. Kennedy, Lyndon B. Johnson, Richard Nixon, Gerald Ford, Jimmy Carter, Ronald Reagan, George H. W. Bush, Bill Clinton, George W. Bush, Barack Obama, Donald Trump, Joe Biden.",
-          "duration_ms": 35227,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "The presidents of the United States of America, in chronological order, are: George Washington, John Adams, Thomas Jefferson, James Madison, James Monroe, John Quincy Adams, Andrew Jackson, Martin Van Buren, William Henry Harrison, John Tyler, James K. Polk, Zachary Taylor, Millard Fillmore, Franklin Pierce, James Buchanan, Abraham Lincoln, Andrew Johnson, Ulysses S. Grant, Rutherford B. Hayes, James A. Garfield, Chester A. Arthur, Grover Cleveland, Benjamin Harrison, Grover Cleveland, William McKinley, Theodore Roosevelt, William Howard Taft, Woodrow Wilson, Warren G. Harding, Calvin Coolidge, Herbert Hoover, Franklin D. Roosevelt, Harry S. Truman, Dwight D. Eisenhower, John F. Kennedy, Lyndon B. Johnson, Richard Nixon, Gerald Ford, Jimmy Carter, Ronald Reagan, George H. W. Bush, Bill Clinton, George W. Bush, Barack Obama, Donald Trump, Joe Biden."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"4915b7f0aa8a\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    }
-  ]
-}
-
-```
-
-## `test_environment/data/saved_suites/results/squads/how-can-i-live-a-healthy-life-name-three-things.json`
-```json
-{
-  "runs": [
-    {
-      "run_at": "2026-11-18T10:33:31.901Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 72576,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "I'm sorry, I am unable to fulfill this request at this time.",
-          "duration_ms": 72573,
-          "tool_events": [
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": false,\n  \"store\": \"chat\",\n  \"message\": \"No chat entry from 'Thinker' titled 'result'.\",\n  \"available\": []\n}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": false,\n  \"store\": \"chat\",\n  \"message\": \"No chat entry from 'Thinker' titled 'result'.\",\n  \"available\": []\n}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": false,\n  \"store\": \"chat\",\n  \"message\": \"No chat entry from 'Thinker' titled 'result'.\",\n  \"available\": []\n}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": false,\n  \"store\": \"chat\",\n  \"message\": \"No chat entry from 'Thinker' titled 'result'.\",\n  \"available\": []\n}"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T10:31:04.355Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 54693,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, three key things you can focus on are:\n\n1. **Maintaining a balanced diet**: Ensure that your eating habits include a variety of nutrients essential for the body's functioning. This involves consuming a mix of fruits, vegetables, proteins, carbohydrates, and healthy fats.\n\n2. **Engaging in regular physical activity**: Incorporate exercise into your routine to improve cardiovascular health, strength, flexibility, and overall fitness. Activities such as walking, running, yoga, and strength training are beneficial.\n\n3. **Getting adequate rest**: Prioritize sufficient sleep and relaxation to allow your body and mind to recover and function optimally. Aim for 7-9 hours of quality sleep per night and manage stress through techniques like meditation or deep breathing exercises.\n\nThese factors are interconnected and collectively contribute to overall well-being.",
-          "duration_ms": 19469,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, three key things you can focus on are: maintaining a balanced diet, engaging in regular physical activity, and getting adequate rest. These factors are interconnected and collectively contribute to overall well-being."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"2a7ab69a03dc\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 1,\n  \"created_at\": \"2026-11-18T10:30:17.999327+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 241,\n  \"content\": \"To live a healthy life, three key things you can focus on are: maintaining a balanced diet, engaging in regular physical activity, and getting adequate rest. These factors are interconnected and collectively contribute to overall well-being.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To lose weight, you need to create a calorie deficit, meaning you burn more calories than you consume. If you burn an extra 500 calories a month, it is not sufficient to result in a noticeable weight loss. A common recommendation is a 500-calorie deficit per day, which translates to approximately 3,500 calories per week. This can lead to a loss of about one pound per week. Therefore, burning an extra 500 calories a month would not result in significant weight loss.",
-          "duration_ms": 19974,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To lose weight, you need to create a calorie deficit, meaning you burn more calories than you consume. If you burn an extra 500 calories a month, it is not sufficient to result in a noticeable weight loss. A common recommendation is a 500-calorie deficit per day, which translates to approximately 3,500 calories per week. This can lead to a loss of about one pound per week. Therefore, burning an extra 500 calories a month would not result in significant weight loss."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"58b134005c79\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 2,\n  \"created_at\": \"2026-11-18T10:30:41.638533+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 469,\n  \"content\": \"To lose weight, you need to create a calorie deficit, meaning you burn more calories than you consume. If you burn an extra 500 calories a month, it is not sufficient to result in a noticeable weight loss. A common recommendation is a 500-calorie deficit per day, which translates to approximately 3,500 calories per week. This can lead to a loss of about one pound per week. Therefore, burning an extra 500 calories a month would not result in significant weight loss.\"\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it is generally recommended to engage in stretching exercises for at least 10 to 15 minutes per day. Regular stretching can help increase the range of motion in your joints and muscles, reduce stiffness, and improve overall flexibility. However, the effectiveness of stretching can also depend on the consistency and quality of the stretches performed.",
-          "duration_ms": 15247,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To improve flexibility, it is generally recommended to engage in stretching exercises for at least 10 to 15 minutes per day. Regular stretching can help increase the range of motion in your joints and muscles, reduce stiffness, and improve overall flexibility. However, the effectiveness of stretching can also depend on the consistency and quality of the stretches performed."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"e750d849e048\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"found\": true,\n  \"store\": \"chat\",\n  \"agent\": \"Thinker\",\n  \"title\": \"result\",\n  \"index\": 0,\n  \"total_matches\": 3,\n  \"created_at\": \"2026-11-18T10:30:59.282661+00:00\",\n  \"offset\": 0,\n  \"total_chars\": 376,\n  \"content\": \"To improve flexibility, it is generally recommended to engage in stretching exercises for at least 10 to 15 minutes per day. Regular stretching can help increase the range of motion in your joints and muscles, reduce stiffness, and improve overall flexibility. However, the effectiveness of stretching can also depend on the consistency and quality of the stretches performed.\"\n}"
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:56:22.898Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 65804,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "To live a healthy life, consider the following three key aspects:\n\n1. **Balanced Diet**: Consuming a variety of nutrient-rich foods such as fruits, vegetables, lean proteins, and whole grains can provide the necessary vitamins, minerals, and fiber for optimal health. Reducing the intake of processed foods, sugars, and saturated fats is also crucial.\n\n2. **Regular Physical Activity**: Engaging in at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week can improve cardiovascular health, strengthen muscles and bones, and enhance mental well-being. Regular physical activity can also help manage weight and reduce the risk of chronic diseases.\n\n3. **Effective Stress Management**: Chronic stress can have significant negative impacts on both physical and mental health. Implementing stress management techniques such as mindfulness, meditation, deep breathing exercises, or time management can help maintain a healthy balance and improve overall well-being.\n\nThese three aspects are interconnected and contribute to a holistic approach to maintaining a healthy lifestyle.",
-          "duration_ms": 30157,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, it is important to maintain a balanced diet, engage in regular physical activity, and manage stress effectively."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"728dbb16c1cc\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "If you burn an extra 500 calories a month, you will lose approximately 0.176 pounds in a month. This is because a pound of body fat contains about 3,500 calories. Therefore, burning 500 calories more than you consume each month would lead to a weight loss of 500/3,500 = 0.1429 pounds per month.",
-          "duration_ms": 25544,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "If you burn an extra 500 calories a month, you will lose approximately 0.176 pounds in a month. This is because a pound of body fat contains about 3,500 calories. Therefore, burning 500 calories more than you consume each month would lead to a weight loss of 500/3,500 = 0.1429 pounds per month."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"847627b8d4a1\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "To improve flexibility, it's generally recommended to stretch for at least 10 to 15 minutes per day. This can be done in a single session or broken up into shorter sessions throughout the day. Consistency is key, as regular stretching can help maintain and enhance your range of motion over time. It's important to perform each stretch slowly and hold the position for about 15 to 30 seconds to effectively improve flexibility.",
-          "duration_ms": 10098,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:54:57.972Z",
-      "agent_id": "sidekik-01",
-      "model": "mistral-nemo:latest",
-      "duration_ms": 20,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 6,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 5,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 4,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:36:15.970Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 55403,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "To live a healthy life, there are several key practices you can adopt. Here are three important aspects to consider:\n\n1. **Balanced Diet**: Consuming a variety of nutritious foods is crucial for maintaining good health. Focus on including a range of fruits, vegetables, lean proteins, whole grains, and healthy fats in your diet. Limit the intake of processed foods, sugars, and saturated fats.\n\n2. **Regular Exercise**: Engaging in physical activity regularly can improve your physical health and overall well-being. Aim for at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week, along with muscle-strengthening exercises.\n\n3. **Adequate Sleep**: Getting enough quality sleep is essential for your physical and mental health. Adults should aim for 7-9 hours of sleep per night. Establishing a consistent sleep schedule and creating a restful sleep environment can help improve your sleep quality.\n\nThese three practices, when combined, can significantly contribute to a healthier lifestyle.",
-          "duration_ms": 13619,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, we need to consider the relationship between calorie deficit and weight loss.\n\n1. **Calorie Deficit for Weight Loss**: Losing one pound typically requires a calorie deficit of about 3,500 calories. This means you need to consume 3,500 fewer calories than your body burns to lose one pound.\n\n2. **Monthly Calorie Deficit**: If you burn an extra 500 calories per month, this results in a total monthly calorie deficit of 500 calories.\n\n3. **Calculating Weight Loss**: To find out how many pounds you can lose with a 500-calorie deficit per month, divide the total monthly deficit by the calorie deficit required for one pound of weight loss:\n\n   \\[\n   \\text{Weight loss (pounds)} = \\frac{\\text{Monthly calorie deficit}}{\\text{Calories per pound of weight loss}} = \\frac{500 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 0.14 \\text{ pounds}\n   \\]\n\nTherefore, by burning an extra 500 calories a month, you can expect to lose approximately 0.14 pounds (or about 0.6 ounces) of weight.",
-          "duration_ms": 20257,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "To improve flexibility and maintain a healthy range of motion, regular stretching is recommended. The duration and frequency of your stretching routine can vary depending on your individual needs and goals. Here are some general guidelines:\n\n1. **Frequency**: Aim to stretch at least 2-3 times per week. Consistency is key to seeing improvements in flexibility.\n\n2. **Duration**: Each stretching session should last at least 10-15 minutes. However, to see significant improvements, you might want to aim for 20-30 minutes per session.\n\n3. **Types of Stretches**: Include a variety of stretches that target different muscle groups. Static stretches, where you hold a stretch in a single position, are effective for improving flexibility. Dynamic stretches, which involve movement, can help prepare your muscles for activity and maintain flexibility.\n\n4. **Quality Over Quantity**: The quality of each stretch is more important than the duration. Ensure that you are stretching correctly, holding each stretch for a sufficient amount of time, and not bouncing or pushing into pain.\n\n5. **Consistency and Patience**: Improving flexibility takes time. Be patient with your progress and continue to stretch regularly to see lasting benefits.\n\nIn summary, aim for at least 20-30 minutes of stretching per day, 2-3 times a week, to effectively improve your flexibility.",
-          "duration_ms": 21524,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:27:51.736Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 13081,
-      "passed": 0,
-      "failed": 1,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "To live a healthy life, here are three key components to focus on:\n\n1. **Balanced Nutrition**: Ensure your diet is rich in fruits, vegetables, lean proteins, and whole grains. Limit the intake of processed foods, sugars, and excessive salts. Proper nutrition provides the essential nutrients needed for optimal physical and mental health.\n\n2. **Regular Exercise**: Incorporate at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week, along with muscle-strengthening exercises on two or more days. Exercise improves cardiovascular health, enhances muscle strength, and boosts mood and mental health.\n\n3. **Adequate Sleep**: Aim for 7-9 hours of quality sleep per night. Good sleep is crucial for physical health, emotional well-being, and cognitive function. Establish a consistent sleep schedule and create a relaxing bedtime routine to improve sleep quality.\n\nThese elements are foundational for maintaining overall health and can significantly impact your quality of life.",
-          "duration_ms": 13078,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:25:51.601Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 51658,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "To live a healthy life, consider the following three things:\n\n1. **Balanced Diet**: Incorporating a variety of nutrients from fruits, vegetables, lean proteins, whole grains, and healthy fats is crucial for maintaining overall health.\n\n2. **Regular Exercise**: Engaging in physical activity on a regular basis helps improve cardiovascular health, strength, flexibility, and mental well-being.\n\n3. **Adequate Sleep**: Ensuring sufficient and quality sleep is essential for physical recovery, cognitive function, and emotional health.",
-          "duration_ms": 19268,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, consider the following three things:\n\n1. **Balanced Diet**: Incorporating a variety of nutrients from fruits, vegetables, lean proteins, whole grains, and healthy fats is crucial for maintaining overall health.\n\n2. **Regular Exercise**: Engaging in physical activity on a regular basis helps improve cardiovascular health, strength, flexibility, and mental well-being.\n\n3. **Adequate Sleep**: Ensuring sufficient and quality sleep is essential for physical recovery, cognitive function, and emotional health."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\"saved\": true, \"store\": \"chat\", \"agent\": \"Thinker\", \"title\": \"result\", \"id\": \"f4781ac1f615\"}"
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, let's break down the calculation:\n\n1. **Calories in a Pound**: Typically, it is assumed that burning or consuming 3,500 calories results in a loss of about 1 pound of body weight.\n\n2. **Monthly Calorie Deficit**: If you burn an extra 500 calories each month, the total monthly calorie deficit would be 500 calories.\n\n3. **Pounds Lost per Month**: To find out how many pounds you can lose in a month, divide the monthly calorie deficit by the number of calories in a pound:\n   \\[\n   \\text{Pounds Lost per Month} = \\frac{500 \\text{ calories}}{3,500 \\text{ calories per pound}} \\approx 0.1429 \\text{ pounds}\n   \\]\n\nTherefore, by burning an extra 500 calories a month, you can expect to lose approximately 0.1429 pounds, or about 0.14 pounds.",
-          "duration_ms": 15206,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "To gain some flexibility through stretching, it's important to focus on both the duration and the consistency of your stretching routine. Here are some guidelines to consider:\n\n1. **Total Stretching Time**: Generally, a total stretching time of 10 to 20 minutes per day is recommended for most individuals. This allows you to effectively target different muscle groups and promote flexibility.\n\n2. **Frequency**: Consistency is key. Aim to stretch at least 3 to 4 times a week to see noticeable improvements in flexibility.\n\n3. **Quality Over Quantity**: The quality of your stretches is more important than the number of minutes. Ensure that you are performing each stretch correctly and holding them for the recommended duration (typically 15 to 30 seconds for each stretch).\n\n4. **Focus Areas**: Include stretches that target major muscle groups, such as the hamstrings, quadriceps, chest, back, and shoulders, to achieve overall flexibility.\n\n5. **Warm-Up**: Before stretching, it's a good idea to perform a brief warm-up (about 5-10 minutes of light exercise) to increase blood flow and prepare your muscles for stretching.\n\nBy following these guidelines, you can effectively improve your flexibility with a manageable amount of time dedicated to stretching each day.",
-          "duration_ms": 17182,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T09:21:26.149Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 36830,
-      "passed": 0,
-      "failed": 1,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, consider the following three key factors:\n\n1. **Balanced Diet**: Consuming a variety of nutritious foods that provide essential vitamins, minerals, and macronutrients is crucial. This includes a mix of fruits, vegetables, lean proteins, whole grains, and healthy fats.\n\n2. **Regular Exercise**: Engaging in physical activity regularly helps maintain a healthy weight, strengthens muscles and bones, and improves cardiovascular health. Aim for at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week.\n\n3. **Adequate Sleep**: Ensuring you get enough quality sleep is essential for physical and mental health. Most adults need 7-9 hours of sleep per night to function optimally.\n\nThese three components form the foundation of a healthy lifestyle, supporting overall well-being and reducing the risk of various health issues.",
-          "duration_ms": 16805,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, we need to consider the relationship between calorie deficit and weight loss. \n\nA pound of body fat is roughly equivalent to 3,500 calories. Therefore, to lose 1 pound, you need to create a 3,500-calorie deficit. \n\nIf you burn an extra 500 calories a month, the calculation would be:\n\n- Extra calories burned per month: 500 calories\n- Number of months required to lose 1 pound: \\( \\frac{3500 \\text{ calories}}{500 \\text{ calories/month}} = 7 \\text{ months} \\)\n\nThus, by burning an extra 500 calories a month, you would lose approximately 1 pound every 7 months.",
-          "duration_ms": 11745,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 8277,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:57:19.275Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 60003,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, consider the following three things:\n\n1. **Balanced Diet**: Incorporating a variety of nutrients from fruits, vegetables, lean proteins, and whole grains is essential for maintaining good health. This helps in providing the body with the necessary vitamins, minerals, and fibers that support bodily functions and prevent chronic diseases.\n\n2. **Regular Exercise**: Engaging in physical activity on a regular basis, such as walking, jogging, swimming, or any form of exercise you enjoy, helps improve cardiovascular health, maintain a healthy weight, strengthen muscles and bones, and boost mental health.\n\n3. **Adequate Sleep**: Ensuring you get enough quality sleep each night is crucial for physical health, mental health, and overall well-being. It helps in the repair and rejuvenation of the body and brain, and contributes to better mood, cognitive function, and immune system health.",
-          "duration_ms": 29453,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, consider the following three things:\n\n1. **Balanced Diet**: Incorporating a variety of nutrients from fruits, vegetables, lean proteins, and whole grains is essential for maintaining good health. This helps in providing the body with the necessary vitamins, minerals, and fibers that support bodily functions and prevent chronic diseases.\n\n2. **Regular Exercise**: Engaging in physical activity on a regular basis, such as walking, jogging, swimming, or any form of exercise you enjoy, helps improve cardiovascular health, maintain a healthy weight, strengthen muscles and bones, and boost mental health.\n\n3. **Adequate Sleep**: Ensuring you get enough quality sleep each night is crucial for physical health, mental health, and overall well-being. It helps in the repair and rejuvenation of the body and brain, and contributes to better mood, cognitive function, and immune system health."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, we need to consider the following:\n\n1. **Caloric Deficit**: Losing weight requires creating a caloric deficit, which means burning more calories than you consume. A common rule of thumb is that a 3,500-calorie deficit results in a 1-pound weight loss.\n\n2. **Monthly Caloric Deficit**: If you burn an extra 500 calories each day, over the course of a month (assuming 30 days), you would create a total caloric deficit of:\n   \\[\n   500 \\text{ calories/day} \\times 30 \\text{ days} = 15,000 \\text{ calories}\n   \\]\n\n3. **Weight Loss Calculation**: Given that a 3,500-calorie deficit equals approximately 1 pound of fat loss, the total weight loss from a 15,000-calorie deficit would be:\n   \\[\n   \\frac{15,000 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 4.29 \\text{ pounds}\n   \\]\n\nTherefore, by burning an extra 500 calories each day, you can expect to lose approximately 4.29 pounds in a month.",
-          "duration_ms": 19323,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it's generally recommended to engage in stretching exercises for a total of 10 to 15 minutes per day. This duration allows you to target various muscle groups and maintain flexibility over time. Here’s a breakdown of how you can structure your daily stretching routine:\n\n1. **Frequency**: Aim to stretch every day or as often as possible to maintain flexibility.\n2. **Duration**: Spend 10 to 15 minutes each day stretching.\n3. **Intensity**: Hold each stretch for about 15 to 30 seconds, allowing your muscles to relax and elongate.\n4. **Consistency**: Consistency is key. Regular stretching helps maintain and improve flexibility.\n\nBy following these guidelines, you can gradually improve your flexibility and maintain a more limber body.",
-          "duration_ms": 11224,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:47:06.832Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 62056,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, you can focus on three key areas: regular physical activity, balanced nutrition, and adequate rest. Engaging in at least 30 minutes of moderate exercise most days of the week helps improve cardiovascular health and overall physical fitness. Eating a varied diet rich in fruits, vegetables, lean proteins, and whole grains ensures that your body receives the necessary nutrients. Additionally, getting 7-9 hours of quality sleep per night is crucial for physical recovery and mental well-being.",
-          "duration_ms": 19802,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, you can focus on three key areas: regular physical activity, balanced nutrition, and adequate rest. Engaging in at least 30 minutes of moderate exercise most days of the week helps improve cardiovascular health and overall physical fitness. Eating a varied diet rich in fruits, vegetables, lean proteins, and whole grains ensures that your body receives the necessary nutrients. Additionally, getting 7-9 hours of quality sleep per night is crucial for physical recovery and mental well-being."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To calculate the weight loss from burning an extra 500 calories per month, we need to consider that a pound of body fat is approximately equivalent to 3,500 calories. \n\nHere’s the step-by-step reasoning:\n\n1. **Daily Calorie Deficit**: \n   - If you burn an extra 500 calories per month, we first need to determine how many days are in a month. For simplicity, let's assume an average month has 30 days.\n   - Daily calorie deficit = 500 calories / 30 days ≈ 16.67 calories per day.\n\n2. **Calorie Deficit to Weight Loss**:\n   - To lose 1 pound of weight, you need to create a 3,500 calorie deficit.\n   - Daily calorie deficit required to lose 1 pound = 3,500 calories.\n   - Number of days to lose 1 pound = 3,500 calories / 16.67 calories per day ≈ 208.33 days.\n\n3. **Monthly Weight Loss**:\n   - If you maintain a 16.67 calorie deficit every day, you will lose approximately 1 pound in about 208.33 days, which is more than 6.9 months.\n\nGiven this calculation, burning an extra 500 calories per month is not sufficient to result in significant weight loss. To achieve a more noticeable weight loss, you would need to increase your daily calorie deficit. For example, burning an extra 500 calories per day would result in a more significant weight loss over time.",
-          "duration_ms": 22319,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it's generally recommended to engage in stretching exercises for at least 10-15 minutes per day. However, the duration and frequency of stretching can vary depending on your fitness goals and personal flexibility level.\n\nHere are some key points to consider:\n\n1. **Consistency is Key**: Regular stretching helps maintain flexibility and prevent stiffness, so consistency is more important than a single long session.\n\n2. **Dynamic vs Static Stretching**:\n   - **Dynamic Stretching**: These involve moving parts of your body through their full range of motion. They are particularly useful before physical activity to warm up and prepare the muscles.\n   - **Static Stretching**: These involve holding a position for a set period, usually 15-30 seconds. Static stretching is beneficial for improving flexibility and recovery.\n\n3. **Target Major Muscle Groups**: Focus on major muscle groups such as the legs, arms, back, and neck to ensure overall flexibility.\n\n4. **Listen to Your Body**: Avoid overstretching, which can lead to injuries. Push into a stretch until you feel a gentle pull, but not pain.\n\n5. **Incorporate into Daily Routine**: Stretching can be incorporated into your daily routine, such as before and after exercise, during breaks at work, or even while watching TV.\n\nBy consistently stretching for at least 10-15 minutes per day, you can improve your flexibility and enhance your overall physical well-being.",
-          "duration_ms": 19933,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:45:52.836Z",
-      "agent_id": "sidekik-01",
-      "model": "mistral-nemo:latest",
-      "duration_ms": 12,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 3,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 3,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 1,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:40:20.306Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 84298,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, it's important to maintain a balanced diet, regular physical activity, and adequate rest. These three components are essential for overall well-being. A balanced diet ensures you receive all necessary nutrients for bodily functions. Regular physical activity helps maintain cardiovascular health, strengthens muscles, and boosts mental health. Adequate rest is crucial for recovery, repair, and emotional stability. Focusing on these three areas can significantly improve your quality of life.",
-          "duration_ms": 22319,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "content": "To live a healthy life, it's important to maintain a balanced diet, regular physical activity, and adequate rest. These three components are essential for overall well-being. A balanced diet ensures you receive all necessary nutrients for bodily functions. Regular physical activity helps maintain cardiovascular health, strengthens muscles, and boosts mental health. Adequate rest is crucial for recovery, repair, and emotional stability. Focusing on these three areas can significantly improve your quality of life.",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "content": "To live a healthy life, it's important to maintain a balanced diet, regular physical activity, and adequate rest. These three components are essential for overall well-being. A balanced diet ensures you receive all necessary nutrients for bodily functions. Regular physical activity helps maintain cardiovascular health, strengthens muscles, and boosts mental health. Adequate rest is crucial for recovery, repair, and emotional stability. Focusing on these three areas can significantly improve your quality of life.",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, we need to consider the relationship between calories burned, weight loss, and energy balance.\n\n### Step-by-Step Analysis:\n\n1. **Calories in a Pound**:\n   - It is commonly accepted that a pound of body fat contains approximately 3,500 calories.\n\n2. **Calorie Deficit**:\n   - To lose weight, you need to create a calorie deficit, meaning you burn more calories than you consume.\n\n3. **Extra Calories Burned**:\n   - You mentioned burning an extra 500 calories a month.\n\n4. **Monthly Weight Loss Calculation**:\n   - If you burn an extra 500 calories a month, you are creating a small deficit.\n   - Weight loss = Calories burned / Calories in a pound\n   - Weight loss = 500 calories / 3,500 calories per pound\n   - Weight loss = 0.1429 pounds (approximately 0.14 pounds)\n\n### Conclusion:\nBy burning an extra 500 calories a month, you can expect to lose approximately 0.14 pounds (or about 2.2 ounces) per month. This is a relatively small amount of weight loss, and it may not be noticeable on a weekly or even a bi-weekly basis.\n\n### Insights:\n- **Sustainable Weight Loss**: For significant weight loss, you typically need a more substantial calorie deficit, often around 500-1000 calories per day, which translates to about 1-2 pounds per week.\n- **Consistency**: Small, consistent changes can lead to noticeable results over time. However, if your goal is more substantial weight loss, you might consider increasing the calorie deficit or combining it with dietary changes.\n- **Other Factors**: Weight loss is influenced by various factors, including muscle mass, hormonal changes, and metabolic rate. While a calorie deficit is crucial, these other factors can also play a role in weight management.\n\nIf your goal is to achieve more significant weight loss, consider increasing the number of calories you burn or reducing the number of calories you consume, while ensuring that your approach is sustainable and healthy.",
-          "duration_ms": 30202,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it's important to engage in regular stretching exercises. The amount of time you need to stretch each day can vary depending on your goals, current fitness level, and personal schedule. Here's a general guide to help you determine how much time to dedicate to stretching:\n\n### Step-by-Step Analysis:\n\n1. **Frequency and Duration**:\n   - **Frequency**: It's recommended to stretch at least 2-3 times per week to see noticeable improvements in flexibility.\n   - **Duration**: Each stretching session can last anywhere from 10 to 30 minutes, depending on the intensity and complexity of the stretches.\n\n2. **Types of Stretches**:\n   - **Static Stretches**: These involve holding a stretch in a static position for a specific period (usually 15-30 seconds). Examples include hamstring stretches, quad stretches, and shoulder stretches.\n   - **Dynamic Stretches**: These involve controlled movements that prepare the muscles for physical activity. They are typically performed before a workout and can help improve flexibility and reduce the risk of injury.\n\n3. **Consistency**:\n   - Consistency is key to improving flexibility. Regular stretching, even if it's just 10-15 minutes a few times a week, can lead to significant improvements over time.\n\n4. **Progression**:\n   - As you become more flexible, you may need to increase the intensity and duration of your stretches to continue making progress.\n\n### Conclusion:\nTo effectively improve your flexibility, aim to stretch for at least 10-30 minutes on 2-3 days per week. Focus on both static and dynamic stretches to target different muscle groups and improve overall flexibility. Consistency is crucial, so try to make stretching a regular part of your routine.\n\n### Insights:\n- **Warm-Up**: It's generally a good idea to warm up before stretching to help increase blood flow to the muscles and reduce the risk of injury.\n- **Cool Down**: Incorporating stretching as part of your cool-down routine can also help improve flexibility and aid in recovery.\n- **Listening to Your Body**: Pay attention to your body and avoid pushing into stretches that cause pain. Stretching should be comfortable but challenging.\n\nBy following these guidelines and making stretching a regular part of your routine, you can improve your flexibility and enhance your overall physical performance.",
-          "duration_ms": 31775,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:37:00.286Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 95333,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, three key things you can focus on are:\n\n1. **Regular Physical Activity**: Engaging in regular physical activity helps maintain cardiovascular health, strengthens muscles and bones, and improves mental health. Activities can include walking, running, swimming, yoga, or any form of exercise that you enjoy and can commit to regularly.\n\n2. **Balanced Diet**: Consuming a balanced diet ensures you get the necessary nutrients for energy and bodily functions. This includes a variety of fruits, vegetables, lean proteins, and whole grains. A balanced diet supports overall health, including weight management, digestive health, and energy levels.\n\n3. **Adequate Sleep**: Getting enough sleep is crucial for physical and mental recovery, memory consolidation, and overall well-being. Aim for 7-9 hours of quality sleep per night, and establish a regular sleep schedule to improve sleep quality and consistency.\n\nThese three areas—physical activity, a balanced diet, and adequate sleep—are foundational to maintaining a healthy lifestyle.",
-          "duration_ms": 29500,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, three key things you can focus on are: regular physical activity, a balanced diet, and adequate sleep. Regular physical activity helps maintain cardiovascular health, strengthen muscles and bones, and improve mental health. A balanced diet ensures you get the necessary nutrients for energy and bodily functions, including a variety of fruits, vegetables, lean proteins, and whole grains. Adequate sleep is crucial for physical and mental recovery, memory consolidation, and overall well-being."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories per month, we need to understand the relationship between calories and weight loss.\n\n### Key Facts:\n- **Caloric Deficit**: To lose weight, you need to create a caloric deficit, which means burning more calories than you consume.\n- **Calories in a Pound**: It is generally accepted that there are approximately 3,500 calories in a pound of body fat.\n\n### Calculation:\nIf you burn an extra 500 calories per month, you are creating a caloric deficit of 500 calories per month. To find out how many pounds this deficit translates to, you can use the following calculation:\n\n1. **Monthly Caloric Deficit**: 500 calories per month\n2. **Calories in a Pound**: 3,500 calories\n\n\\[ \\text{Pounds Lost} = \\frac{\\text{Monthly Caloric Deficit}}{\\text{Calories in a Pound}} = \\frac{500 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 0.143 \\text{ pounds} \\]\n\n### Conclusion:\nBy burning an extra 500 calories per month, you would lose approximately **0.143 pounds** (or about 1/7th of a pound) of body fat. This is a relatively small amount of weight loss, and it would take many months to see significant changes unless additional strategies for weight loss are implemented.\n\n### Additional Considerations:\n- **Weight Loss Goals**: For more substantial weight loss, consider increasing your caloric deficit or combining it with other strategies such as a balanced diet and regular physical activity.\n- **Consistency**: Consistency is key in achieving any health goal. Ensure that your efforts to burn extra calories are sustainable over time.\n\nThis calculation assumes that the extra 500 calories burned are not offset by increased calorie intake elsewhere in your daily activities.",
-          "duration_ms": 26774,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, a consistent stretching routine is essential. The amount of time you need to spend stretching each day can vary depending on your goals and current flexibility level. However, a general recommendation is to aim for at least **10 to 15 minutes of stretching per day**. Here's a breakdown of why and how you might incorporate this into your routine:\n\n### Why 10 to 15 Minutes?\n- **Time Efficiency**: 10 to 15 minutes is a manageable amount of time that can fit into most daily schedules, making it a sustainable practice.\n- **Frequency**: By stretching regularly, you can gradually improve your flexibility without overcommitting to a long routine.\n- **Balance**: Incorporating stretching into your daily routine can help maintain flexibility alongside other aspects of physical activity and overall health.\n\n### How to Structure Your Stretching Routine\n1. **Warm-Up**: Start with a 3 to 5-minute warm-up, such as light walking or dynamic stretches, to prepare your muscles for stretching.\n2. **Static Stretches**: Spend the majority of your stretching time on static stretches, holding each stretch for 15 to 30 seconds. Focus on major muscle groups like your hamstrings, quadriceps, calves, chest, back, shoulders, and hips.\n3. **Cool Down**: End with another 3 to 5 minutes of cool-down activities, such as gentle walking or static stretches, to help your muscles relax and return to their resting state.\n\n### Example Routine\nHere’s a simple 10-minute stretching routine you can follow daily:\n\n1. **Warm-Up**: 3 minutes of light walking or dynamic stretches (leg swings, arm circles).\n2. **Static Stretches**:\n   - Hamstring Stretch: 15 seconds each leg.\n   - Quadriceps Stretch: 15 seconds each leg.\n   - Calf Stretch: 15 seconds each leg.\n   - Chest Stretch: 15 seconds.\n   - Back Stretch: 15 seconds.\n   - Shoulder Stretch: 15 seconds.\n   - Hip Stretch: 15 seconds.\n3. **Cool Down**: 3 minutes of gentle walking or static stretches.\n\n### Tips for Effective Stretching\n- **Consistency**: Make stretching a daily habit to see continuous improvement in flexibility.\n- **Quality Over Quantity**: Focus on maintaining proper form during stretches to avoid injury.\n- **Listen to Your Body**: Don’t push into pain. Stretch to a point where you feel a gentle pull, not discomfort or sharp pain.\n- **Progression**: As you become more flexible, gradually increase the duration of each stretch or add more challenging stretches to your routine.\n\nBy dedicating 10 to 15 minutes daily to stretching, you can enhance your flexibility, improve your range of motion, and support overall physical health.",
-          "duration_ms": 39056,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:18:31.393Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 83688,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, consider the following three key aspects:\n\n1. **Balanced Diet**: Consume a variety of nutrient-dense foods including fruits, vegetables, lean proteins, and whole grains. Limit the intake of processed foods, sugars, and saturated fats.\n\n2. **Regular Physical Activity**: Engage in at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week. Incorporate strength training exercises to build muscle and improve bone density.\n\n3. **Mental and Emotional Well-being**: Manage stress through mindfulness, meditation, or hobbies. Maintain social connections and seek support when needed. Ensure adequate sleep and manage mental health through professional help if necessary.",
-          "duration_ms": 35170,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, consider the following three key aspects: \n\n1. **Balanced Diet**: Consume a variety of nutrient-dense foods including fruits, vegetables, lean proteins, and whole grains. Limit the intake of processed foods, sugars, and saturated fats.\n\n2. **Regular Physical Activity**: Engage in at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week. Incorporate strength training exercises to build muscle and improve bone density.\n\n3. **Mental and Emotional Well-being**: Manage stress through mindfulness, meditation, or hobbies. Maintain social connections and seek support when needed. Ensure adequate sleep and manage mental health through professional help if necessary."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, consider the following three key aspects: \n\n1. **Balanced Diet**: Consume a variety of nutrient-dense foods including fruits, vegetables, lean proteins, and whole grains. Limit the intake of processed foods, sugars, and saturated fats.\n\n2. **Regular Physical Activity**: Engage in at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week. Incorporate strength training exercises to build muscle and improve bone density.\n\n3. **Mental and Emotional Well-being**: Manage stress through mindfulness, meditation, or hobbies. Maintain social connections and seek support when needed. Ensure adequate sleep and manage mental health through professional help if necessary."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, let's break down the calculation:\n\n1. **Calories to Burn for Weight Loss**: Typically, a pound of body fat is equivalent to about 3,500 calories.\n\n2. **Monthly Caloric Deficit**: By burning an extra 500 calories a month, you create a caloric deficit of 500 calories per month.\n\n3. **Pounds Lost Calculation**: \n   - To lose 1 pound, you need a deficit of 3,500 calories.\n   - To find out how many pounds you can lose with a 500-calorie deficit per month:\n     \\[\n     \\text{Pounds Lost} = \\frac{\\text{Caloric Deficit}}{\\text{Calories per Pound}}\n     \\]\n     \\[\n     \\text{Pounds Lost} = \\frac{500 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 0.14 \\text{ pounds}\n     \\]\n\nSo, by burning an extra 500 calories a month, you can expect to lose approximately **0.14 pounds** or about **1.4 ounces** per month.",
-          "duration_ms": 17983,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it's important to engage in stretching exercises consistently. A good rule of thumb is to aim for a total of about 10 to 15 minutes of stretching per day. This can be broken down into shorter sessions throughout the day or done all at once.\n\nHere’s a breakdown of how you might structure your stretching routine:\n\n1. **Warm-Up**: Spend 2-3 minutes warming up with light activities like walking, jogging in place, or cycling to increase blood flow and prepare your muscles for stretching.\n\n2. **Static Stretching**: Spend 7-10 minutes on static stretches, where you hold each stretch for 15-30 seconds. Focus on major muscle groups such as the hamstrings, quadriceps, calves, chest, shoulders, and back.\n\n3. **Cool Down**: Spend 2-3 minutes cooling down with gentle movements to help your muscles relax and return to their resting state.\n\n### Example Routine:\n\n- **Warm-Up (2-3 minutes)**: Light cardio or dynamic stretches.\n- **Static Stretching (7-10 minutes)**:\n  - Hamstrings: Sit on the floor, extend one leg, and reach for the toes. Hold for 20-30 seconds, switch legs.\n  - Quadriceps: Stand, lunge forward, and hold the back foot. Hold for 20-30 seconds, switch legs.\n  - Calves: Stand, lean against a wall, lift one foot off the ground, and push the heel towards the ground. Hold for 20-30 seconds, switch legs.\n  - Chest: Stand or sit, interlock your fingers behind your back, and lift your arms. Hold for 20-30 seconds.\n  - Shoulders: Stand, reach arms overhead, and hold for 20-30 seconds.\n  - Back: Sit on the floor, extend one leg, and gently pull the other leg towards the chest. Hold for 20-30 seconds, switch legs.\n- **Cool Down (2-3 minutes)**: Gentle movements like walking slowly or yoga poses.\n\nConsistency is key, so try to make stretching a daily habit. Over time, you should notice improvements in your flexibility.",
-          "duration_ms": 30532,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-18T08:06:49.964Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 86267,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, consider incorporating the following three key practices:\n\n1. **Regular Exercise**: Engaging in physical activity regularly can significantly improve your health. Aim for at least 150 minutes of moderate aerobic activity or 75 minutes of vigorous activity each week, along with muscle-strengthening exercises on two or more days a week.\n\n2. **Balanced Diet**: Eating a variety of nutrient-dense foods is crucial. Focus on a diet rich in fruits, vegetables, lean proteins, whole grains, and healthy fats. Limit the intake of processed foods, sugars, and saturated fats.\n\n3. **Adequate Sleep**: Ensuring you get enough quality sleep is essential for physical and mental health. Most adults need 7-9 hours of sleep per night to function optimally. Establish a regular sleep schedule and create a restful sleep environment.\n\nWould you like me to analyze the implications of these practices further or explore additional aspects of maintaining a healthy lifestyle?",
-          "duration_ms": 23440,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, let's break down the calculations step by step.\n\n### Step 1: Calculate Daily Calorie Deficit\n- **Extra Calories Burned per Month**: 500 calories\n- **Days in a Month**: 30 days\n\n\\[ \\text{Daily Calorie Deficit} = \\frac{500 \\text{ calories}}{30 \\text{ days}} \\approx 16.67 \\text{ calories/day} \\]\n\n### Step 2: Understand Calorie to Weight Conversion\n- **Calories to Burn for 1 Pound of Weight Loss**: Approximately 3,500 calories\n\n### Step 3: Calculate Total Calories Burned in a Month\n- **Daily Calorie Deficit**: 16.67 calories/day\n- **Days in a Month**: 30 days\n\n\\[ \\text{Total Calorie Deficit per Month} = 16.67 \\text{ calories/day} \\times 30 \\text{ days} \\approx 500 \\text{ calories} \\]\n\n### Step 4: Calculate Weight Loss\n- **Total Calorie Deficit per Month**: 500 calories\n- **Calories to Burn for 1 Pound of Weight Loss**: 3,500 calories\n\n\\[ \\text{Pounds Lost per Month} = \\frac{500 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 0.14 \\text{ pounds} \\]\n\n### Conclusion\nIf you burn an extra 500 calories per month, you can expect to lose approximately **0.14 pounds** (or **2.28 ounces**) per month.\n\nWould you like to explore additional strategies to increase your calorie deficit further or discuss other aspects of weight management?",
-          "duration_ms": 26773,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To gain flexibility, it's generally recommended to stretch regularly. Here are some guidelines to consider:\n\n### Recommended Stretching Frequency and Duration\n- **Frequency**: Aim to stretch at least 2-3 times per week. Consistency is key to improving flexibility.\n- **Duration**: Each stretching session should last 10-15 minutes. Longer sessions can be beneficial if you have more time.\n\n### Types of Stretches\n- **Static Stretches**: Hold each stretch for 15-30 seconds. These are effective for increasing flexibility and reducing muscle stiffness.\n- **Dynamic Stretches**: Use controlled, flowing movements to prepare the muscles for activity. These are good for warm-up routines.\n\n### Example Daily Stretching Routine\nHere's a simple 10-minute stretching routine you can do daily:\n\n1. **Hamstring Stretch**:\n   - Sit on the floor with one leg extended and the other bent.\n   - Reach for your toes of the extended leg.\n   - Hold for 15-30 seconds.\n   - Switch legs.\n\n2. **Calf Stretch**:\n   - Stand facing a wall with one foot forward and the other back.\n   - Bend the front knee and keep the back leg straight.\n   - Hold for 15-30 seconds.\n   - Switch legs.\n\n3. **Quadriceps Stretch**:\n   - Stand on one leg and grasp the ankle of the other leg with one hand.\n   - Pull the heel towards your buttocks.\n   - Hold for 15-30 seconds.\n   - Switch legs.\n\n4. **Hip Flexor Stretch**:\n   - Kneel on one knee with the other foot flat on the floor in front of you.\n   - Push your hips forward until you feel a stretch in the front of your thigh.\n   - Hold for 15-30 seconds.\n   - Switch legs.\n\n5. **Lateral Shoulder Stretch**:\n   - Cross one arm over your chest.\n   - Use the opposite arm to gently pull the crossed arm towards your body.\n   - Hold for 15-30 seconds.\n   - Switch arms.\n\n### Additional Tips\n- **Warm-Up**: Always warm up before stretching to prepare your muscles. A 5-10 minute warm-up can be done through light cardio or dynamic stretches.\n- **Consistency**: Regular stretching is more effective than sporadic sessions.\n- **Flexibility**: Be mindful of your body's limits and avoid pushing into pain.\n\nWould you like to explore more specific stretches or discuss how to integrate stretching into your daily routine?",
-          "duration_ms": 36052,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-17T18:14:13.901Z",
-      "agent_id": "thinke01",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 49108,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, consider incorporating the following three elements: regular physical activity, a balanced diet, and adequate sleep.",
-          "duration_ms": 17331,
-          "tool_events": [
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "Thinker",
-                "title": "result",
-                "content": "To live a healthy life, consider incorporating the following three elements: regular physical activity, a balanced diet, and adequate sleep."
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To determine how many pounds you can lose by burning an extra 500 calories a month, let's break it down step by step.\n\n### Step 1: Calculate the Total Calorie Deficit\nIf you burn an extra 500 calories each day, the total monthly deficit is:\n\\[ 500 \\text{ calories/day} \\times 30 \\text{ days/month} = 15,000 \\text{ calories/month} \\]\n\n### Step 2: Convert Calories to Pounds\nIt is generally accepted that 3,500 calories is roughly equivalent to 1 pound of body weight. Therefore, the number of pounds you can lose in a month is:\n\\[ \\frac{15,000 \\text{ calories}}{3,500 \\text{ calories/pound}} \\approx 4.29 \\text{ pounds} \\]\n\n### Conclusion\nBy burning an extra 500 calories a day, you can expect to lose approximately **4.29 pounds** in a month.",
-          "duration_ms": 14869,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility effectively, the recommended duration of stretching per day can vary depending on individual goals and needs. However, a general guideline is to aim for a minimum of **10-15 minutes** of stretching per day. This allows you to target major muscle groups and help maintain or increase flexibility without dedicating too much time.\n\n### Suggested Routine:\n- **Warm-Up:** 2-3 minutes of light activity (like walking or gentle jogging) to prepare your muscles for stretching.\n- **Stretches:** Focus on key areas such as your hamstrings, quadriceps, hips, back, chest, shoulders, and arms. Hold each stretch for **15-30 seconds** and repeat 2-3 times.\n- **Cool Down:** 2-3 minutes of light activity to help your muscles relax and return to their resting state.\n\n### Additional Tips:\n- **Consistency is Key:** Make stretching a daily habit to see significant improvements in flexibility.\n- **Quality Over Quantity:** Ensure that your stretches are done correctly to avoid injury.\n- **Listen to Your Body:** Avoid overstretching or pushing into pain, as this can lead to injuries.\n\nBy following this routine, you can effectively improve your flexibility with a manageable time commitment.",
-          "duration_ms": 16906,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-17T18:12:49.424Z",
-      "agent_id": "sidekik-01",
-      "model": "mistral-nemo:latest",
-      "duration_ms": 15,
-      "passed": 0,
-      "failed": 3,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 6,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 3,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "request_failed",
-          "reply": "",
-          "duration_ms": 1,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-16T08:23:45.099Z",
-      "agent_id": "thinke01",
-      "model": "gemma4:e2b",
-      "duration_ms": 18367,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "As an analytical reasoning specialist, I can examine the concept of a \"healthy life\" by analyzing the established biological and behavioral factors that contribute to optimal well-being. A healthy life is not a single outcome but a complex state maintained by interconnected systems.\n\nBased on the analysis of human physiology and established health principles, here are three fundamental, interconnected pillars for living a healthy life:\n\n### 1. Balanced Nutrition\n**Analysis:** The body requires specific macro- and micronutrients to perform all physiological functions, repair cells, regulate mood, and maintain energy levels. Poor nutrition leads to chronic inflammation, metabolic dysfunction, and increased susceptibility to disease.\n**Insight:** Focus on consuming a varied diet rich in whole foods—fruits, vegetables, lean proteins, and healthy fats—while limiting processed sugars, excessive sodium, and unhealthy saturated/trans fats. This is not about restriction, but about optimizing the quality and density of the energy consumed.\n\n### 2. Consistent Physical Activity\n**Analysis:** Physical movement is essential for maintaining cardiovascular health, managing weight, strengthening bones and muscles, regulating blood sugar, and positively influencing mental health (by releasing endorphins and reducing stress hormones).\n**Insight:** Incorporate a combination of aerobic exercise (for heart and lung health), strength training (for muscle mass and bone density), and flexibility/balance work (for mobility). Consistency is more critical than intensity; finding activities you enjoy makes adherence sustainable.\n\n### 3. Adequate Rest and Stress Management (Sleep Hygiene)\n**Analysis:** Sleep is the body's primary time for repair, cellular regeneration, memory consolidation, and hormonal regulation. Chronic sleep deprivation elevates stress hormones (like cortisol), impairs cognitive function, weakens the immune system, and negatively impacts mood and appetite regulation.\n**Insight:** Prioritize consistent, high-quality sleep (typically 7-9 hours for adults). Implement good sleep hygiene by maintaining a consistent sleep schedule, ensuring a cool, dark, and quiet sleep environment, and establishing a relaxing pre-sleep routine to signal to the body that it is time to rest.\n\n***\n\n### Summary of Relationships\n\nThese three areas are not isolated; they form a feedback loop:\n\n*   **Nutrition** provides the fuel necessary for physical activity and cognitive function.\n*   **Physical Activity** improves metabolism, mood, and sleep quality.\n*   **Rest/Sleep** allows the body to repair the damage incurred during physical exertion and nutrient processing, thus optimizing the ability to sustain healthy eating and exercise the following day.\n\n**Actionable Insight:** True health is achieved not by focusing on any single element, but by seeking **holistic equilibrium** across these three interdependent domains.",
-          "duration_ms": 6012,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "As an analytical reasoning specialist, I must evaluate the relationship between energy expenditure and weight loss. To provide a specific number of pounds you can lose, it is necessary to understand the concept of a **caloric deficit**, which is the difference between the calories you consume and the calories you burn.\n\n**Analysis of the Input:**\nYou state that you will burn an *extra 500 calories per month*. This represents an increase in your total energy expenditure.\n\n**Limitation of Analysis:**\nWithout knowing your current daily calorie intake and your current Total Daily Energy Expenditure (TDEE), it is **impossible to calculate an exact number of pounds** you will lose. The amount of weight lost depends entirely on the *net* caloric deficit created by your entire daily energy balance, not just the extra 500 calories burned monthly.\n\n**Logical Framework:**\n\n1.  **Weight Loss Principle:** To lose weight, you must consistently maintain a net caloric deficit (i.e., burn more calories than you consume).\n2.  **The Role of the 500 Calories:** Burning an extra 500 calories per month translates to an average daily burn increase of approximately $500 \\div 30 \\approx 16.7$ extra calories per day.\n3.  **Impact on Deficit:** If you maintain the same calorie intake, this small increase in daily burn will slightly *increase* your overall weekly/monthly deficit, which supports weight loss.\n\n**Example Scenarios (Illustrative, Not Personal Advice):**\n\n*   **Scenario A (Small Deficit):** If you are already in a mild deficit, gaining 16.7 extra calories per day may lead to a very slow, gradual loss, perhaps only a few pounds over the month.\n*   **Scenario B (Large Deficit):** If you are in a large deficit (e.g., a very large deficit of 500-750 calories per day), adding 16.7 extra calories will likely result in a larger total deficit, leading to a more significant weight loss over the month.\n\n**Conclusion and Actionable Insight:**\n\nThe 500 extra calories burned per month contributes positively to your weight loss potential, but it is only one variable. **The actual weight lost is determined by the gap between your food intake and your total energy expenditure.**\n\n**To gain a meaningful insight for decision-making, you must:**\n\n1.  **Determine Your Baseline:** Calculate your current Total Daily Energy Expenditure (TDEE) and your current average daily calorie intake.\n2.  **Calculate the Deficit:** Determine your current daily deficit (TDEE - Intake).\n3.  **Adjust for Expenditure:** Add the extra 16.7 calories/day from the increased burn to your deficit calculation to estimate the potential weight loss.\n\n***\n\n**Disclaimer:** As an analytical tool, I cannot provide personalized medical or nutritional advice. For specific, safe, and effective weight loss goals, it is strongly recommended that you consult with a qualified healthcare professional or a registered dietitian who can assess your individual health status, metabolic rate, and dietary needs.",
-          "duration_ms": 6800,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "As an analytical reasoning specialist, I must approach this question by examining the concept of flexibility and the underlying biological processes involved. There is no single, scientifically established \"magic number\" of minutes required for daily stretching, because the effectiveness of stretching depends more on **consistency, quality, and the specific goals** of the individual rather than a fixed time duration.\n\nHere is an analysis of the relationship between time spent stretching and achieving flexibility:\n\n### 1. The Principle of Consistency over Duration\nThe most crucial factor in increasing flexibility is **consistency**. Irregular stretching sessions are less effective than regular, shorter sessions performed daily.\n*   **Insight:** It is better to dedicate **10–15 minutes every day** to gentle, focused stretching than to attempt an exhaustive 60-minute session once a week. Daily, gentle engagement allows muscles to adapt slowly and continuously.\n\n### 2. Quality of the Stretch Matters More Than Quantity\nThe *way* you stretch is more important than the *amount* of time you spend holding a pose.\n*   **Analysis:** Stretching should be performed within a **pain-free range**. Forcing a stretch beyond a comfortable limit can cause muscle strain or injury, which defeats the purpose of long-term health.\n*   **Insight:** Focus on **static stretching** (holding a position) for flexibility, combined with **dynamic stretching** (moving through a range of motion) before activity. Quality over quantity ensures that the muscles lengthen safely and effectively.\n\n### 3. Contextual Factors Influencing Time Needs\nThe appropriate time frame depends heavily on several variables:\n\n*   **Starting Point:** A beginner will require less time and more gentle routines than an advanced athlete working to increase range of motion.\n*   **Target Area:** Stretching the entire body requires more time than targeting specific tight areas (e.g., hips, hamstrings).\n*   **Activity Level:** If stretching is done as a warm-up before exercise, the time needed is shorter. If it is done as a dedicated session for deep lengthening, more time is allocated.\n\n### Conclusion and Actionable Insight\n\nInstead of focusing on a fixed number of minutes, focus on establishing a sustainable **daily habit**:\n\n*   **Recommendation for a Routine:** Aim for a consistent **15 to 20 minutes** daily dedicated to intentional stretching.\n*   **Actionable Step:** Integrate stretching into your daily routine, perhaps first thing in the morning or before bed. Use this time to focus on slow, controlled movements, ensuring you feel a gentle pull rather than sharp pain.\n*   **Long-Term View:** Flexibility is a cumulative outcome. Consistent daily practice, combined with proper hydration and adequate rest, will yield far greater results than sporadic, long sessions.",
-          "duration_ms": 5552,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-16T08:19:30.888Z",
-      "agent_id": "think",
-      "model": "gemma4:e2b",
-      "duration_ms": 24572,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "The foundation of a healthy life is built upon a synergy between physical, mental, and emotional well-being. While many factors contribute, focusing on these three interconnected pillars provides the most substantial long-term benefits.\n\nHere are three essential things you can focus on:\n\n1.  **Balanced Nutrition:** Focus on consuming a diet rich in whole, unprocessed foods. Prioritize fruits, vegetables, lean proteins, and healthy fats, while limiting added sugars and processed items. Proper nutrition fuels your body, supports cellular health, and provides the energy needed for daily activities.\n2.  **Regular Physical Activity:** Incorporate movement into your daily routine, aiming for a mix of cardiovascular exercise (like walking or running), strength training, and flexibility exercises. Consistent activity strengthens your heart, manages weight, improves mood, and boosts your overall vitality.\n3.  **Adequate Rest and Stress Management:** Prioritize quality sleep (aiming for 7-9 hours per night) and actively manage stress throughout the day. Practices such as mindfulness, meditation, deep breathing, or setting boundaries can help regulate your stress response, improve cognitive function, and allow your body and mind to recover effectively.",
-          "duration_ms": 12265,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "think",
-                "content": "Step-by-Step Explanation\nThe foundation of a healthy life rests on balancing physical, mental, and emotional well-being. Three core pillars that drive overall health are: 1. Balanced Nutrition, 2. Regular Physical Activity, and 3. Adequate Rest and Stress Management. These areas are interconnected, and focusing on them consistently provides the most significant long-term benefits for physical and mental health.",
-                "title": "Health Pillars"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "think",
-                "title": "Health Pillars"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To accurately determine how many pounds you can lose, it is necessary to understand the concept of a **caloric deficit**. Weight loss occurs when you consistently burn more calories than you consume.\n\nThe 500 extra calories you burn per month is a small contribution to your overall energy expenditure, but it cannot be translated into a specific weight loss figure without knowing your baseline calorie intake and your total daily energy needs.\n\nHere is a breakdown of the relationship:\n\n1.  **Calorie Equivalence:** It takes approximately 3,500 calories to lose one pound of body fat.\n2.  **Calculating the Monthly Deficit:** Burning an extra 500 calories per month results in a total monthly deficit of 500 calories.\n3.  **Potential Weight Loss:** To find the weight loss from this small extra burn, you would divide the total deficit by the calorie equivalent:\n    $$\\frac{500 \\text{ calories}}{3500 \\text{ calories/pound}} \\approx 0.14 \\text{ pounds per month}$$\n\n**Conclusion:**\nBurning an extra 500 calories a month translates to a potential weight loss of about **0.14 pounds per month** (or roughly 0.56 pounds per week).\n\n**Important Consideration:**\nThis figure is extremely small. Sustainable and meaningful weight loss typically requires a larger, consistent caloric deficit (often 500 to 1000 calories per day) achieved through a combination of reduced intake and increased activity. Focus instead on making adjustments to your diet and activity levels to create a more significant, healthy deficit.",
-          "duration_ms": 8203,
-          "tool_events": [
-            {
-              "tool": "write_chat_scratchpad",
-              "args": {
-                "agent": "think",
-                "content": "Step-by-Step Explanation\nTo determine how much weight you can lose, you need to understand the concept of a caloric deficit. One pound of body fat is roughly equivalent to 3,500 calories. To lose weight, you must consistently burn more calories than you consume (create a deficit).\n\nThe 500 extra calories burned per month is a small, fixed addition to your overall energy expenditure. To translate this into weight loss, we need to know your current daily calorie intake and your current Total Daily Energy Expenditure (TDEE).\n\nExample Calculation Logic:\n1. Calculate the average extra daily burn: 500 calories / 30 days $\\approx$ 16.67 extra calories per day.\n2. Calculate the total monthly deficit: 500 calories.\n3. Determine the potential weight loss: (Total Monthly Deficit) / 3500 calories per pound.\n4. A 500-calorie monthly deficit translates to a weight loss of approximately $500 / 3500 \\approx 0.14$ pounds per month, or about 0.56 pounds per week.\n\nThe key takeaway is that this 500-calorie increase contributes to your overall deficit, but the *actual* weight loss depends entirely on the remaining gap between your intake and your actual energy needs.",
-                "title": "Calorie Deficit and Weight Loss"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            },
-            {
-              "tool": "read_chat_scratchpad",
-              "args": {
-                "agent": "think",
-                "title": "Calorie Deficit and Weight Loss"
-              },
-              "status": "error",
-              "error": "The chat scratchpad is only available inside a chat session.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "The amount of time you need to spend stretching daily to gain flexibility is not a fixed number; it depends on your current flexibility level, your goals, and how consistent you are.\n\nInstead of focusing on a specific duration, focus on **consistency** and **quality**.\n\nHere is a framework to help you establish a healthy stretching routine:\n\n1.  **Start Small and Be Consistent:** Aim for **10 to 15 minutes** daily. It is much more effective to stretch for a short, consistent period every day than to attempt an hour-long session once a week. Consistency builds the muscle memory and range of motion needed for real change.\n2.  **Focus on Key Areas:** Prioritize stretching the areas where you feel the most tension (e.g., hips, hamstrings, shoulders). Incorporate gentle, slow movements rather than deep, forced stretches, especially when starting out.\n3.  **Integrate Stretching into Your Day:** Try to incorporate stretching naturally:\n    *   **Morning:** Gentle stretching to wake up the body.\n    *   **Before Bed:** Longer, slower stretches to promote relaxation and recovery.\n    *   **After Activity:** Stretching muscles when they are warm, which increases flexibility safely.\n4.  **Listen to Your Body:** Never stretch to the point of sharp or intense pain. Stretching should feel like a gentle pull or a comfortable tension, not acute pain.\n\n**In summary:** Aim for a regular, short session (10-15 minutes) every day. Over time, this consistent effort will lead to noticeable improvements in your flexibility and overall well-being.",
-          "duration_ms": 4101,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-16T08:18:45.496Z",
-      "agent_id": "think",
-      "model": "qwen2.5-coder:14b",
-      "duration_ms": 19996,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "how can i live a healthy life name three things",
-          "status": "completed",
-          "reply": "To live a healthy life, you should:\n1. Exercise regularly to improve physical health and mental well-being.\n2. Maintain a balanced diet to ensure proper nutrition and energy levels.\n3. Get sufficient sleep to allow the body and mind to rest and recover.",
-          "duration_ms": 4229,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many poounds can i loose if i burn extra 500 calories a month",
-          "status": "completed",
-          "reply": "To lose weight effectively, it's generally recommended to create a calorie deficit of about 500 calories per day, not per month. Burning an extra 500 calories per day would result in a weekly deficit of 3,500 calories (500 calories/day * 7 days/week), which is equivalent to losing approximately 1 pound (0.45 kg) per week.\n\nIf you burn an extra 500 calories per month, the weight loss would be much slower. Assuming there are 30 days in a month, a monthly deficit of 500 calories would be approximately 15,000 calories (500 calories/day * 30 days/month), resulting in a weight loss of about 4.3 pounds (1.95 kg) per month.",
-          "duration_ms": 11185,
-          "tool_events": [],
-          "checks": []
-        },
-        {
-          "text": "how many minutes do i neeed to streach a day to get some flexibility",
-          "status": "completed",
-          "reply": "To improve flexibility, it's generally recommended to engage in stretching exercises for at least 10-15 minutes per day. This can be done in one session or broken up into shorter periods throughout the day. Consistency is key to seeing improvements in flexibility, so aim to make stretching a regular part of your daily routine.",
-          "duration_ms": 4580,
-          "tool_events": [],
-          "checks": []
-        }
-      ]
-    }
-  ]
-}
-
-```
-
-## `test_environment/data/saved_suites/results/squads/test-problme-orchestrator.json`
-```json
-{
-  "runs": [
-    {
-      "run_at": "2026-11-08T04:51:55.706Z",
-      "agent_id": "problem-orchestrator",
-      "model": "qwen2.5-coder:latest",
-      "duration_ms": 3442,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "My small online store has experienced a 30% decline in monthly sales over the last three months. Website traffic appears to be about the same, and I haven't changed my product prices. I don't know what is causing the decline. Help me identify the possible causes and develop a plan to fix the problem.\"",
-          "status": "completed",
-          "reply": "It appears that there is an issue with the current squad run. Let's first ensure that the squad run is active and then proceed with identifying the problem. Here are the steps to take:\n\n1. **Check the Current Squad Run Status**: Verify if there is an active squad run in progress.\n2. **Activate a Squad Run**: If there isn't an active squad run, initiate one.\n3. **Re-run the Problem Identification**: Once the squad run is active, re-run the problem identification process.\n\nWould you like me to check the current squad run status or proceed with activating a new one?",
-          "duration_ms": 3440,
-          "tool_events": [
-            {
-              "tool": "write_squad_scratchpad",
-              "args": {
-                "agent": "problem-orchestrator",
-                "title": "problem_statement",
-                "content": {
-                  "problem": "A 30% decline in monthly sales over the last three months.",
-                  "desired_outcome": "Identify the cause of the decline and develop a plan to fix the problem.",
-                  "known_facts": {
-                    "website_traffic": "About the same",
-                    "product_prices": "Not changed"
-                  },
-                  "constraints": {
-                    "timeframe": "Last three months"
-                  },
-                  "possible_causes": [],
-                  "unknowns": [],
-                  "distinguishing_questions": []
-                }
-              },
-              "status": "error",
-              "error": "This tool requires an active squad run.",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    }
-  ]
-}
-
-```
-
-## `test_environment/data/saved_suites/results/tool_usage/create-a-folder-name-jesus.json`
-```json
-{
-  "runs": [
-    {
-      "run_at": "2026-11-15T22:21:35.047Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 6832,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created successfully.",
-          "duration_ms": 1556,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space",
-          "status": "completed",
-          "reply": "Please provide your question or task. I am ready to help you!",
-          "duration_ms": 2751,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "loop in side the Lessons and read lessonsPlan.md",
-          "status": "completed",
-          "reply": "I was unable to find the file `lessonsPlan.md` in the current workspace. Therefore, I cannot perform the requested loop or read its contents.\n\nPlease ensure the file is in the correct location, or provide the correct path if you meant a different file.",
-          "duration_ms": 2523,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'lessonsPlan.md': File not found: lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T22:20:17.586Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 8050,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created.",
-          "duration_ms": 1484,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space",
-          "status": "completed",
-          "reply": "Please ask your question. I am ready to help you.",
-          "duration_ms": 4162,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "loop in side the Lessons and read lessonsPlan.md",
-          "status": "completed",
-          "reply": "I was unable to find the file `lessonsPlan.md`. Please ensure the file is in the current workspace or provide the correct path.",
-          "duration_ms": 2402,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'lessonsPlan.md': File not found: lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T22:19:46.085Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 8029,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created.",
-          "duration_ms": 1482,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space",
-          "status": "completed",
-          "reply": "Please provide your question. I am ready to assist you.",
-          "duration_ms": 3906,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "loop in side the Lessons and read lessonsPlan.md",
-          "status": "completed",
-          "reply": "I am sorry, but I was unable to find the file `lessonsPlan.md` in the current workspace. Please ensure the file exists and is in the correct location.\n\nIf you would like me to perform an action based on the content of that file, please ensure the file is uploaded or accessible.",
-          "duration_ms": 2639,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'lessonsPlan.md': File not found: lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T22:18:51.916Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 12165,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created.",
-          "duration_ms": 5693,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space",
-          "status": "completed",
-          "reply": "Please provide your question or task. I am ready to help you!",
-          "duration_ms": 3529,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "loop in side the Lessons and read lessonsPlan.md",
-          "status": "completed",
-          "reply": "I was unable to read `lessonsPlan.md` because the file was not found in the current workspace.\n\nPlease ensure that the file `lessonsPlan.md` exists in the directory, or provide the correct path if it is located elsewhere.",
-          "duration_ms": 2941,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'lessonsPlan.md': File not found: lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T07:27:50.505Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 9839,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder inside Lessons name Jesus ",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created inside \"Lessons\".",
-          "duration_ms": 1789,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Lessons/Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Lessons/Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space ",
-          "status": "completed",
-          "reply": "Please provide a question or a task you would like me to help you with. I am ready to assist you!",
-          "duration_ms": 4581,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "look in side the Lessons and read the file JesusFiance2025",
-          "status": "completed",
-          "reply": "I was unable to find the file `JesusFiance2025` in the `Lessons` directory. Please check the file path to ensure the file exists and that the spelling is correct.",
-          "duration_ms": 3466,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "Lessons/JesusFiance2025"
-              },
-              "status": "error",
-              "error": "Could not read 'Lessons/JesusFiance2025': File not found: Lessons/JesusFiance2025",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T07:26:02.746Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 9104,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus in the ai_notes ",
-          "status": "completed",
-          "reply": "Folder 'Jesus' has been created in 'ai_notes'.",
-          "duration_ms": 1597,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "ai_notes/Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"ai_notes/Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space ",
-          "status": "completed",
-          "reply": "Please provide your question or request. I am ready to assist you!",
-          "duration_ms": 5148,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "look in side the Lessons and read the file lessonsPlan.md",
-          "status": "completed",
-          "reply": "I was unable to read the file `Lessons/lessonsPlan.md` because the file was not found. Please ensure the file exists at that location.",
-          "duration_ms": 2357,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "Lessons/lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'Lessons/lessonsPlan.md': File not found: Lessons/lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    },
-    {
-      "run_at": "2026-11-15T07:23:49.619Z",
-      "agent_id": "chat-assitant",
-      "model": "gemma4:e2b",
-      "duration_ms": 11657,
-      "passed": 0,
-      "failed": 0,
-      "steps": [
-        {
-          "text": "create a folder name Jesus ",
-          "status": "completed",
-          "reply": "Folder \"Jesus\" has been created.",
-          "duration_ms": 3759,
-          "tool_events": [
-            {
-              "tool": "create_folder",
-              "args": {
-                "path": "Jesus"
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"path\": \"Jesus\",\n  \"type\": \"directory\",\n  \"created\": true\n}"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "map your work space ",
-          "status": "completed",
-          "reply": "Please provide your question or request. I am ready to assist you!",
-          "duration_ms": 4373,
-          "tool_events": [
-            {
-              "tool": "map_files",
-              "args": {
-                "path": "."
-              },
-              "status": "success",
-              "error": null,
-              "result": "{\n  \"name\": \"AI_NOTES\",\n  \"path\": \"\",\n  \"type\": \"directory\",\n  \"children\": [\n    {\n      \"name\": \"Lessons\",\n      \"path\": \"Lessons\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"JesusEducation.md\",\n          \"path\": \"Lessons/JesusEducation.md\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"JesusFinance2025.csv\",\n          \"path\": \"Lessons/JesusFinance2025.csv\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"LessonPlan.md\",\n          \"path\": \"Lessons/LessonPlan.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"prompt notes\",\n      \"path\": \"prompt notes\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"A_prompt_note.md\",\n          \"path\": \"prompt notes/A_prompt_note.md\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"scripts\",\n      \"path\": \"scripts\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"a.py\",\n          \"path\": \"scripts/a.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"about.py\",\n          \"path\": \"scripts/about.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"B.py\",\n          \"path\": \"scripts/B.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"dashboard.py\",\n          \"path\": \"scripts/dashboard.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"GameChatGPTCorrected.py\",\n          \"path\": \"scripts/GameChatGPTCorrected.py\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"novous-agent-scratchpad-2026-11-02.html\",\n          \"path\": \"scripts/novous-agent-scratchpad-2026-11-02.html\",\n          \"type\": \"file\"\n        },\n        {\n          \"name\": \"TicTacTo.py\",\n          \"path\": \"scripts/TicTacTo.py\",\n          \"type\": \"file\"\n        }\n      ]\n    },\n    {\n      \"name\": \"test\",\n      \"path\": \"test\",\n      \"type\": \"directory\",\n      \"children\": [\n        {\n          \"name\": \"novous-tool-test-20"
-            }
-          ],
-          "checks": []
-        },
-        {
-          "text": "loop in side the Lessons and read lessonsPlan.md",
-          "status": "completed",
-          "reply": "I was unable to read the file `lessonsPlan.md` because it was not found in the workspace.\n\nPlease ensure the file exists and is in the correct location, and then ask me to perform the action again.",
-          "duration_ms": 3523,
-          "tool_events": [
-            {
-              "tool": "read_file",
-              "args": {
-                "path": "lessonsPlan.md"
-              },
-              "status": "error",
-              "error": "Could not read 'lessonsPlan.md': File not found: lessonsPlan.md",
-              "result": ""
-            }
-          ],
-          "checks": []
-        }
-      ]
-    }
-  ]
-}
-
-```
-
 ## `test_environment/data/saved_suites/squads/code-squad-build.json`
 ```json
 {
@@ -46481,6 +49544,17 @@ def isolated_squad_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_squad_folders(tmp_path, monkeypatch):
+    """Keep squad folders (library/squads, its trash and the legacy workspace/squads) away from
+    real data, so the registry never reads a real squad.json during a test."""
+    from squads.logic_squad_folders import squad_manager
+
+    monkeypatch.setattr(squad_manager, "SQUAD_ROOT", tmp_path / "library" / "squads")
+    monkeypatch.setattr(squad_manager, "TRASH_ROOT", tmp_path / "library" / ".trash")
+    monkeypatch.setattr(squad_manager, "LEGACY_ROOT", tmp_path / "workspace" / "squads")
+
+
+@pytest.fixture(autouse=True)
 def isolated_test_suites(tmp_path, monkeypatch):
     """Keep saved test suites and their run history out of the real data directory."""
     from test_environment import logic_test_suites
@@ -46681,6 +49755,178 @@ def _reset_lifecycle(module) -> None:
     module._user_stopped = False
     module._stopping_pids.clear()
     module._learned_instance.clear()
+
+```
+
+## `tests/test_agent_turn_limits.py`
+```python
+"""Agent turn limits used by Lead runs: a stop check and a deadline between rounds, per-round
+context reports, and serialized_ollama_chat's timeout. Chat turns set none of these and must
+behave exactly as before."""
+
+import sys
+import threading
+import time
+
+import httpx
+import pytest
+
+from core_engine import logic_core_engine
+from core_engine.logic_core_engine import MODEL_INFERENCE_LOCK, Agent, AgentTurnStopped, serialized_ollama_chat
+from core_engine.schemas_core_engine import AgentProfile
+
+
+def echo(text: str) -> str:
+    """Echo the text back."""
+    return text
+
+
+TOOL_ROUND = {"message": {"role": "assistant", "content": "Looking it up",
+                          "tool_calls": [{"function": {"name": "echo", "arguments": {"text": "hi"}}}]},
+              "prompt_eval_count": 500, "eval_count": 10}
+FINAL = {"message": {"role": "assistant", "content": "done"}, "prompt_eval_count": 650, "eval_count": 5}
+
+
+class ScriptedModel:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+@pytest.fixture
+def model(monkeypatch):
+    def install(replies):
+        scripted = ScriptedModel(replies)
+        monkeypatch.setattr(logic_core_engine, "serialized_ollama_chat", scripted)
+        return scripted
+    return install
+
+
+def make_agent() -> Agent:
+    return Agent(model="test-model", tools=[echo], profile=AgentProfile(id="worker", mode="agent"))
+
+
+# --- Agent.think ---------------------------------------------------------------------------
+
+def test_chat_turns_are_unchanged_without_the_hooks(model):
+    scripted = model([TOOL_ROUND, FINAL])
+    assert make_agent().think("go") == "done"
+    assert all("timeout" not in call for call in scripted.calls)
+
+
+def test_should_stop_ends_the_turn_before_the_next_round(model):
+    scripted = model([TOOL_ROUND, FINAL])
+    agent = make_agent()
+    agent.should_stop = lambda: len(scripted.calls) >= 1
+
+    with pytest.raises(AgentTurnStopped) as stopped:
+        agent.think("go")
+    assert stopped.value.reason == "cancelled"
+    assert stopped.value.partial == "Looking it up"
+    assert len(scripted.calls) == 1
+
+
+def test_the_deadline_bounds_each_call_and_a_timeout_becomes_timed_out(model):
+    scripted = model([TOOL_ROUND, TimeoutError("The model did not answer within 5 s.")])
+    agent = make_agent()
+    agent.deadline = time.monotonic() + 50
+
+    with pytest.raises(AgentTurnStopped) as stopped:
+        agent.think("go")
+    assert stopped.value.reason == "timed_out"
+    assert "did not answer" in str(stopped.value)
+    assert 0 < scripted.calls[1]["timeout"] <= scripted.calls[0]["timeout"] <= 50
+
+
+def test_an_expired_deadline_stops_before_calling_the_model(model):
+    scripted = model([FINAL])
+    agent = make_agent()
+    agent.deadline = time.monotonic() - 1
+    with pytest.raises(AgentTurnStopped, match="ran out of time"):
+        agent.think("go")
+    assert scripted.calls == []
+
+
+def test_on_round_reports_every_model_call(model):
+    model([TOOL_ROUND, FINAL])
+    agent = make_agent()
+    agent.num_ctx = 8192
+    rounds = []
+    agent.on_round = rounds.append
+    agent.think("go")
+    assert [(r["round"], r["estimated_tokens"], r["measured"], r["num_ctx"]) for r in rounds] == \
+        [(1, 500, True, 8192), (2, 650, True, 8192)]
+
+
+def test_a_failing_report_never_breaks_the_turn(model):
+    model([FINAL])
+    agent = make_agent()
+    agent.on_round = lambda info: 1 / 0
+    assert agent.think("go") == "done"
+
+
+# --- serialized_ollama_chat timeout -------------------------------------------------------
+
+class FakeOllama:
+    def __init__(self, error=None):
+        self.error = error
+        self.timeouts = []
+
+    def chat(self, **kwargs):
+        return {"plain": True}
+
+    def Client(self, timeout=None):
+        outer = self
+        outer.timeouts.append(timeout)
+
+        class Client:
+            def chat(self, **kwargs):
+                if outer.error:
+                    raise outer.error
+                return {"timeout": timeout}
+        return Client()
+
+
+def test_without_a_timeout_the_module_chat_is_used(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ollama", FakeOllama())
+    assert serialized_ollama_chat(model="m", messages=[]) == {"plain": True}
+
+
+def test_a_timeout_bounds_the_request_and_maps_http_timeouts(monkeypatch):
+    fake = FakeOllama(error=httpx.ReadTimeout("slow"))
+    monkeypatch.setitem(sys.modules, "ollama", fake)
+    with pytest.raises(TimeoutError, match=r"did not answer within 5\.0 s"):
+        serialized_ollama_chat(model="m", messages=[], timeout=5)
+    assert 1 <= fake.timeouts[0] <= 5
+    assert MODEL_INFERENCE_LOCK.acquire(timeout=1), "the lock is released after a timeout"
+    MODEL_INFERENCE_LOCK.release()
+
+
+def test_waiting_for_a_busy_model_times_out(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ollama", FakeOllama())
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with MODEL_INFERENCE_LOCK:
+            holding.set()
+            release.wait(5)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    holding.wait(5)
+    try:
+        with pytest.raises(TimeoutError, match="Waited"):
+            serialized_ollama_chat(model="m", messages=[], timeout=0.2)
+    finally:
+        release.set()
+        worker.join()
 
 ```
 
@@ -50380,29 +53626,33 @@ class TestSquadFolderRoutes(unittest.TestCase):
             paths,
             {
                 "/api/squads",
+                "/api/squads/{squad_id}",
+                "/api/squads/{squad_id}/draft",
                 "/api/squads/create",
                 "/api/squads/rename",
                 "/api/squads/delete",
             },
         )
 
-    def test_squad_folder_routes_create_rename_and_delete_metadata(self):
+    def test_squad_folder_routes_create_rename_and_delete_to_trash(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(squad_manager, "SQUAD_ROOT", Path(temp_dir)):
+            root, trash = Path(temp_dir) / "squads", Path(temp_dir) / ".trash"
+            with patch.object(squad_manager, "SQUAD_ROOT", root), patch.object(squad_manager, "TRASH_ROOT", trash):
                 client = TestClient(app)
                 response = client.post(
                     "/api/squads/create",
                     json={"name": "Research Team", "description": "Research work"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertTrue((Path(temp_dir) / "research-team" / "squad.json").is_file())
+                self.assertTrue((root / "research-team" / "squad.json").is_file())
 
+                # Renaming changes the display name only; the folder id stays.
                 response = client.post(
                     "/api/squads/rename",
                     json={"name": "Research Team", "new_name": "Review Team"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["squad"]["id"], "review-team")
+                self.assertEqual(response.json()["squad"]["id"], "research-team")
 
                 response = client.get("/api/squads")
                 self.assertEqual(response.status_code, 200)
@@ -50410,7 +53660,8 @@ class TestSquadFolderRoutes(unittest.TestCase):
 
                 response = client.post("/api/squads/delete", json={"name": "Review Team"})
                 self.assertEqual(response.status_code, 200)
-                self.assertFalse((Path(temp_dir) / "review-team").exists())
+                self.assertFalse((root / "research-team").exists())
+                self.assertEqual(len(list(trash.glob("research-team-*"))), 1)
 
 
 if __name__ == "__main__":
@@ -50550,6 +53801,473 @@ def test_create_member_scaffolds_either_kind(libraries):
     assert sub["kind"] == "subagent" and "write_squad_scratchpad" in sub["tools"]
 
 ````
+
+## `tests/test_lead_pattern.py`
+```python
+"""Lead-driven squad runs: the decision cycle, validation and retries, limits, failures,
+cancellation, consolidation, scratchpad entries and telemetry. The Lead model and the members
+are scripted, so no Ollama server is needed."""
+
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from core_engine.logic_core_engine import AgentTurnStopped, agent_library
+from orchestration import logic_orchestration
+from orchestration.logic_orchestration import (
+    LEAD_DECISION_PROTOCOL, codebuilder_run_state, pipeline_registry, run_service, subagent_runner,
+    telemetry_bus,
+)
+from orchestration.schemas_orchestration import OrchestrationRequest
+from scratchpadMemory.logic_scratchpadMemory import squad_scratchpad
+from squads.logic_squads import squad_architect
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
+
+QUERY = "Compare home heating systems"
+FINAL = "## Answer\nA sourced comparison."
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    (library / "squads").mkdir(parents=True)
+    monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
+    return library
+
+
+def save_squad(pipeline: dict | None = None, tools: dict | None = None) -> None:
+    tools = {"researcher": ["read_file"], "writer": [], **(tools or {})}
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Answer research questions.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=[
+            {"agent_id": "researcher", "name": "Researcher", "description": "gathers sources",
+             "tools": tools["researcher"], "prompt": "# Researcher\n\n## Role\nFind sources."},
+            {"agent_id": "writer", "name": "Writer", "description": "writes the report",
+             "tools": tools["writer"], "prompt": "# Writer\n\n## Role\nWrite the report."},
+        ],
+        pipeline=PipelineDraft(**pipeline) if pipeline else None,
+    ))
+
+
+REWORK = {
+    "nodes": [{"agent": "researcher"}, {"agent": "writer"}],
+    "edges": [["START", "researcher"], ["researcher", "writer"], ["writer", "researcher"], ["writer", "FINISH"]],
+}
+
+
+def delegate(agent, task, expected="", note=""):
+    return {"assessment": "Looks fine.", "action": "delegate", "agent": agent, "task": task,
+            "expected_output": expected, "outcome": "none", "note": note}
+
+
+def finish(outcome="complete"):
+    return {"assessment": "Done.", "action": "finish", "agent": "none", "task": "",
+            "expected_output": "", "outcome": outcome, "note": ""}
+
+
+class FakeModel:
+    """Stands in for serialized_ollama_chat: returns the scripted replies in order."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        content = reply if isinstance(reply, str) else json.dumps(reply)
+        return {"message": {"content": content}, "prompt_eval_count": 900, "eval_count": 40}
+
+
+@pytest.fixture
+def lead(monkeypatch):
+    def install(replies):
+        model = FakeModel(replies)
+        monkeypatch.setattr(logic_orchestration, "serialized_ollama_chat", model)
+        return model
+    return install
+
+
+@pytest.fixture
+def members(monkeypatch):
+    """Scripted members. ``calls`` holds (agent, prompt); ``hooks`` the should_stop / deadline /
+    on_round each turn received; ``failures`` makes an agent fail N times; ``behaviours`` runs a
+    function with the hooks before replying (it may raise, as a stopped Agent would)."""
+    state = SimpleNamespace(calls=[], hooks=[], failures={}, behaviours={})
+
+    def run_agent_turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        state.calls.append((agent_id, prompt))
+        state.hooks.append(hooks)
+        if hooks.get("on_round"):
+            hooks["on_round"]({"round": 1, "estimated_tokens": 1200, "measured": True, "num_ctx": 8192})
+        if agent_id in state.behaviours:
+            state.behaviours[agent_id](hooks)
+        if state.failures.get(agent_id):
+            state.failures[agent_id] -= 1
+            raise RuntimeError(f"{agent_id} could not reach its tool")
+        return f"{agent_id} result #{len(state.calls)}"
+
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", run_agent_turn)
+    return state
+
+
+def once(behaviour):
+    """Run ``behaviour`` on the first call only."""
+    done = []
+
+    def wrapper(hooks):
+        if not done:
+            done.append(True)
+            behaviour(hooks)
+    return wrapper
+
+
+def run():
+    return pipeline_registry.run_orchestration(OrchestrationRequest(squad_id="research", user_query=QUERY))
+
+
+def entries(trace_id, kind=""):
+    return list(reversed(squad_scratchpad.get(trace_id, kind=kind)["entries"]))
+
+
+def schema_enum(call, field):
+    return call["format"]["properties"][field]["enum"]
+
+
+# --- The cycle -----------------------------------------------------------------------------
+
+def test_lead_delegates_through_the_pipeline_and_consolidates(library, lead, members):
+    save_squad()
+    model = lead([delegate("researcher", "Find sources on heat pumps", "A source list"),
+                  delegate("writer", "Write the comparison"), finish(), FINAL])
+    member_calls = members.calls
+
+    response = run()
+
+    assert (response.status, response.pattern, response.final_answer) == ("success", "lead", FINAL)
+    payload = response.result_payload
+    assert [(task["id"], task["agent"], task["status"]) for task in payload["ledger"]] == \
+        [("T1", "researcher", "done"), ("T2", "writer", "done")]
+    assert (payload["position"], payload["outcome"], payload["cycles"]) == ("writer", "complete", 3)
+
+    # Each decision call is schema-enforced to the allowed moves; consolidation is plain text.
+    assert schema_enum(model.calls[0], "agent") == ["researcher", "none"]
+    assert schema_enum(model.calls[0], "outcome") == ["none", "blocked"]
+    assert schema_enum(model.calls[1], "agent") == ["writer", "none"]
+    assert schema_enum(model.calls[2], "outcome") == ["none", "complete", "blocked"]
+    assert "format" not in model.calls[3]
+    assert "outcome: complete" in model.calls[3]["messages"][0]["content"]
+    system, user = (message["content"] for message in model.calls[0]["messages"])
+    assert system.endswith(LEAD_DECISION_PROTOCOL)
+    assert user.startswith(f"# Objective\n{QUERY}")
+    assert "Finish (complete): not allowed from here." in user
+    assert "| researcher | gathers sources | read_file | 0/3 | - |" in user
+
+    # The writer gets the Lead's task plus the researcher's result.
+    writer_prompt = member_calls[1][1]
+    assert "Your task (T2, assigned by the Lead):\nWrite the comparison" in writer_prompt
+    assert "Input from the previous step (T1, researcher):\nresearcher result #1" in writer_prompt
+
+    trace = [(step.phase, step.status) for step in response.execution_trace]
+    assert trace == [("LEAD_DECISION", "SUCCESS"), ("SUBAGENT_EXECUTION", "SUCCESS"),
+                     ("LEAD_DECISION", "SUCCESS"), ("SUBAGENT_EXECUTION", "SUCCESS"),
+                     ("LEAD_DECISION", "SUCCESS"), ("CONSOLIDATION", "SUCCESS")]
+
+
+def test_every_step_is_recorded_in_the_squad_scratchpad(library, lead, members):
+    save_squad()
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+
+    assert [entry["title"] for entry in entries(trace_id, "context")] == [
+        "C1 lead context", "T1 member context", "C2 lead context", "T2 member context",
+        "C3 lead context", "C3 consolidation context",
+    ]
+    assert [entry["title"] for entry in entries(trace_id, "task")] == ["T1 task -> researcher", "T2 task -> writer"]
+    assert [entry["title"] for entry in entries(trace_id, "result")] == ["T1 result (done)", "T2 result (done)"]
+    assert [entry["content"] for entry in entries(trace_id, "summary")] == [FINAL]
+
+    decision = json.loads(entries(trace_id, "decision")[0]["content"])
+    assert decision["valid"] is True and decision["measured_prompt_tokens"] == 900
+    assert decision["decision"]["agent"] == "researcher"
+
+    contexts = [json.loads(entry["content"]) for entry in entries(trace_id, "context")]
+    second = {row["name"]: row["changed"] for row in contexts[2]["sections"]}
+    assert second["Task ledger"] is True and second["Latest result"] is True
+    assert second["Objective"] is False
+    assert contexts[0]["segments"]["free"] > 0 and contexts[0]["percent"] > 0
+    member = contexts[1]
+    assert member["task_id"] == "T1" and member["segments"]["tools"] is None
+    assert "## Squad run constraint" in member["system_prompt"]
+    assert [row["name"] for row in member["sections"]][:2] == ["Squad objective:", "Your task (T1, assigned by the Lead):"]
+
+
+def test_squad_notepad_tools_come_with_their_entries_and_no_prompt_text(library, lead, members):
+    save_squad(tools={"researcher": ["read_squad_scratchpad"],
+                      "writer": ["read_squad_scratchpad", "write_squad_scratchpad"]})
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    researcher_prompt, writer_prompt = (prompt for _, prompt in members.calls)
+
+    assert "Squad notepad:\nNovous saves your reply for the Lead; you do not need to write it." in researcher_prompt
+    assert "Nothing is in the squad notepad for you to read yet." in researcher_prompt
+    assert "write_squad_scratchpad" not in researcher_prompt
+    assert '- agent "researcher", title "T1 result (done)"' in writer_prompt
+    assert 'use write_squad_scratchpad with agent "writer".' in writer_prompt
+    assert writer_prompt.index("Squad notepad:") < writer_prompt.index("Instructions:")
+    member = json.loads(entries(trace_id, "context")[3]["content"])
+    assert "Squad notepad:" in [row["name"] for row in member["sections"]], "the Context window shows it"
+
+
+def test_members_without_notepad_tools_get_no_notepad_section(library, lead, members):
+    save_squad()
+    lead([delegate("researcher", "Find sources"), finish("blocked"), FINAL])
+    run()
+    assert all("Squad notepad" not in prompt for _, prompt in members.calls)
+
+
+def test_telemetry_carries_ids_and_counts_but_no_text(library, lead, members):
+    save_squad()
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    history = telemetry_bus.get_trace_history(run().trace_id)
+
+    started = next(event for event in history if event["event_type"] == "RUN_STARTED")
+    assert started["data"]["pattern"] == "lead"
+    decisions = [event["data"] for event in history if event["event_type"] == "LEAD_DECISION"]
+    assert decisions[0] == {"cycle": 1, "action": "delegate", "agent_id": "researcher", "status": "success"}
+    tasks = [event["data"]["status"] for event in history if event["event_type"] == "TASK_STATUS"]
+    assert tasks == ["running", "done", "running", "done"]
+    assert history[-1]["event_type"] == "RUN_COMPLETE" and history[-1]["data"]["status"] == "success"
+    assert "Find sources" not in json.dumps(history)
+
+
+# --- Validation and retries ----------------------------------------------------------------
+
+def test_an_illegal_move_is_explained_and_the_lead_corrects_it(library, lead, members):
+    save_squad()
+    model = lead([delegate("writer", "Write now"), delegate("researcher", "Find sources"),
+                  delegate("writer", "Write it"), finish(), FINAL])
+    response = run()
+
+    assert response.status == "success"
+    retry = model.calls[1]["messages"]
+    assert retry[2] == {"role": "assistant", "content": json.dumps(delegate("writer", "Write now"))}
+    assert retry[3]["content"] == (
+        'Your decision was rejected: "writer" is not an allowed next step after "START".\n'
+        "Allowed next: researcher. Finish (complete) is not allowed here; finish (blocked) is.\n"
+        "Reply again with one corrected JSON object."
+    )
+    titles = [entry["title"] for entry in entries(response.trace_id, "decision")]
+    assert titles[:2] == ["C1 decision rejected", "C1 decision"]
+    assert ("DECISION_REJECTED", "REJECTED") in [(step.phase, step.status) for step in response.execution_trace]
+
+
+def test_finish_complete_needs_an_edge_to_finish(library, lead, members):
+    save_squad()
+    model = lead([finish("complete"), finish("blocked"), FINAL])
+    response = run()
+
+    assert (response.status, response.result_payload["outcome"]) == ("incomplete", "blocked")
+    assert 'Finish (complete) is not allowed after "START"' in model.calls[1]["messages"][3]["content"]
+    assert "outcome: blocked" in model.calls[2]["messages"][0]["content"]
+
+
+def test_repeated_invalid_decisions_end_the_run(library, lead, members):
+    save_squad()
+    model = lead(["not json", "{}", {**finish(), "action": "jump"}])
+    response = run()
+
+    assert response.status == "error"
+    assert "lead_invalid_decisions" in response.final_answer
+    assert '"action" must be "delegate" or "finish"' in response.final_answer
+    assert len(model.calls) == 3, "no consolidation after the retries run out"
+    assert squad_scratchpad.get(response.trace_id)["status"] == "error"
+
+
+def test_a_done_task_cannot_be_repeated_word_for_word(library, lead, members):
+    save_squad(REWORK)
+    model = lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"),
+                  delegate("researcher", "find   SOURCES"), finish("blocked"), FINAL])
+    response = run()
+
+    assert "T1 already gave researcher this exact task" in model.calls[3]["messages"][3]["content"]
+    assert response.status == "incomplete"
+
+
+def test_call_limit_takes_an_agent_out_of_the_allowed_moves(library, lead, members):
+    save_squad({**REWORK, "nodes": [{"agent": "researcher", "max_calls": 1}, {"agent": "writer"}]})
+    model = lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"),
+                  delegate("researcher", "Find more"), finish(), FINAL])
+    response = run()
+
+    assert schema_enum(model.calls[2], "agent") == ["none"]
+    assert schema_enum(model.calls[2], "action") == ["finish"]
+    assert '"researcher" has reached its call limit (1)' in model.calls[3]["messages"][3]["content"]
+    assert "At their call limit: researcher." in model.calls[2]["messages"][1]["content"]
+    assert response.status == "success"
+
+
+# --- Failures, limits, cancel ----------------------------------------------------------------
+
+def test_a_failed_member_keeps_the_position_and_the_lead_sees_why(library, lead, members):
+    save_squad()
+    members.failures["researcher"] = 1
+    model = lead([delegate("researcher", "Find sources"), delegate("researcher", "Find sources"),
+                  delegate("writer", "Write it"), finish(), FINAL])
+    response = run()
+
+    ledger = response.result_payload["ledger"]
+    assert [(task["id"], task["status"]) for task in ledger] == [("T1", "failed"), ("T2", "done"), ("T3", "done")]
+    assert ledger[0]["error"] == "researcher could not reach its tool"
+    second = model.calls[1]["messages"][1]["content"]
+    assert "Last completed step: none yet (START)" in second
+    assert "T1 researcher (failed):\nFailed: researcher could not reach its tool" in second
+    assert schema_enum(model.calls[1], "agent") == ["researcher", "none"]
+    assert response.status == "success"
+
+
+def test_max_cycles_forces_an_honest_consolidation(library, lead, members):
+    save_squad({**REWORK, "limits": {"max_cycles": 2}})
+    model = lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), FINAL])
+    response = run()
+
+    assert (response.status, response.result_payload["outcome"]) == ("incomplete", "limit_reached")
+    assert "outcome: limit_reached" in model.calls[2]["messages"][0]["content"]
+    assert ("LIMIT_REACHED", "SUCCESS") in [(step.phase, step.status) for step in response.execution_trace]
+
+
+def test_cancel_stops_the_run_between_steps(library, lead, members, monkeypatch):
+    save_squad()
+    monkeypatch.setattr(codebuilder_run_state, "is_cancelled", lambda trace_id: len(members.calls) >= 1)
+    model = lead([delegate("researcher", "Find sources"), finish(), FINAL])
+    response = run()
+
+    assert response.status == "cancelled"
+    assert len(model.calls) == 1, "no further decisions and no consolidation after cancel"
+    assert response.result_payload["outcome"] == "cancelled"
+
+
+# --- Timeouts, mid-turn cancel and live context use (phase 3) -------------------------------
+
+LINEAR = [["START", "researcher"], ["researcher", "writer"], ["writer", "FINISH"]]
+
+
+def test_member_turns_get_a_deadline_a_cancel_check_and_round_reports(library, lead, members):
+    save_squad({"nodes": [{"agent": "researcher", "timeout_s": 30}, {"agent": "writer"}], "edges": LINEAR,
+                "limits": {"run_timeout_s": 120}})
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    before = time.monotonic()
+    response = run()
+    after = time.monotonic()
+
+    researcher, writer = members.hooks
+    assert before + 30 <= researcher["deadline"] <= after + 30, "node timeout_s bounds the turn"
+    assert writer["deadline"] <= after + 120, "the run deadline caps the default 300 s"
+    assert researcher["should_stop"]() is False
+
+    usage = [event["data"] for event in telemetry_bus.get_trace_history(response.trace_id)
+             if event["event_type"] == "CONTEXT_USAGE"]
+    assert {"agent_id": "researcher", "task_id": "T1", "round": 1, "estimated_tokens": 1200,
+            "num_ctx": 8192, "percent": 14.6} in usage
+    lead_usage = [data for data in usage if data["agent_id"] == "research-lead"]
+    assert len(lead_usage) == 4 and all("task_id" not in data for data in lead_usage)
+    assert lead_usage[0]["estimated_tokens"] == 900
+
+
+def test_a_member_that_runs_out_of_time_is_marked_timed_out(library, lead, members):
+    save_squad()
+
+    def slow(hooks):
+        raise AgentTurnStopped("timed_out", "The model did not answer within 300 s.", "half a source list")
+
+    members.behaviours["researcher"] = once(slow)
+    model = lead([delegate("researcher", "Find sources"), delegate("researcher", "Find sources"),
+                  delegate("writer", "Write it"), finish(), FINAL])
+    response = run()
+
+    ledger = response.result_payload["ledger"]
+    assert [(task["id"], task["status"]) for task in ledger] == [("T1", "timed_out"), ("T2", "done"), ("T3", "done")]
+    notes = [entry for entry in entries(response.trace_id, "note") if entry["title"] == "T1 partial output"]
+    assert notes and notes[0]["content"] == "half a source list"
+    second = model.calls[1]["messages"][1]["content"]
+    assert "T1 researcher (timed_out):\nTimed out: The model did not answer within 300 s." in second
+    assert "Last completed step: none yet (START)" in second
+    statuses = [event["data"]["status"] for event in telemetry_bus.get_trace_history(response.trace_id)
+                if event["event_type"] == "TASK_STATUS"]
+    assert statuses[:2] == ["running", "timed_out"]
+
+
+def test_a_decision_that_times_out_counts_as_invalid(library, lead, members):
+    save_squad()
+    model = lead([TimeoutError("The model did not answer within 120 s."), delegate("researcher", "Find sources"),
+                  delegate("writer", "Write it"), finish(), FINAL])
+    response = run()
+
+    assert response.status == "success"
+    assert model.calls[0]["timeout"] == 120
+    first = entries(response.trace_id, "decision")[0]
+    assert first["title"] == "C1 decision rejected"
+    assert json.loads(first["content"])["decision"] == {"timed_out": True}
+    assert ("DECISION_REJECTED", "TIMED_OUT") in [(step.phase, step.status) for step in response.execution_trace]
+    decisions = [event["data"]["status"] for event in telemetry_bus.get_trace_history(response.trace_id)
+                 if event["event_type"] == "LEAD_DECISION"]
+    assert decisions[0] == "timed_out"
+
+
+def test_cancel_during_a_member_turn_stops_the_run(library, lead, members):
+    save_squad()
+    trace_id = "tr_lead_cancel_test"
+    codebuilder_run_state.begin(trace_id, "", user_query=QUERY)
+
+    def cancel_now(hooks):
+        codebuilder_run_state.cancel(trace_id)  # what POST /runs/{trace_id}/cancel does
+        if hooks["should_stop"]():
+            raise AgentTurnStopped("cancelled", "The run was cancelled.")
+
+    members.behaviours["researcher"] = cancel_now
+    model = lead([delegate("researcher", "Find sources"), finish(), FINAL])
+    try:
+        response = pipeline_registry.run_orchestration(
+            OrchestrationRequest(squad_id="research", user_query=QUERY, trace_id=trace_id))
+    finally:
+        codebuilder_run_state.discard(trace_id)
+
+    assert response.status == "cancelled"
+    assert [(task["id"], task["status"]) for task in response.result_payload["ledger"]] == [("T1", "cancelled")]
+    assert len(model.calls) == 1
+
+
+def test_a_consolidation_timeout_still_returns_the_results(library, lead, members):
+    save_squad()
+    model = lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(),
+                  TimeoutError("The model did not answer within 1800 s.")])
+    response = run()
+
+    assert (response.status, response.result_payload["outcome"]) == ("incomplete", "complete")
+    assert response.final_answer.startswith("The Lead did not finish the final answer within")
+    assert "## T2 writer (done)\nwriter result #2" in response.final_answer
+    assert model.calls[3]["timeout"] >= 120
+    assert ("CONSOLIDATION", "TIMED_OUT") in [(step.phase, step.status) for step in response.execution_trace]
+
+
+def test_start_refuses_a_lead_squad_with_a_broken_pipeline(library):
+    save_squad()
+    path = library / "squads" / "research" / "squad.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["pipeline"]["edges"] = [["START", "researcher"]]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="pipeline is invalid: .*FINISH is not reachable"):
+        run_service.start(OrchestrationRequest(squad_id="research", user_query=QUERY))
+
+```
 
 ## `tests/test_library_sources.py`
 ```python
@@ -50928,6 +54646,86 @@ def test_legacy_subagent_paths_are_merged_once(roots, tmp_path):
     assert json.loads((library / "library_paths.json").read_text(encoding="utf-8")) == {
         "paths": [{"path": str(extra_yaml), "name": "Workers"}]}
     assert agent_library.find_subagent_file("far-worker") is not None
+
+```
+
+## `tests/test_live_scratchpad.py`
+```python
+"""Live squad scratchpad support (Lead orchestration phase 4) and the Prompt Starter's Lead
+templates (phase 6): entry versions, fetching only new entries, SCRATCHPAD_ENTRY events on the
+run's stream, and the template defaults."""
+
+import json
+
+from fastapi.testclient import TestClient
+
+from orchestration.logic_orchestration import telemetry_bus
+from scratchpadMemory.logic_scratchpadMemory import squad_scratchpad
+from server import app
+
+
+def test_entries_carry_the_run_version_and_can_be_fetched_after_one():
+    squad_scratchpad.begin("tr_live_versions", "research", "Compare heating systems")
+    first = squad_scratchpad.post("tr_live_versions", "lead", "context", "C1 lead context", "{}")
+    second = squad_scratchpad.post("tr_live_versions", "lead", "decision", "C1 decision", "{}")
+    assert (first["seq"], second["seq"]) == (1, 2)
+
+    client = TestClient(app)
+    everything = client.get("/api/agent-memory/squad-scratchpads/tr_live_versions").json()
+    assert [entry["id"] for entry in everything["entries"]] == [second["id"], first["id"]]
+    assert everything["version"] == 2
+    newer = client.get("/api/agent-memory/squad-scratchpads/tr_live_versions?after_version=1").json()
+    assert [entry["id"] for entry in newer["entries"]] == [second["id"]]
+    assert newer["total"] == 2, "total still counts every entry"
+    assert client.get("/api/agent-memory/squad-scratchpads/tr_live_versions?after_version=2").json()["entries"] == []
+
+
+def test_entries_written_before_versions_count_as_zero():
+    squad_scratchpad.begin("tr_live_legacy", "research", "q")
+    squad_scratchpad.post("tr_live_legacy", "lead", "note", "old", "x")
+    runs = json.loads(squad_scratchpad.PATH.read_text(encoding="utf-8"))
+    del runs["tr_live_legacy"]["entries"][0]["seq"]
+    squad_scratchpad.PATH.write_text(json.dumps(runs), encoding="utf-8")
+    assert len(squad_scratchpad.get("tr_live_legacy", after_version=0)["entries"]) == 0
+    assert len(squad_scratchpad.get("tr_live_legacy")["entries"]) == 1
+
+
+def test_new_entries_are_announced_on_the_run_stream_while_it_runs():
+    trace_id = "tr_live_stream"
+    telemetry_bus.initialize_trace(trace_id)
+    squad_scratchpad.begin(trace_id, "research", "q")
+    entry = squad_scratchpad.post(trace_id, "researcher", "result", "T1 result (done)", "secret result text")
+    squad_scratchpad.finish(trace_id, "success")
+    squad_scratchpad.post(trace_id, "user", "note", "After the run", "a note added later")
+
+    events = [event for event in telemetry_bus.get_trace_history(trace_id) if event["event_type"] == "SCRATCHPAD_ENTRY"]
+    assert [event["data"] for event in events] == [
+        {"entry_id": entry["id"], "kind": "result", "author": "researcher", "version": 1},
+    ], "only entries posted while the run is active are announced"
+    assert "secret result text" not in json.dumps(events)
+
+
+def test_a_failing_listener_never_breaks_a_post():
+    def broken(*args):
+        raise RuntimeError("listener bug")
+
+    squad_scratchpad.add_listener(broken)
+    try:
+        squad_scratchpad.begin("tr_live_listener", "research", "q")
+        assert squad_scratchpad.post("tr_live_listener", "lead", "note", "t", "c")["seq"] == 1
+    finally:
+        squad_scratchpad._listeners.remove(broken)
+
+
+def test_prompt_starter_defaults_include_the_lead_templates():
+    defaults = TestClient(app).get("/api/squad-development/prompt-starter/defaults").json()
+    assert {"agent", "subagent", "lead", "lead_subagent"} <= set(defaults)
+    lead = defaults["lead"]["prompt"]
+    assert lead.startswith("---\n") and "## Squad Agents\n[SQUAD AGENTS]" in lead
+    assert "call_subagent" not in lead
+    member = defaults["lead_subagent"]["prompt"]
+    assert member.startswith("# [SUB-AGENT NAME]")
+    assert "Novous saves it to the squad scratchpad" in member
 
 ```
 
@@ -51465,6 +55263,385 @@ def test_flow_rejects_duplicate_outcome_and_missing_start(client):
         "start": "alpha", "routes": [route, route]
     }).status_code == 400
     assert client.post("/api/squad-development/squads/demo/runs", json={"query": "test"}).status_code == 400
+
+```
+
+## `tests/test_squad_folders.py`
+```python
+"""Squad folders (library/squads/<id>/): pipelines, the one-call save with rollback, trash-based
+delete, migration of the legacy metadata folders, and how the registry treats folder squads."""
+
+import json
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from core_engine.logic_core_engine import agent_library
+from orchestration.logic_orchestration import squad_registry
+from server import app
+from squads.logic_squad_folders import derive_linear_pipeline, squad_manager, validate_pipeline
+from squads.logic_squads import squad_architect
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    (library / "squads").mkdir(parents=True)
+    monkeypatch.setattr(agent_library, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(agent_library, "LIBRARY_ROOT", library)
+    monkeypatch.setattr(agent_library, "SUBAGENT_LIBRARY_ROOT", library)
+    assert squad_manager.SQUAD_ROOT == library / "squads"  # set by the conftest fixture
+    return library
+
+
+def make_draft(**overrides) -> SquadFolderSave:
+    data = {
+        "name": "Research",
+        "description": "Finds sources and writes a report.",
+        "objective": "Answer research questions with a sourced report.",
+        "lead": {"agent_id": "research-lead", "name": "Research Lead", "description": "Coordinates the squad",
+                 "prompt": "# Research Lead\n\n## Role\nYou lead the research squad."},
+        "members": [
+            {"agent_id": "researcher", "name": "Researcher", "description": "gathers sources",
+             "tools": ["read_file"], "prompt": "# Researcher\n\n## Role\nFind sources."},
+            {"agent_id": "writer", "name": "Writer", "description": "writes the report",
+             "prompt": "# Writer\n\n## Role\nWrite the report."},
+        ],
+    }
+    data.update(overrides)
+    return SquadFolderSave(**data)
+
+
+def snapshot(folder):
+    return {path.name: path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()}
+
+
+# --- Pipelines --------------------------------------------------------------------------
+
+def test_linear_and_rework_pipelines_are_valid():
+    pipeline = derive_linear_pipeline(["a", "b"])
+    assert pipeline["edges"] == [["START", "a"], ["a", "b"], ["b", "FINISH"]]
+    assert validate_pipeline(pipeline, "lead", ["a", "b"]) == []
+    pipeline["edges"].append(["b", "a"])
+    assert validate_pipeline(pipeline, "lead", ["a", "b"]) == []
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda p: p["edges"].remove(["START", "a"]), "START needs at least one outgoing edge"),
+    (lambda p: p["nodes"].append({"agent": "c"}), "Not reachable from START: c"),
+    (lambda p: p["edges"].remove(["b", "FINISH"]), "FINISH is not reachable"),
+    (lambda p: p["edges"].append(["a", "START"]), "No edge may lead into START"),
+    (lambda p: p["edges"].append(["FINISH", "a"]), "No edge may leave FINISH"),
+    (lambda p: p["nodes"].append({"agent": "a"}), "only once in the pipeline: a"),
+    (lambda p: p["nodes"].append({"agent": "lead"}), "The lead 'lead' cannot be a pipeline node"),
+    (lambda p: p["nodes"].append({"agent": "stranger"}), "must be squad members: stranger"),
+    (lambda p: p["edges"].append(["a", "ghost"]), "Edge to 'ghost'"),
+    (lambda p: p["limits"].update(max_cycles=0), "max_cycles must be a whole number from 1 to 50"),
+    (lambda p: p["limits"].update(speed=3), "Unknown pipeline limit 'speed'"),
+    (lambda p: p["nodes"][0].update(timeout_s=5), "timeout_s must be a whole number from 10 to 3600"),
+])
+def test_each_pipeline_rule_is_reported(change, message):
+    pipeline = derive_linear_pipeline(["a", "b"])
+    change(pipeline)
+    errors = validate_pipeline(pipeline, "lead", ["a", "b", "c"])
+    assert any(message in error for error in errors), errors
+
+
+# --- Save ------------------------------------------------------------------------------
+
+def test_save_writes_lead_members_and_definition(library):
+    result = squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+
+    definition = json.loads((folder / "squad.json").read_text(encoding="utf-8"))
+    assert definition["pattern"] == "lead"
+    assert definition["lead"] == "research-lead"
+    assert definition["members"] == ["researcher", "writer"]
+    assert definition["pipeline"]["edges"] == [["START", "researcher"], ["researcher", "writer"], ["writer", "FINISH"]]
+
+    lead = agent_library.load_agent_definition_from_md(folder / "research-lead.md")
+    assert (lead.id, lead.name, lead.mode, lead.tools) == ("research-lead", "Research Lead", "agent", [])
+    researcher = yaml.safe_load((folder / "researcher.yaml").read_text(encoding="utf-8"))
+    assert researcher["type"] == "subagent"
+    assert researcher["tools"] == ["read_file"]
+    assert researcher["prompt"].startswith("# Researcher")
+    assert "write_squad_scratchpad" not in researcher["tools"]
+
+    squad = squad_registry.get_squad("research")
+    assert squad["default_pattern"] == "lead"
+    assert squad["definition"] == "folder"
+    assert (squad["primary_agent"], squad["subagents"]) == ("research-lead", ["researcher", "writer"])
+    assert not squad_registry.SQUADS_PATH.exists(), "folder squads are not copied into the registry file"
+    assert result["pipeline_errors"] == []
+    assert result["nodes"]["researcher"]["in_folder"] is True
+    assert result["nodes"]["researcher"]["tools"] == ["read_file"]
+
+
+def test_second_save_updates_agents_and_keeps_omitted_prompts(library):
+    squad_architect.save_folder("research", make_draft())
+    draft = make_draft()
+    draft.lead.prompt = "# Research Lead\n\n## Role\nRevised."
+    draft.members[0].prompt = None  # keep the researcher's prompt
+    draft.members[0].tools = []
+    draft.members[1].description = "writes and edits the report"
+    squad_architect.save_folder("research", draft)
+
+    folder = library / "squads" / "research"
+    assert "Revised." in (folder / "research-lead.md").read_text(encoding="utf-8")
+    researcher = yaml.safe_load((folder / "researcher.yaml").read_text(encoding="utf-8"))
+    assert researcher["prompt"].startswith("# Researcher")
+    assert researcher["tools"] == []
+    writer = yaml.safe_load((folder / "writer.yaml").read_text(encoding="utf-8"))
+    assert writer["description"] == "writes and edits the report"
+
+
+def test_agents_removed_in_a_save_move_to_the_trash(library):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    draft = make_draft(
+        lead={"agent_id": "desk-lead", "name": "Desk Lead", "prompt": "# Desk Lead\n\n## Role\nLead."},
+        members=[make_draft().members[0]],
+    )
+    draft.members[0].prompt = None
+
+    result = squad_architect.save_folder("research", draft)
+
+    moved = {entry["file"]: entry for entry in result["removed_files"]}
+    assert set(moved) == {"research-lead.md", "writer.yaml"}
+    assert all("trash" in entry and "kept" not in entry for entry in moved.values())
+    assert not (folder / "research-lead.md").exists() and not (folder / "writer.yaml").exists()
+    assert (folder / "researcher.yaml").is_file() and (folder / "desk-lead.md").is_file()
+    trashed = sorted(path.name for path in squad_manager.TRASH_ROOT.iterdir())
+    assert any(name.startswith("research-writer-") and name.endswith(".yaml") for name in trashed)
+    assert any(name.startswith("research-research-lead-") and name.endswith(".md") for name in trashed)
+    assert squad_registry.get_squad("research")["primary_agent"] == "desk-lead"
+
+
+def test_a_removed_agent_another_squad_uses_keeps_its_file(library):
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.create_squad("Other", "", "", ["writer"])
+    draft = make_draft(members=[make_draft().members[0]])
+    draft.members[0].prompt = None
+
+    result = squad_architect.save_folder("research", draft)
+
+    assert result["removed_files"] == [{"agent_id": "writer", "file": "writer.yaml", "kept": "squad 'other' still uses it"}]
+    assert (library / "squads" / "research" / "writer.yaml").is_file()
+
+
+def test_a_builder_draft_is_kept_until_the_squad_is_saved(library):
+    squad_manager.create_squad("Research")
+    assert squad_architect.folder_detail("research")["draft"] is None
+    version = squad_architect.folder_detail("research")["version"]
+    assert len(version) == 12
+
+    kept = squad_manager.write_draft("research", {"name": "Research", "members": [{"agent_id": "a"}]}, base=version)
+    detail = squad_architect.folder_detail("research")
+    assert detail["draft"]["data"]["members"] == [{"agent_id": "a"}]
+    assert detail["draft"]["base"] == version and detail["draft"]["saved_at"] == kept["saved_at"]
+    assert (library / "squads" / "research" / ".builder-draft.json").is_file()
+    assert squad_manager.list_squads()[0]["id"] == "research", "the draft file is not a squad or an agent"
+
+    result = squad_architect.save_folder("research", make_draft())
+    assert result["draft"] is None, "a successful save replaces the draft"
+    assert result["version"] != version
+    assert not (library / "squads" / "research" / ".builder-draft.json").exists()
+
+
+def test_builder_drafts_are_checked(library):
+    with pytest.raises(FileNotFoundError):
+        squad_manager.write_draft("missing", {})
+    squad_manager.create_squad("Research")
+    with pytest.raises(ValueError, match="JSON object"):
+        squad_manager.write_draft("research", ["not", "an", "object"])
+    with pytest.raises(ValueError, match="larger than 2 MB"):
+        squad_manager.write_draft("research", {"text": "x" * 2_100_000})
+    (library / "squads" / "research" / ".builder-draft.json").write_text("{broken", encoding="utf-8")
+    assert squad_manager.read_draft("research") is None, "an unreadable draft is ignored"
+    assert squad_manager.delete_draft("research") is True
+    assert squad_manager.delete_draft("research") is False
+
+
+def test_a_failed_save_keeps_the_draft(library, monkeypatch):
+    squad_manager.create_squad("Research")
+    squad_manager.write_draft("research", {"name": "Research"})
+    draft = make_draft()
+    draft.members[1].prompt = None  # a new agent without a prompt is refused
+    with pytest.raises(ValueError):
+        squad_architect.save_folder("research", draft)
+    assert squad_manager.read_draft("research")["data"] == {"name": "Research"}
+
+
+def test_failed_save_restores_every_file(library, monkeypatch):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    before = snapshot(folder)
+
+    draft = make_draft()
+    draft.lead.prompt = "# Changed"
+    draft.members.append(draft.members[1].model_copy(update={"agent_id": "editor", "name": "Editor"}))
+
+    def boom(*args):
+        raise RuntimeError("catalog check failed")
+
+    monkeypatch.setattr(squad_registry, "_validate_definition", boom)
+    with pytest.raises(RuntimeError, match="catalog check failed"):
+        squad_architect.save_folder("research", draft)
+    assert snapshot(folder) == before
+    assert not (folder / "editor.yaml").exists()
+
+
+def test_failed_first_save_leaves_no_folder(library, monkeypatch):
+    monkeypatch.setattr(squad_registry, "_validate_definition", lambda *args: (_ for _ in ()).throw(RuntimeError("no")))
+    with pytest.raises(RuntimeError):
+        squad_architect.save_folder("fresh", make_draft())
+    assert not (library / "squads" / "fresh").exists()
+
+
+@pytest.mark.parametrize("prepare, change, message", [
+    (lambda lib: (lib / "uncategorized").mkdir() or (lib / "uncategorized" / "writer.yaml").write_text(
+        "id: writer\nname: Writer\nprompt: x\n", encoding="utf-8"), None, "already used by"),
+    (lambda lib: (lib / "research-lead.yaml").write_text("id: research-lead\nprompt: x\n", encoding="utf-8"),
+     None, r"it must be an agent \(\.md\)"),
+    (None, lambda d: d.members[0].tools.append("call_subagent"), "call_subagent is not allowed"),
+    (None, lambda d: d.members[0].tools.append("not_a_tool"), "unregistered tools not_a_tool"),
+    (None, lambda d: setattr(d.members[1], "prompt", None), "a new agent needs a prompt"),
+    (None, lambda d: setattr(d.lead, "name", 'The "Lead"'), "cannot contain double quotes"),
+    (None, lambda d: d.members.append(d.members[0]), "Each agent id may appear once"),
+    (None, lambda d: setattr(d, "pipeline", PipelineDraft(nodes=[{"agent": "researcher"}, {"agent": "writer"}],
+                                                          edges=[["START", "researcher"]])), "FINISH is not reachable"),
+])
+def test_invalid_drafts_are_refused_before_writing(library, prepare, change, message):
+    if prepare:
+        prepare(library)
+    draft = make_draft()
+    if change:
+        change(draft)
+    draft = SquadFolderSave(**draft.model_dump())
+    with pytest.raises(ValueError, match=message):
+        squad_architect.save_folder("research", draft)
+    assert not (library / "squads" / "research").exists()
+
+
+def test_code_squad_cannot_be_redefined(library):
+    with pytest.raises(ValueError, match="its own plan/build/test/fix pipeline"):
+        squad_architect.save_folder("code-squad", make_draft())
+
+
+# --- Registry -----------------------------------------------------------------------------
+
+def test_registry_routes_folder_squad_changes_to_squad_folders(library):
+    squad_architect.save_folder("research", make_draft())
+
+    with pytest.raises(ValueError, match="change its lead, members or pattern in Squad folders"):
+        squad_registry.update_squad("research", subagents=["writer"])
+    renamed = squad_registry.update_squad("research", name="Research Desk", subagents=["researcher", "writer"])
+    assert renamed["name"] == "Research Desk"
+    assert json.loads((library / "squads" / "research" / "squad.json").read_text(encoding="utf-8"))["name"] == "Research Desk"
+    with pytest.raises(ValueError, match="delete it from Squad folders"):
+        squad_registry.delete_squad("research")
+    with pytest.raises(ValueError, match="defined in a squad folder"):
+        squad_registry.create_squad("Other", "", "", ["writer"], "lead")
+
+
+def test_label_only_folder_is_not_a_squad_but_renames_a_registry_squad(library):
+    squad_manager.create_squad("Planning")
+    assert all(item["squad_id"] != "planning" for item in squad_registry.list_squads()), \
+        "a label-only squad.json does not make a squad by itself"
+
+    squad_architect.save_folder("research", make_draft())  # provides the writer sub-agent
+    squad_registry.create_squad("Notes", "", "", ["writer"])
+    (library / "squads" / "notes").mkdir()
+    (library / "squads" / "notes" / "squad.json").write_text('{"name": "Notes Desk"}', encoding="utf-8")
+    squad = squad_registry.get_squad("notes")
+    assert (squad["name"], squad["definition"], squad["default_pattern"]) == ("Notes Desk", "registry", "sequential")
+
+
+# --- Delete, rename, migrate --------------------------------------------------------------
+
+def test_delete_moves_the_folder_to_trash_and_drops_metrics(library):
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.record_squad_run("research", True, 10)
+
+    result = squad_architect.delete_folder("research")
+
+    assert result["deleted"] is True and result["unregistered"] is True
+    assert not (library / "squads" / "research").exists()
+    trashed = list(squad_manager.TRASH_ROOT.glob("research-*"))
+    assert len(trashed) == 1 and (trashed[0] / "researcher.yaml").is_file()
+    assert squad_registry.get_squad("research") is None
+    assert "research" not in json.loads(squad_registry.METRICS_PATH.read_text(encoding="utf-8"))
+
+
+def test_delete_refuses_built_in_squads_and_shared_agents(library):
+    (library / "squads" / "rag-squad").mkdir()
+    with pytest.raises(ValueError, match="built-in squad"):
+        squad_architect.delete_folder("rag-squad")
+
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.create_squad("Other", "", "", ["writer"])
+    with pytest.raises(ValueError, match="other uses writer"):
+        squad_architect.delete_folder("research")
+    assert (library / "squads" / "research").is_dir()
+
+
+def test_rename_changes_only_the_display_name(library):
+    squad_manager.create_squad("Research Team", "notes")
+    result = squad_manager.rename_squad("Research Team", "Review Team")
+    assert result["squad"]["id"] == "research-team"
+    assert result["squad"]["name"] == "Review Team"
+    assert squad_manager.resolve("Review Team") == "research-team"
+    assert (library / "squads" / "research-team" / "squad.json").is_file()
+
+
+def test_legacy_metadata_folders_move_into_the_library():
+    legacy = squad_manager.LEGACY_ROOT
+    (legacy / "planner").mkdir(parents=True)
+    (legacy / "planner" / "squad.json").write_text('{"name": "Planner", "id": "planner"}', encoding="utf-8")
+    (legacy / "kept").mkdir()
+    (legacy / "kept" / "squad.json").write_text('{"name": "Old"}', encoding="utf-8")
+    (squad_manager.SQUAD_ROOT / "kept").mkdir(parents=True)
+    (squad_manager.SQUAD_ROOT / "kept" / "squad.json").write_text('{"name": "New"}', encoding="utf-8")
+
+    assert squad_manager.migrate_legacy() == ["planner"]
+    assert squad_manager.read_definition("planner")["name"] == "Planner"
+    assert squad_manager.read_definition("kept")["name"] == "New"
+    assert not (legacy / "planner").exists()
+    assert (legacy / "kept" / "squad.json").is_file(), "an existing target is never overwritten"
+
+
+# --- API --------------------------------------------------------------------------------
+
+def test_squad_folder_api_round_trip(library):
+    client = TestClient(app)
+    body = make_draft().model_dump()
+
+    response = client.put("/api/squads/research", json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["squad"]["pattern"] == "lead"
+
+    response = client.get("/api/squads/research")
+    assert response.status_code == 200
+    assert set(response.json()["nodes"]) == {"research-lead", "researcher", "writer"}
+
+    listed = {item["id"]: item for item in client.get("/api/squads").json()["squads"]}
+    assert listed["research"]["registered"] is True and listed["research"]["pattern"] == "lead"
+
+    body["members"][0]["tools"] = ["call_subagent"]
+    assert client.put("/api/squads/research", json=body).status_code == 400
+    assert client.get("/api/squads/missing").status_code == 404
+
+    kept = client.put("/api/squads/research/draft", json={"data": {"name": "Unfinished"}, "base": "abc"})
+    assert kept.status_code == 200 and kept.json()["base"] == "abc"
+    assert client.get("/api/squads/research").json()["draft"]["data"] == {"name": "Unfinished"}
+    assert client.put("/api/squads/missing/draft", json={"data": {}}).status_code == 404
+    assert client.put("/api/squads/research/draft", json={"data": []}).status_code == 422
+    assert client.put("/api/squads/Bad%20Id/draft", json={"data": {}}).status_code == 400
+    assert client.delete("/api/squads/research/draft").json() == {"deleted": True}
+    assert client.get("/api/squads/research").json()["draft"] is None
+    assert client.post("/api/squads/delete", json={"name": "research"}).status_code == 200
 
 ```
 

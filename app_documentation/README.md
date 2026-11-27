@@ -9,8 +9,8 @@ interfaces, schemas, and service logic.
 | Component | Responsibility |
 | --- | --- |
 | `core_engine/` | Agent runtime, tools, model integration, and core APIs |
-| `orchestration/` | Squad runs, ordered execution, CodeBuilder pipeline, and telemetry |
-| `squads/` | Squad definitions and squad-folder management |
+| `orchestration/` | Squad runs (ordered and Lead-driven), the CodeBuilder pipeline, and telemetry |
+| `squads/` | Squad definitions, squad folders (`library/squads/<id>/squad.json`) and the builder's save |
 | `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders |
 | `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): knowledge functions and `/api/rag/*` forwarded to its daemon |
 | `mcpServers/` | MCP client: tools found on MCP servers (such as RAG-Memory's) join the tool catalog |
@@ -22,16 +22,36 @@ interfaces, schemas, and service logic.
 
 ## Squad execution
 
-A squad run has one primary lead and an ordered list of sub-agent steps. The
-orchestrator runs those steps sequentially; fanout and router pattern names
-received through older API configurations are normalized to the sequential
-workflow.
+A squad runs in one of two patterns.
 
-Each sub-agent receives the task and only the immediately preceding sub-agent’s
-`result` handoff. If a sub-agent returns text without writing that handoff, the
-orchestrator records the text under that sub-agent’s name with the title
-`result`. The lead receives the final handoff for synthesis, not the full run
-transcript. Prompts remain editable for experimentation.
+**Ordered squads** (`sequential`): the orchestrator runs the sub-agent steps in a fixed order.
+- Fanout and router pattern names received through older API configurations are normalized to this
+  workflow.
+- Each sub-agent receives the task and only the immediately preceding sub-agent's `result` handoff.
+- If a sub-agent returns text without writing that handoff, the orchestrator records the text under
+  that sub-agent's name with the title `result`.
+- The lead receives the final handoff for synthesis, not the full run transcript.
+
+**Lead-driven squads** (`lead`): the Lead decides the work and Novous runs the mechanics.
+- **The pipeline:** each squad has a graph of allowed moves, START → sub-agents → FINISH, drawn in the
+  Squad folders builder.
+- **The cycle:** each cycle the Lead reviews the latest result and returns a JSON decision, either
+  delegate (agent, task, expected output) or finish (complete or blocked). Ollama's `format`
+  enforces that JSON.
+- **What Novous does:**
+  - validates the decision against the graph and the limits;
+  - starts the chosen sub-agent with the objective, its task and the previous result;
+  - saves every reply to the run's squad scratchpad and keeps a task ledger;
+  - repeats the cycle;
+  - after Finish, runs a separate turn in which the Lead writes the final answer.
+- **Prompts:** the Lead's prompt names its sub-agents but never says how to call them. A sub-agent's
+  prompt only describes its job: Novous gives it its input and saves its reply.
+- **Limits:** max cycles, calls per agent, retries for invalid decisions, timeouts for the Lead, each
+  agent and the whole run, and cancel. All have defaults and can be set per squad.
+- **The spec:** [../orchestration/LEAD_ORCHESTRATION.md](../orchestration/LEAD_ORCHESTRATION.md)
+  covers the decision format, the controls and the builder.
+
+Prompts remain editable for experimentation.
 
 Squad runs use a single background worker, and Ollama chat and embedding
 requests share a process-local lock. This reduces simultaneous local model work
@@ -42,6 +62,40 @@ The Code Development Squad uses its dedicated plan → build → test → fix
 pipeline. Its steps are orchestrated by Novous rather than delegated dynamically
 between agents.
 
+## Squad folders (the squad builder)
+
+Each squad lives in `library/squads/<id>/`. Its `squad.json`, with `"pattern": "lead"`, is the
+definition and the registration, next to the Lead (`.md`) and its sub-agents (`.yaml`). The
+**Squad folders** page is where squads are built. The Squads page's **+ New squad** opens it.
+
+- **Canvas:**
+  - The Lead sits on top, with START → sub-agents → FINISH below. Dashed arcs are rework edges.
+  - Drag from a step's ● handle to connect it to the next step. Drop a new agent onto an arrow to
+    insert it there.
+  - Use the **×** on a selected agent, or **Delete**, to remove the Lead or a sub-agent. A deleted
+    agent's file moves to `library/.trash` on save.
+- **Order of execution:** a strip under the canvas shows the numbered steps. Drag them, or use ‹ ›, to
+  reorder; the pipeline follows. Each sub-agent also has a "Step n of m" choice.
+- **Inspector:** per agent, the name, role, model, call limit, timeout, tools and prompt. The tools come
+  from every category except `call_subagent`. **New tool…** builds a tool in the Tool Builder and gives
+  it to that agent.
+- **Prompt Starter:** clicking an agent opens its prompt in the pop-out window.
+  - The agent's name, role and tools show as frontmatter, so **+ Add tools** works for sub-agents.
+  - Edits come back to the builder by themselves.
+  - **Save squad** saves from the window.
+  - The **Lead** and **Lead squad sub-agent** templates are in its template list.
+- **Saving:** **Save squad** writes the Lead, the sub-agents with their tools, and `squad.json` in one
+  call, and rolls everything back if a step fails.
+  - Until then, unsaved work is kept as a draft (`.builder-draft.json`, gitignored).
+  - The draft is restored when the squad is reopened, even while the squad is still incomplete.
+- **Test run:** saves if needed, starts the run and opens the live squad scratchpad.
+- **Layout:** the page uses the whole window. Drag the bars between the squad list, the canvas and the
+  inspector to resize them.
+
+Squad members that have `read_squad_scratchpad` or `write_squad_scratchpad` get a **Squad notepad**
+section in each task. It lists the entries they can read, with the exact agent and title, and says
+that their reply is already saved, so their prompts never have to explain the notepad.
+
 ## Memory and context
 
 Scratchpads have separate purposes: general agent recall, coding notes, and
@@ -49,6 +103,14 @@ run-scoped squad handoffs. Squad handoffs carry the agent identity, a title, and
 content; run-scoped entries remain available in the scratchpad viewer. The
 orchestrator passes only the relevant preceding result to each step to keep
 model context focused.
+
+The **squad scratchpad** viewer fills the browser window. It has two views:
+- **Entries** lists everything a run recorded.
+- **Context window** applies to Lead runs. For each model call it shows a token gauge, every part of
+  what the call was given (changes since the last cycle are marked), and the decision or result.
+
+While a run is going, the viewer follows it live, and it opens by itself when a Lead run starts. A−
+and A+ change the text size in both views.
 
 Every scratchpad write tool (`write_chat_scratchpad`, `write_coding_scratchpad`,
 `write_squad_scratchpad`) is paired with its matching read tool
@@ -136,7 +198,7 @@ by purpose:
 
 | Folder | Holds |
 | --- | --- |
-| `library/squads/<squad>/` | A squad's lead agent and its member sub-agents |
+| `library/squads/<squad>/` | A squad's `squad.json`, its lead agent and its member sub-agents |
 | `library/agents/<name>/` | A standalone agent plus the sub-agents it calls |
 | `library/uncategorized/` | New prompts that are not filed yet (the default save location) |
 
@@ -182,11 +244,15 @@ link to manage sources.
 
 ## Agent creation
 
-Every place that creates an agent or sub-agent (editor, Agents view, agent
-library, squad builder, Prompt Starter) first asks where to save it: an
-existing `library/` folder, or a new folder named under `squads/`, `agents/` or
-the library root. The squad builder suggests `squads/<squad-name>/`; cancelling
-creates nothing. The create APIs take an optional `folder`
+Every place that creates an agent or sub-agent first asks where to save it: the editor, the Agents
+view, the agent library, the Squads page's builder for ordered squads (opened by **Edit**) and the
+Prompt Starter.
+- **The choices:** an existing `library/` folder, or a new folder named under `squads/`, `agents/` or
+  the library root.
+- **Defaults:** the ordered-squad builder suggests `squads/<squad-name>/`, and cancelling creates
+  nothing.
+- **The exception:** the Squad folders builder does not ask. It always saves a squad's agents in that
+  squad's own folder. The create APIs take an optional `folder`
 (`GET /api/library/folders` lists the choices), default `uncategorized`.
 
 Created agents are listed by
@@ -213,7 +279,11 @@ Run automated tests with:
 
 ```bash
 python -m pytest
+node --test tests/*.mjs
 ```
+
+The second command runs the browser-side logic tests (pipeline model, context-window model,
+Prompt Starter helpers, tool categories).
 
 See [the orchestration guide](../orchestration/README_orchestration.md) for
 workflow details and API behavior. The dated files in this directory are
