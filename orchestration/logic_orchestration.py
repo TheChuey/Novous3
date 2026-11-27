@@ -136,6 +136,9 @@ _EVENT_DATA_KEYS = {
     "AGENT_TOKEN": {"agent_id", "text"},
     "AGENT_DONE": {"agent_id", "step", "text"},
     "STEP_STATUS": {"step", "status", "attempt", "summary"},
+    # Lead-driven squads: ids and counts only, never the assessment, task or result text.
+    "LEAD_DECISION": {"cycle", "action", "agent_id", "status"},
+    "TASK_STATUS": {"task_id", "agent_id", "status", "cycle"},
 }
 _EVENT_TYPES = frozenset(_EVENT_DATA_KEYS)
 # Streamed token chunks are delivered to live listeners only; AGENT_DONE carries
@@ -144,6 +147,8 @@ _LIVE_ONLY_EVENTS = frozenset({"AGENT_TOKEN"})
 _SAFE_STATUSES = {
     "running", "success", "nothing_found", "error", "no_context_found",
     "healthy", "degraded", "failing", "skipped", "cancelled",
+    # Lead-driven squads: rejected decisions, task outcomes and the incomplete run status.
+    "rejected", "done", "failed", "timed_out", "incomplete",
 }
 _MULTILINE_LIMITS = {
     "text": 20_000,
@@ -153,10 +158,17 @@ _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
     "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
+    "cycle",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
 SQUAD_PINNED_TOOLS = ("read_squad_scratchpad", "write_squad_scratchpad")
+# Appended to every squad member's system prompt during a squad run.
+SQUAD_RUN_CONSTRAINT = (
+    "\n\n## Squad run constraint\n"
+    "Do not call or delegate to other agents. The orchestrator controls the "
+    "workflow order; complete only your assigned step using the supplied handoff."
+)
 _TRACE_CONTEXT: ContextVar[tuple[str, str] | None] = ContextVar(
     "orchestration_trace_context", default=None
 )
@@ -246,8 +258,10 @@ class TelemetryBus:
             return value if value in _ERROR_KINDS else ""
         if key == "flags":
             return ",".join(_safe_identifier(flag) for flag in value[:12]) if isinstance(value, list) else ""
-        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step"}:
+        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step", "task_id"}:
             return _safe_identifier(value)
+        if key == "action":
+            return value if value in {"delegate", "finish"} else "unknown"
         if key == "path":
             path = _bounded_text(value, 512).replace("\\", "/")
             parts = path.split("/")
@@ -276,7 +290,7 @@ class TelemetryBus:
             return str(value or "")[: _MULTILINE_LIMITS[key]]
         if key == "pattern":
             pattern = _bounded_text(value, 40)
-            return pattern if pattern in {"sequential", "fanout", "router"} else "unknown"
+            return pattern if pattern in {"sequential", "fanout", "router", "lead"} else "unknown"
         if key == "direction":
             direction = _bounded_text(value, 20)
             return direction if direction in {"read", "write"} else "unknown"
@@ -1717,11 +1731,7 @@ class SubAgentRunner:
             squad_run = squad_scratchpad.get(trace_id) if trace_id else None
             if squad_run:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
-                profile.system_prompt += (
-                    "\n\n## Squad run constraint\n"
-                    "Do not call or delegate to other agents. The orchestrator controls the "
-                    "workflow order; complete only your assigned step using the supplied handoff."
-                )
+                profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
             agent_instance = Agent(model=model, tools=[], profile=profile)
             if profile.mode == "agent" and profile.tools:
@@ -2195,6 +2205,591 @@ class SequentialPattern(BasePattern):
             squad_scratchpad.post(run.trace_id, "questionnaire", "note", "Member failed", str(exc))
             _print_trace(f" │   \033[91m[QUESTIONNAIRE ERROR]\033[0m {exc}")
             return exc
+
+
+# --- Lead-driven squads -------------------------------------------------------------------
+# Each cycle the Lead returns Delegate or Finish as schema-enforced JSON. Novous validates the
+# decision against the squad's pipeline, runs the chosen member, records everything in the squad
+# scratchpad and repeats; after Finish the Lead writes the answer in a plain-text consolidation
+# turn. Spec: orchestration/LEAD_ORCHESTRATION.md.
+
+LEAD_START, LEAD_FINISH = "START", "FINISH"  # the pipeline terminals (squads.logic_squad_folders)
+LEAD_DEFAULT_MODEL = "qwen2.5-coder:14b"
+LEAD_DEFAULT_LIMITS = {"max_cycles": 8, "max_invalid_retries": 2, "lead_timeout_s": 120, "run_timeout_s": 1800}
+LEAD_NODE_DEFAULTS = {"max_calls": 3, "timeout_s": 300}
+LEAD_CAPS = {
+    "objective": 2000, "latest": 3000, "earlier_each": 400, "earlier_total": 4000, "notes": 1500,
+    "assessment": 600, "task": 2000, "expected_output": 1000, "note": 500,
+    "final_each": 3000, "final_total": 12000,
+}
+LEAD_DECISION_FIELDS = ("assessment", "action", "agent", "task", "expected_output", "outcome", "note")
+LEAD_DECISION_PROTOCOL = """## Decision protocol (added by Novous)
+Each turn Novous gives you the squad's current state. Reply with one JSON object only.
+1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
+2. Choose "action":
+   - "delegate": give one allowed agent its next task. Set "agent" to an agent listed under Allowed next,
+     write the instruction in "task", describe the result you need in "expected_output", and set "outcome" to "none".
+   - "finish": stop the squad. Set "agent" to "none". Set "outcome" to "complete" only when Finish is allowed
+     and the results meet the objective. Set it to "blocked" when the objective cannot be met with the
+     available agents or limits.
+3. Use "note" for anything you want to remember next turn; otherwise leave it empty.
+Never claim work was done that no result shows."""
+LEAD_CONSOLIDATION = """## Consolidation (added by Novous)
+The squad has finished (outcome: {outcome}). Write the final answer for the user from the task results below,
+in clear Markdown. Base every statement on those results. If the outcome is not "complete", say plainly what
+is missing and why. Do not output JSON."""
+
+
+class LeadDecisionRejected(ValueError):
+    """A Lead decision Novous refused; its message goes back to the Lead."""
+
+
+class LeadDecisionsExhausted(RuntimeError):
+    """The Lead kept returning invalid decisions (run reason ``lead_invalid_decisions``)."""
+
+
+def _lead_cap(text: Any, limit: int) -> str:
+    value = str(text or "")
+    return value if len(value) <= limit else value[:limit].rstrip() + " [truncated]"
+
+
+def _one_line(text: Any, limit: int = 120) -> str:
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[: limit - 1].rstrip() + "…"
+
+
+def _render_sections(sections: list[tuple[str, str]], heading: str = "# ") -> str:
+    return "\n\n".join(f"{heading}{name}\n{text}" for name, text in sections)
+
+
+class _LeadState:
+    """Everything one Lead run tracks: pipeline position, task ledger, results, notes and limits."""
+
+    def __init__(self, run: _PatternRun, squad: dict[str, Any], pipeline: dict[str, Any]):
+        self.run = run
+        self.objective = run.request.user_query
+        self.lead = run.primary_id
+        self.members = list(squad.get("subagents") or [])
+        self.edges = [tuple(edge) for edge in pipeline["edges"]]
+        self.nodes = {node["agent"]: node for node in pipeline["nodes"]}
+        self.limits = {**LEAD_DEFAULT_LIMITS, **(pipeline.get("limits") or {})}
+        self.position = LEAD_START
+        self.tasks: list[dict[str, Any]] = []
+        self.results: dict[str, str] = {}
+        self.notes: list[str] = []
+        self.cycle = 0
+        self.outcome = ""
+        self.started = time.monotonic()
+        self.previous_sections: dict[str, str] = {}
+
+        meta, body = subagent_runner.load_agent(self.lead)
+        profile = subagent_runner._build_profile(self.lead, meta, body)
+        self.lead_prompt = profile.system_prompt
+        self.lead_model = profile.model or LEAD_DEFAULT_MODEL
+        self.lead_num_ctx = model_profiles.effective(self.lead_model)["num_ctx"]
+        self.roles: dict[str, str] = {}
+        self.tools: dict[str, list[str]] = {}
+        self.member_prompts: dict[str, str] = {}
+        self.member_models: dict[str, str] = {}
+        for agent in self.members:
+            if agent in PROGRAMMATIC_SQUAD_STEPS:
+                self.roles[agent], self.tools[agent] = "programmatic step run by Novous", []
+                continue
+            meta, body = subagent_runner.load_agent(agent)
+            self.roles[agent] = _one_line(meta.get("description") or meta.get("name") or "", 160)
+            self.tools[agent] = [str(tool) for tool in meta.get("tools") or []]
+            member = subagent_runner._build_profile(agent, meta, body)
+            self.member_prompts[agent] = member.system_prompt + SQUAD_RUN_CONSTRAINT
+            self.member_models[agent] = member.model or LEAD_DEFAULT_MODEL
+
+    def max_calls(self, agent: str) -> int:
+        return int(self.nodes.get(agent, {}).get("max_calls") or LEAD_NODE_DEFAULTS["max_calls"])
+
+    def calls(self, agent: str) -> int:
+        return sum(1 for task in self.tasks if task["agent"] == agent)
+
+    def successors(self) -> list[str]:
+        return [target for source, target in self.edges if source == self.position and target != LEAD_FINISH]
+
+    def allowed_next(self) -> list[str]:
+        return [agent for agent in self.successors() if self.calls(agent) < self.max_calls(agent)]
+
+    def finish_allowed(self) -> bool:
+        return (self.position, LEAD_FINISH) in self.edges
+
+    def finished(self) -> list[dict[str, Any]]:
+        return [task for task in self.tasks if task["status"] != "running"]
+
+    def last_success(self) -> dict[str, Any] | None:
+        return next((task for task in reversed(self.tasks) if task["status"] == "done"), None)
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+
+class LeadPattern(BasePattern):
+    """Lead-driven squad run: the Lead decides each next step inside the pipeline; Novous injects
+    the context, validates and executes each decision, and keeps the ledger."""
+
+    name = "lead"
+
+    def run_members(self, run: _PatternRun) -> tuple[str, dict[str, Any] | None]:
+        raise NotImplementedError("Lead squads run their own decision cycle; see execute().")
+
+    @staticmethod
+    def pipeline_for(squad: dict[str, Any]) -> dict[str, Any]:
+        """The squad's stored pipeline (or the linear one derived from its members), validated."""
+        from squads.logic_squad_folders import derive_linear_pipeline, normalize_pipeline, validate_pipeline
+
+        if not squad.get("primary_agent"):
+            raise ValueError("A Lead squad needs a lead agent.")
+        members = list(squad.get("subagents") or [])
+        raw = squad.get("pipeline")
+        pipeline = normalize_pipeline(raw) if isinstance(raw, dict) else derive_linear_pipeline(members)
+        errors = validate_pipeline(pipeline, squad["primary_agent"], members)
+        if errors:
+            raise ValueError("The squad's pipeline is invalid: " + "; ".join(errors))
+        return pipeline
+
+    # --- Run lifecycle ---------------------------------------------------------------
+
+    def execute(self, request: OrchestrationRequest) -> OrchestrationResponse:
+        request.trace_id = request.trace_id or f"tr_{uuid.uuid4().hex}"
+        run = _PatternRun(request, _squad_for_request(request))
+        squad_scratchpad.begin(run.trace_id, run.squad_id or "unregistered", request.user_query)
+        telemetry_bus.log_event(
+            run.trace_id, "RUN_STARTED", "orchestrator", run.squad_id or run.primary_id or "orchestrator",
+            {"squad_id": run.squad_id or "unregistered", "pattern": self.name},
+        )
+        _print_trace(f"\n\033[94m[ORCHESTRATION TRACE: {run.trace_id}]\033[0m Starting lead pipeline.")
+        state: _LeadState | None = None
+        try:
+            squad = squad_registry.get_squad(run.squad_id) if run.squad_id else None
+            if squad is None:
+                raise ValueError("A Lead run needs a registered squad.")
+            state = _LeadState(run, squad, self.pipeline_for(squad))
+            status, final_answer = self._run_cycles(state)
+        except LeadDecisionsExhausted as exc:
+            status, final_answer = "error", f"Workflow stopped (lead_invalid_decisions): {exc}"
+            self._record_failure(run, final_answer)
+        except Exception as exc:
+            status, final_answer = "error", f"Workflow failed: {exc}"
+            self._record_failure(run, final_answer)
+        payload = {
+            "ledger": [dict(task) for task in state.tasks] if state else [],
+            "position": state.position if state else LEAD_START,
+            "outcome": state.outcome if state else "",
+            "cycles": state.cycle if state else 0,
+        }
+        return self._finish(run, status, final_answer, payload, {})
+
+    @staticmethod
+    def _record_failure(run: _PatternRun, message: str) -> None:
+        squad_scratchpad.post(run.trace_id, "orchestrator", "note", "Workflow error", message)
+        run.add_step("orchestrator", "LEAD_RUN", "ERROR", "Lead run stopped", error_reason=message)
+        telemetry_bus.log_event(
+            run.trace_id, "ERROR", "orchestrator", run.squad_id or run.primary_id or "orchestrator",
+            {"error": message, "status": "error"},
+        )
+
+    def _run_cycles(self, state: _LeadState) -> tuple[str, str]:
+        limits = state.limits
+        while True:
+            if codebuilder_run_state.is_cancelled(state.run.trace_id):
+                return self._cancelled(state)
+            reason = (
+                "max_cycles" if state.cycle >= limits["max_cycles"]
+                else "run_timeout_s" if state.elapsed() >= limits["run_timeout_s"] else ""
+            )
+            if reason:
+                state.outcome = "limit_reached"
+                state.run.add_step("orchestrator", "LIMIT_REACHED", "SUCCESS", f"Limit {reason} reached; consolidating.")
+                break
+            state.cycle += 1
+            decision = self._decide(state)
+            if decision["action"] == "finish":
+                state.outcome = decision["outcome"]
+                break
+            self._delegate(state, decision)
+        if codebuilder_run_state.is_cancelled(state.run.trace_id):
+            return self._cancelled(state)
+        final_answer = self._consolidate(state)
+        return ("success" if state.outcome == "complete" else "incomplete"), final_answer
+
+    @staticmethod
+    def _cancelled(state: _LeadState) -> tuple[str, str]:
+        state.outcome = "cancelled"
+        state.run.add_step("orchestrator", "CANCELLED", "SUCCESS", "Run cancelled by the user.")
+        squad_scratchpad.post(state.run.trace_id, "orchestrator", "note", "Run cancelled", "Cancelled by the user.")
+        return "cancelled", "The run was cancelled."
+
+    # --- Lead decisions --------------------------------------------------------------
+
+    def _decide(self, state: _LeadState) -> dict[str, str]:
+        run = state.run
+        sections = self._cycle_sections(state)
+        system = f"{state.lead_prompt}\n\n{LEAD_DECISION_PROTOCOL}"
+        self._post_context(state, agent=state.lead, title=f"C{state.cycle} lead context", task_id="",
+                           system=system, sections=sections, model=state.lead_model,
+                           num_ctx=state.lead_num_ctx, track_changes=True, tools=0)
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", "orchestrator", state.lead,
+                                {"summary": f"Lead decision C{state.cycle}", "status": "running"})
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": _render_sections(sections)}]
+        attempts = int(state.limits["max_invalid_retries"]) + 1
+        problem = ""
+        for attempt in range(1, attempts + 1):
+            reply, measured = self._chat(state, messages, self.decision_schema(state))
+            try:
+                decision = self.validate_decision(state, reply)
+            except LeadDecisionRejected as exc:
+                problem = str(exc)
+                self._record_decision(state, attempt, reply, None, problem, measured)
+                messages += [
+                    {"role": "assistant", "content": reply},
+                    {"role": "user", "content": self.rejection_message(state, problem)},
+                ]
+                continue
+            self._record_decision(state, attempt, reply, decision, "", measured)
+            if decision["note"]:
+                state.notes.append(f"C{state.cycle}: {decision['note']}")
+            return decision
+        raise LeadDecisionsExhausted(
+            f"The Lead did not return a valid decision in {attempts} attempt(s). Last problem: {problem}"
+        )
+
+    @staticmethod
+    def decision_schema(state: _LeadState) -> dict[str, Any]:
+        """The JSON schema for this cycle: only the allowed next agents, and Finish (complete)
+        only where the pipeline reaches FINISH from the current position."""
+        allowed = state.allowed_next()
+        return {
+            "type": "object",
+            "properties": {
+                "assessment": {"type": "string"},
+                "action": {"type": "string", "enum": ["delegate", "finish"] if allowed else ["finish"]},
+                "agent": {"type": "string", "enum": [*allowed, "none"]},
+                "task": {"type": "string"},
+                "expected_output": {"type": "string"},
+                "outcome": {"type": "string",
+                            "enum": ["none", "complete", "blocked"] if state.finish_allowed() else ["none", "blocked"]},
+                "note": {"type": "string"},
+            },
+            "required": list(LEAD_DECISION_FIELDS),
+        }
+
+    @staticmethod
+    def validate_decision(state: _LeadState, reply: str) -> dict[str, str]:
+        """Check one reply against the decision rules; raises LeadDecisionRejected with the reason."""
+        try:
+            data = json.loads(reply)
+        except (TypeError, json.JSONDecodeError):
+            raise LeadDecisionRejected("your reply was not one JSON object.") from None
+        if not isinstance(data, dict):
+            raise LeadDecisionRejected("your reply was not one JSON object.")
+        missing = [field for field in LEAD_DECISION_FIELDS if not isinstance(data.get(field), str)]
+        if missing:
+            raise LeadDecisionRejected(f"these fields are missing or not text: {', '.join(missing)}.")
+        action, agent, outcome = (data[key].strip() for key in ("action", "agent", "outcome"))
+        task = data["task"].strip()
+        if action not in ("delegate", "finish"):
+            raise LeadDecisionRejected(f'"action" must be "delegate" or "finish", not "{action}".')
+        if outcome not in ("none", "complete", "blocked"):
+            raise LeadDecisionRejected(f'"outcome" must be "none", "complete" or "blocked", not "{outcome}".')
+        if action == "delegate":
+            if outcome != "none":
+                raise LeadDecisionRejected('a delegation must set "outcome" to "none".')
+            if agent not in state.allowed_next():
+                if agent in state.successors():
+                    raise LeadDecisionRejected(f'"{agent}" has reached its call limit ({state.max_calls(agent)}).')
+                raise LeadDecisionRejected(f'"{agent}" is not an allowed next step after "{state.position}".')
+            if not task:
+                raise LeadDecisionRejected('"task" is empty; say what the agent should do.')
+            if len(task) > LEAD_CAPS["task"]:
+                raise LeadDecisionRejected(f'"task" is longer than {LEAD_CAPS["task"]} characters.')
+            normalized = " ".join(task.lower().split())
+            repeat = next((done for done in state.tasks if done["agent"] == agent and done["status"] == "done"
+                           and " ".join(done["task"].lower().split()) == normalized), None)
+            if repeat:
+                raise LeadDecisionRejected(
+                    f"{repeat['id']} already gave {agent} this exact task and it succeeded; give a different task or move on."
+                )
+        else:
+            if agent != "none":
+                raise LeadDecisionRejected('a finish must set "agent" to "none".')
+            if outcome == "none":
+                raise LeadDecisionRejected('a finish must set "outcome" to "complete" or "blocked".')
+            if outcome == "complete" and not state.finish_allowed():
+                raise LeadDecisionRejected(f'Finish (complete) is not allowed after "{state.position}".')
+        return {
+            "assessment": _lead_cap(data["assessment"].strip(), LEAD_CAPS["assessment"]),
+            "action": action,
+            "agent": agent,
+            "task": task if action == "delegate" else "",
+            "expected_output": _lead_cap(data["expected_output"].strip(), LEAD_CAPS["expected_output"])
+            if action == "delegate" else "",
+            "outcome": outcome,
+            "note": _lead_cap(data["note"].strip(), LEAD_CAPS["note"]),
+        }
+
+    @staticmethod
+    def rejection_message(state: _LeadState, problem: str) -> str:
+        allowed = state.allowed_next()
+        finish = ("Finish (complete) is allowed here." if state.finish_allowed()
+                  else "Finish (complete) is not allowed here; finish (blocked) is.")
+        return (f"Your decision was rejected: {problem}\n"
+                f"Allowed next: {', '.join(allowed) if allowed else 'none'}. {finish}\n"
+                "Reply again with one corrected JSON object.")
+
+    @staticmethod
+    def _record_decision(state: _LeadState, attempt: int, reply: str, decision: dict[str, str] | None,
+                         problem: str, measured: int | None) -> None:
+        run, valid = state.run, decision is not None
+        if valid:
+            shown = decision
+        else:
+            try:
+                parsed = json.loads(reply)
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            shown = parsed if isinstance(parsed, dict) else {"raw": _lead_cap(reply, 2000)}
+        content = {"cycle": state.cycle, "attempt": attempt, "decision": shown, "valid": valid,
+                   "error": problem, "measured_prompt_tokens": measured}
+        squad_scratchpad.post(run.trace_id, state.lead, "decision",
+                              f"C{state.cycle} decision" + ("" if valid else " rejected"),
+                              json.dumps(content, ensure_ascii=False, indent=2))
+        action = str(shown.get("action") or "")
+        target = str(shown.get("agent") or "")
+        summary = (f"C{state.cycle}: delegate -> {target}" if action == "delegate"
+                   else f"C{state.cycle}: finish ({shown.get('outcome')})" if action == "finish"
+                   else f"C{state.cycle}: unreadable decision")
+        run.add_step(state.lead, "LEAD_DECISION" if valid else "DECISION_REJECTED",
+                     "SUCCESS" if valid else "REJECTED", summary, error_reason=problem or None)
+        telemetry_bus.log_event(run.trace_id, "LEAD_DECISION", state.lead, "orchestrator", {
+            "cycle": state.cycle, "action": action, "agent_id": target if action == "delegate" else state.lead,
+            "status": "success" if valid else "rejected",
+        })
+
+    def _cycle_sections(self, state: _LeadState) -> list[tuple[str, str]]:
+        allowed = state.allowed_next()
+        last = state.last_success()
+        if state.position == LEAD_START:
+            last_label = "none yet (START)"
+        else:
+            last_label = f"{state.position} ({last['id']})" if last else state.position
+        lines = [f"Last completed step: {last_label}"]
+        if allowed:
+            lines.append("Allowed next:")
+            for agent in allowed:
+                rework = " (rework)" if any(task["agent"] == agent and task["status"] == "done" for task in state.tasks) else ""
+                lines.append(f"- {agent}: {state.roles.get(agent) or 'no description'}{rework}")
+        else:
+            lines.append("Allowed next: none.")
+        capped = [agent for agent in state.successors() if agent not in allowed]
+        if capped:
+            lines.append(f"At their call limit: {', '.join(capped)}.")
+        lines.append("Finish (complete): allowed from here. Finish (blocked): allowed." if state.finish_allowed()
+                     else "Finish (complete): not allowed from here. Finish (blocked): allowed.")
+
+        table = ["| agent | role | tools | calls | last status |"]
+        for agent in state.members:
+            mine = [task for task in state.tasks if task["agent"] == agent]
+            table.append(f"| {agent} | {state.roles.get(agent) or '-'} | {', '.join(state.tools.get(agent) or []) or '(none)'} "
+                         f"| {len(mine)}/{state.max_calls(agent)} | {mine[-1]['status'] if mine else '-'} |")
+
+        ledger = [f"{task['id']} {task['agent']} - {task['status']} - {_one_line(task['task'])}" for task in state.tasks]
+        finished = state.finished()
+        latest = finished[-1] if finished else None
+        latest_text = (f"{latest['id']} {latest['agent']} ({latest['status']}):\n"
+                       f"{_lead_cap(state.results.get(latest['id']), LEAD_CAPS['latest'])}") if latest else "(no results yet)"
+        earlier, budget = [], LEAD_CAPS["earlier_total"]
+        for task in reversed(finished[:-1]):
+            line = f"{task['id']} {task['agent']} ({task['status']}): {_one_line(state.results.get(task['id']), LEAD_CAPS['earlier_each'])}"
+            if len(line) > budget:
+                break
+            earlier.append(line)
+            budget -= len(line)
+        notes = "\n".join(state.notes)
+        if len(notes) > LEAD_CAPS["notes"]:
+            notes = "[earlier notes truncated] " + notes[-LEAD_CAPS["notes"]:]
+        elapsed, timeout = int(state.elapsed() // 60), int(state.limits["run_timeout_s"] // 60)
+        return [
+            ("Objective", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            ("Pipeline position", "\n".join(lines)),
+            ("Squad agents", "\n".join(table)),
+            ("Task ledger", "\n".join(ledger) or "(no tasks yet)"),
+            ("Latest result", latest_text),
+            ("Earlier results", "\n".join(earlier) or "(none)"),
+            ("Lead notes", notes or "(none)"),
+            ("Limits", f"Cycle {state.cycle} of {state.limits['max_cycles']} · {elapsed} min of {timeout} min"),
+        ]
+
+    @staticmethod
+    def _chat(state: _LeadState, messages: list[dict[str, str]], schema: dict[str, Any] | None = None) -> tuple[str, int | None]:
+        """One Lead model call, without tools; ``schema`` enforces the decision JSON."""
+        kwargs: dict[str, Any] = {"model": state.lead_model, "messages": messages,
+                                  "options": {"num_ctx": state.lead_num_ctx}}
+        if schema is not None:
+            kwargs["format"] = schema
+        with telemetry_bus.agent_context(state.run.trace_id, state.lead):
+            result = serialized_ollama_chat(**kwargs)
+        message = context_window.read_field(result, "message")
+        text = str(context_window.read_field(message, "content") or "").strip()
+        prompt = context_window.read_field(result, "prompt_eval_count")
+        telemetry_bus.log_event(state.run.trace_id, "AGENT_USAGE", state.lead, "orchestrator", stream_usage_data(
+            state.lead, state.lead_model, state.lead_num_ctx, prompt, context_window.read_field(result, "eval_count"),
+        ))
+        return text, prompt
+
+    # --- Context entries (what each model call was given) ------------------------------
+
+    @staticmethod
+    def _post_context(state: _LeadState, *, agent: str, title: str, task_id: str, system: str,
+                      sections: list[tuple[str, str]], model: str, num_ctx: int, track_changes: bool,
+                      tools: int | None) -> None:
+        reserve = int(model_profiles.effective(model)["reply_reserve"])
+        rows = []
+        for name, text in sections:
+            changed = track_changes and state.previous_sections.get(name) != text
+            rows.append({"name": name, "text": text, "changed": bool(changed),
+                         "tokens": context_window.estimate_tokens(f"# {name}\n{text}")})
+        if track_changes:
+            state.previous_sections = dict(sections)
+        system_tokens = context_window.estimate_tokens(system) + context_window.MESSAGE_OVERHEAD
+        context_tokens = sum(row["tokens"] for row in rows) + context_window.MESSAGE_OVERHEAD
+        used = system_tokens + context_tokens + (tools or 0) + reserve
+        content: dict[str, Any] = {
+            "cycle": state.cycle, "task_id": task_id, "agent": agent, "model": model, "num_ctx": num_ctx,
+            "estimated_tokens": system_tokens + context_tokens + (tools or 0),
+            "percent": round(used / num_ctx * 100, 1) if num_ctx else 0.0,
+            "segments": {"system": system_tokens, "context": context_tokens, "tools": tools,
+                         "reply_reserve": reserve, "free": max(0, num_ctx - used)},
+            "system_prompt": system,
+            "sections": rows,
+        }
+        text = json.dumps(content, ensure_ascii=False)
+        if len(text) > squad_scratchpad.MAX_CONTENT_CHARS:
+            content["truncated"] = True
+            content["system_prompt"] = _lead_cap(system, 2000)
+            for row in rows:
+                row["text"] = _lead_cap(row["text"], 1500)
+            text = json.dumps(content, ensure_ascii=False)
+        squad_scratchpad.post(state.run.trace_id, agent, "context", title, text)
+
+    # --- Delegation -------------------------------------------------------------------
+
+    def _delegate(self, state: _LeadState, decision: dict[str, str]) -> None:
+        run, agent = state.run, decision["agent"]
+        previous = state.last_success()
+        task = {
+            "id": f"T{len(state.tasks) + 1}", "cycle": state.cycle, "agent": agent,
+            "task": decision["task"], "expected_output": decision["expected_output"], "status": "running",
+            "started_at": _now(), "ended_at": "", "result_entry_id": "", "error": "",
+        }
+        state.tasks.append(task)
+        squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
+                              f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
+        self._task_event(state, task)
+        output, error = self._run_task(state, task, previous)
+        task["ended_at"] = _now()
+        if error is None:
+            task["status"], text = "done", output
+            state.position = agent
+        else:
+            task["status"], task["error"] = "failed", str(error)
+            text = f"Failed: {error}"
+        state.results[task["id"]] = text
+        entry = squad_scratchpad.post(run.trace_id, agent, "result", f"{task['id']} result ({task['status']})", text)
+        task["result_entry_id"] = entry["id"]
+        run.add_step(agent, "SUBAGENT_EXECUTION", "SUCCESS" if error is None else "ERROR",
+                     f"{task['id']}: {agent}", error_reason=task["error"] or None)
+        self._task_event(state, task)
+
+    def _run_task(self, state: _LeadState, task: dict[str, Any],
+                  previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
+        run, agent = state.run, task["agent"]
+        handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
+        if handler:
+            error = getattr(SequentialPattern, handler)(run)
+            if error:
+                return None, error
+            entries = (squad_scratchpad.get(run.trace_id, author=agent) or {}).get("entries", [])
+            return next((entry["content"] for entry in entries if entry["title"] == "result"), "Done."), None
+        sections = self.member_sections(state, task, previous)
+        prompt = task["task"] if agent == RAG_RETRIEVER_ID else _render_sections(sections, heading="")
+        model = state.member_models[agent]
+        self._post_context(state, agent=agent, title=f"{task['id']} member context", task_id=task["id"],
+                           system=state.member_prompts[agent], sections=sections, model=model,
+                           num_ctx=model_profiles.effective(model)["num_ctx"], track_changes=False, tools=None)
+        try:
+            output = subagent_runner.run_agent_turn(agent, prompt, run.request.parameters, trace_id=run.trace_id)
+        except Exception as exc:
+            return None, exc
+        if not str(output or "").strip():
+            return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
+        return str(output), None
+
+    @staticmethod
+    def member_sections(state: _LeadState, task: dict[str, Any], previous: dict[str, Any] | None) -> list[tuple[str, str]]:
+        """What the member is given: the objective, the Lead's task, the expected output and the
+        latest successful result. rag-retriever takes the task text alone as its query."""
+        if task["agent"] == RAG_RETRIEVER_ID:
+            return [("Retrieval query", task["task"])]
+        sections = [
+            ("Squad objective:", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            (f"Your task ({task['id']}, assigned by the Lead):", task["task"]),
+            ("Expected output:", task["expected_output"] or "Not specified; return what the task asks for."),
+        ]
+        if previous:
+            sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
+                             _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
+        sections.append(("Instructions:", "Work only on this task. Reply with your result; Novous saves it for the Lead."))
+        return sections
+
+    @staticmethod
+    def _task_event(state: _LeadState, task: dict[str, Any]) -> None:
+        run, running = state.run, task["status"] == "running"
+        telemetry_bus.log_event(run.trace_id, "TASK_STATUS", "orchestrator", task["agent"], {
+            "task_id": task["id"], "agent_id": task["agent"], "status": task["status"], "cycle": task["cycle"],
+        })
+        telemetry_bus.log_event(
+            run.trace_id, "AGENT_MESSAGE", "orchestrator" if running else task["agent"],
+            task["agent"] if running else "orchestrator",
+            {"summary": f"{task['id']} {'started' if running else task['status']}",
+             "status": "running" if running else ("success" if task["status"] == "done" else "error")},
+        )
+
+    # --- Consolidation ----------------------------------------------------------------
+
+    def _consolidate(self, state: _LeadState) -> str:
+        run = state.run
+        chosen, budget = [], LEAD_CAPS["final_total"]
+        for task in reversed(state.finished()):
+            block = f"## {task['id']} {task['agent']} ({task['status']})\n{_lead_cap(state.results.get(task['id']), LEAD_CAPS['final_each'])}"
+            if len(block) > budget:
+                break
+            chosen.append(block)
+            budget -= len(block)
+        sections = [
+            ("Objective", _lead_cap(state.objective, LEAD_CAPS["objective"])),
+            ("Outcome", state.outcome),
+            ("Task ledger", "\n".join(f"{task['id']} {task['agent']} - {task['status']} - {_one_line(task['task'])}"
+                                      for task in state.tasks) or "(no tasks)"),
+            ("Results", "\n\n".join(reversed(chosen)) or "(no results)"),
+        ]
+        system = f"{state.lead_prompt}\n\n{LEAD_CONSOLIDATION.format(outcome=state.outcome)}"
+        self._post_context(state, agent=state.lead, title=f"C{state.cycle} consolidation context", task_id="",
+                           system=system, sections=sections, model=state.lead_model,
+                           num_ctx=state.lead_num_ctx, track_changes=False, tools=0)
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", "orchestrator", state.lead,
+                                {"summary": "Consolidation started", "status": "running"})
+        answer, _ = self._chat(state, [{"role": "system", "content": system},
+                                       {"role": "user", "content": _render_sections(sections)}])
+        answer = answer or "The Lead returned an empty final answer."
+        squad_scratchpad.post(run.trace_id, state.lead, "summary", "Final answer", answer)
+        run.add_step(state.lead, "CONSOLIDATION", "SUCCESS", f"Final answer ({state.outcome})")
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", state.lead, "orchestrator",
+                                {"summary": "Consolidation completed", "status": "success"})
+        return answer
 
 
 # --- Code Development Squad pipeline ---------------------------------------------------
@@ -2686,16 +3281,14 @@ class PipelineRegistry:
 
     PATTERNS: Dict[str, Type[BasePattern]] = {
         "sequential": SequentialPattern,
+        "lead": LeadPattern,
     }
 
     def ensure_runnable(self, pattern_name: str | None) -> str:
         """The normalized pattern, or ValueError when that pattern has no runner yet."""
         key = squad_registry.normalize_pattern((pattern_name or "sequential").lower().strip())
         if key not in self.PATTERNS:
-            raise ValueError(
-                f"'{key}' squads cannot run yet: the Lead orchestration loop is specified "
-                "(orchestration/LEAD_ORCHESTRATION.md) but not built."
-            )
+            raise ValueError(f"'{key}' squads cannot run: no runner is registered for that pattern.")
         return key
 
     def get_pattern(self, pattern_name: str | None) -> BasePattern:
@@ -2865,6 +3458,8 @@ class OrchestrationRunService:
         request.pattern = squad_registry.normalize_pattern(request.pattern or squad["default_pattern"])
         if squad["squad_id"] != CODE_SQUAD_ID:
             pipeline_registry.ensure_runnable(request.pattern)
+            if request.pattern == "lead":
+                LeadPattern.pipeline_for(squad)  # refuse a squad with no lead or a broken pipeline up front
         if not self._capacity.acquire(blocking=False):
             raise RunCapacityError("Orchestration capacity is full. Try again after a run completes.")
         request.trace_id = f"tr_{uuid.uuid4().hex}"

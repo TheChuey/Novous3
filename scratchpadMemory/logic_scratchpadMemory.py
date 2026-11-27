@@ -432,7 +432,9 @@ class SquadScratchpadService:
     PATH = COMPONENT_ROOT / "data" / "squad_scratchpad.json"
     MAX_ENTRIES = CodeScratchpadService.MAX_ENTRIES
     MAX_CONTENT_CHARS = CodeScratchpadService.MAX_CONTENT_CHARS
-    KINDS = CodeScratchpadService.KINDS
+    # Lead-driven squads add the context each model call received, Lead decisions, task
+    # assignments and member results. The coding scratchpad's kinds are unchanged.
+    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result"}
 
     def __init__(self):
         self._lock = threading.RLock()

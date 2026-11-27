@@ -61,7 +61,8 @@ export async function openSquadScratchpad(preferredRun = '') {
       <label>Agent <select class="form-select" data-role="author"><option value="">All agents</option></select></label>
       <label>Type <select class="form-select" data-role="kind"><option value="">All types</option>
         <option>plan</option><option>code</option><option>test</option><option>fix</option>
-        <option>summary</option><option>note</option></select></label>
+        <option>summary</option><option>note</option>
+        <option>context</option><option>decision</option><option>task</option><option>result</option></select></label>
       <button type="button" class="cb-btn" data-action="refresh">Refresh</button>
       <button type="button" class="cb-btn" data-action="print">Print / Save PDF</button>
       <button type="button" class="cb-btn cb-btn-danger" data-action="clear">Clear notepad</button>

@@ -8,8 +8,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from core_engine.logic_core_engine import agent_library
-from orchestration.logic_orchestration import run_service, squad_registry
-from orchestration.schemas_orchestration import OrchestrationRequest
+from orchestration.logic_orchestration import squad_registry
 from server import app
 from squads.logic_squad_folders import derive_linear_pipeline, squad_manager, validate_pipeline
 from squads.logic_squads import squad_architect
@@ -198,12 +197,6 @@ def test_registry_routes_folder_squad_changes_to_squad_folders(library):
         squad_registry.delete_squad("research")
     with pytest.raises(ValueError, match="defined in a squad folder"):
         squad_registry.create_squad("Other", "", "", ["writer"], "lead")
-
-
-def test_lead_squads_are_refused_at_run_start(library):
-    squad_architect.save_folder("research", make_draft())
-    with pytest.raises(ValueError, match="cannot run yet"):
-        run_service.start(OrchestrationRequest(squad_id="research", user_query="Compare heating systems"))
 
 
 def test_label_only_folder_is_not_a_squad_but_renames_a_registry_squad(library):

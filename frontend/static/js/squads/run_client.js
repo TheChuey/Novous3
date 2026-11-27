@@ -8,6 +8,10 @@ export const PATTERN_INFO = {
   sequential: {
     label: 'Ordered workflow',
     summary: 'Sub-agents run one at a time; each receives the previous handoff. If a lead is assigned, it synthesizes the final answer.'
+  },
+  lead: {
+    label: 'Lead-driven',
+    summary: 'The lead chooses each next agent within the squad\'s pipeline; Novous checks every decision, runs the agent and repeats, then the lead writes the final answer.'
   }
 };
 
@@ -45,6 +49,9 @@ export function describeEvent(event) {
   const text = [
     `${event.sender} → ${event.receiver}`,
     detail.summary || '',
+    detail.cycle !== undefined ? `C${detail.cycle}` : '',
+    detail.action ? `${detail.action}${detail.action === 'delegate' && detail.agent_id ? ` → ${detail.agent_id}` : ''}` : '',
+    detail.task_id ? `${detail.task_id} ${detail.agent_id || ''}`.trim() : '',
     detail.tool_name ? `tool=${detail.tool_name}` : '',
     detail.status ? `status=${detail.status}` : '',
     detail.duration_ms !== undefined ? `${detail.duration_ms}ms` : '',

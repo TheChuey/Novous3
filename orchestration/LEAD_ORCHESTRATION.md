@@ -1,14 +1,20 @@
 # Lead-driven squad orchestration
 
-**Status:** specification, agreed 2026-11-26. **Phase 1 of [section 17](#17-implementation-order) is
-built:**
+**Status:** specification, agreed 2026-11-26. **Phases 1 and 2 of
+[section 17](#17-implementation-order) are built:**
 
 - squad folders in `library/squads/`, `squad.json`, the one-call save with rollback, trash-based
   delete and migration;
-- `lead` registered as a pattern.
+- the `LeadPattern` decision loop, so `lead` squads run.
 
-**The Lead loop itself is not built yet.** Starting a `lead` squad returns a clear "cannot run yet"
-error. Other squads still run the sequential workflow described in
+**Not built yet:**
+
+- the per-call timeouts (`lead_timeout_s`, member `timeout_s`), the mid-turn stop and
+  `CONTEXT_USAGE` (phase 3);
+- the live scratchpad view (phases 4 and 5);
+- the Prompt Starter templates and the squad-folder builder UI (phases 6 and 7).
+
+Other squads still run the sequential workflow described in
 [README_orchestration.md](README_orchestration.md#squad-execution).
 
 This document defines a new squad execution pattern, `lead`. The squad's Lead agent decides each
@@ -372,8 +378,8 @@ invalid, the run ends with status `error` and reason `lead_invalid_decisions`.
 | `max_cycles` | 8 | `pipeline.limits` | Forced consolidation, reason `limit_reached` |
 | `max_calls` per node | 3 | node | Agent drops out of the allowed moves |
 | `max_invalid_retries` per cycle | 2 | `pipeline.limits` | Run ends `error` |
-| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle |
-| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision |
+| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle. *Enforced from phase 3* |
+| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision. *Enforced from phase 3* |
 | Run timeout | 1,800 s | `pipeline.limits` (`run_timeout_s`) | Forced consolidation, reason `limit_reached` |
 | Context caps | [Section 5](#5-cycle-context) | — | Text truncated, with a `[truncated]` marker |
 
@@ -399,19 +405,23 @@ Novous builds this prompt for each task. The existing "Squad run constraint" is 
 member's system prompt, and `call_subagent` is still removed from its tools.
 
 ```
-Squad objective: {objective}
+Squad objective:
+{objective}
 
 Your task (T4, assigned by the Lead):
 {task}
 
 Expected output:
-{expected_output}
+{expected_output, or "Not specified; return what the task asks for."}
 
 Input from the previous step (T3, researcher):
-{latest successful result, up to 3,000 chars}
+{latest successful result, up to 3,000 chars; left out before any task has succeeded}
 
+Instructions:
 Work only on this task. Reply with your result; Novous saves it for the Lead.
 ```
+
+`rag-retriever` is the exception: it receives the task text alone, as its search query.
 
 If the member fails or returns an empty reply, the task is `failed`. The error is recorded in the
 ledger and in a `result` entry, and the next Lead cycle sees it.
@@ -465,8 +475,10 @@ The coding scratchpad kinds are unchanged.
 | `summary` | lead id | `Final answer` | The consolidation reply |
 | `note` | anyone | free | As today |
 
-Entries stay immutable. Measured token counts arrive in the entry that follows a call, and the viewer
-merges them with the call's `context` entry.
+Entries stay immutable. For Lead calls, the measured prompt tokens arrive in the `decision` entry
+that follows the call (`measured_prompt_tokens`), and the viewer merges them with the call's
+`context` entry. For members, measured usage arrives through the `AGENT_USAGE` telemetry event, which
+fills the agent meters, and later through `CONTEXT_USAGE` (phase 3).
 
 ## 12. Prompt templates
 
@@ -640,6 +652,7 @@ Before every model call, Novous posts a `context` entry:
   "cycle": 3, "task_id": "", "agent": "research-lead", "model": "qwen2.5-coder:14b",
   "num_ctx": 8192, "estimated_tokens": 2310, "percent": 28.2,
   "segments": {"system": 640, "context": 1420, "tools": 0, "reply_reserve": 250, "free": 5882},
+  "system_prompt": "You are Research Lead. ... ## Decision protocol (added by Novous) ...",
   "sections": [
     {"name": "Objective", "text": "...", "tokens": 22, "changed": false},
     {"name": "Pipeline position", "text": "...", "tokens": 70, "changed": true}
@@ -683,7 +696,8 @@ for generic squads.
 | `SCRATCHPAD_ENTRY` | `entry_id`, `kind`, `author`, `version` |
 | `CONTEXT_USAGE` | `agent_id`, `task_id`, `round`, `estimated_tokens`, `num_ctx`, `percent` |
 
-New `_SAFE_STATUSES` values: `rejected`, `timed_out`, `incomplete`.
+New `_SAFE_STATUSES` values: `rejected`, `done`, `failed`, `timed_out`, `incomplete`. The `pattern`
+field of `RUN_STARTED` also accepts `lead`.
 
 ## 16. Deferred
 
@@ -707,9 +721,18 @@ New `_SAFE_STATUSES` values: `rejected`, `timed_out`, `incomplete`.
    Code: [../squads/logic_squad_folders.py](../squads/logic_squad_folders.py),
    [../squads/logic_squads.py](../squads/logic_squads.py), and tests in
    [../tests/test_squad_folders.py](../tests/test_squad_folders.py).
-2. **`LeadPattern(BasePattern)` in `logic_orchestration.py`:** context builder, per-cycle schema,
-   validator, ledger, loop, consolidation, and scratchpad entries. Raise `requirements.txt` to
-   `ollama>=0.4`.
+2. **`LeadPattern(BasePattern)` in `logic_orchestration.py` (built).** It covers:
+   - the context builder, the per-cycle schema (agent enum, plus `action` / `outcome` narrowed when
+     delegating or Finish (complete) is impossible), the validator with retries, the ledger, the
+     loop and consolidation;
+   - scratchpad entries, the `LEAD_DECISION` / `TASK_STATUS` events, and a pipeline check at
+     `start()`;
+   - the cooperative cancel between steps; `max_cycles`, `max_calls` and `run_timeout_s` are
+     enforced.
+
+   `requirements.txt` now requires `ollama>=0.4`. One real decision call against
+   `qwen2.5-coder:14b` returned a schema-valid decision. Tests are in
+   [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
 3. **`Agent.think`:** a `should_stop` hook and per-round `CONTEXT_USAGE`; extend run cancel to Lead
    runs.
 4. **Telemetry and scratchpad:** the allow-list, the `after_version` query, and the new kinds.
