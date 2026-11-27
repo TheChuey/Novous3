@@ -25,8 +25,8 @@ with module-level singletons).
 
 - server.py: FastAPI app entrypoint serving the static UI and mounting every component router
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
-- orchestration/: sequential squad execution, deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
-- squads/: squad definitions and squad-folder management
+- orchestration/: squad execution (ordered and Lead-driven: the LeadPattern decision cycle with schema-enforced JSON decisions, a per-squad pipeline graph, limits and timeouts), deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
+- squads/: squad definitions, squad folders (library/squads/<id>/squad.json is the definition) and the Squad folders builder's one-call save, trash and drafts
 - library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon
@@ -42,10 +42,15 @@ with module-level singletons).
 - scripts/: documentation and migration generators
 - app_documentation/: maintained application guide and generated source snapshots
 
-Squad runs use one lead and ordered sub-agent steps. Each step receives the task
-and only the preceding step's result handoff; the lead synthesizes the final
-result. Orchestration runs are serialized and Ollama chat and embedding requests
-share a process-local inference lock."""
+Squads run in one of two patterns. Ordered squads run the sub-agent steps in a
+fixed order: each step receives the task and only the preceding step's result
+handoff, and the lead synthesizes the final result. Lead-driven squads let the
+Lead decide each step: it returns a JSON decision (delegate to an allowed agent,
+or finish), Novous validates it against the squad's pipeline graph and limits,
+runs the sub-agent, saves the result to the run's squad scratchpad, and after
+Finish the Lead writes the final answer (orchestration/LEAD_ORCHESTRATION.md).
+Orchestration runs are serialized and Ollama chat and embedding requests share a
+process-local inference lock."""
 
 
 def get_lang(ext: str) -> str:
@@ -94,7 +99,7 @@ def main():
         f.write("Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.\n\n")
         f.write("# NOVOUS APPLICATION SNAPSHOT\n\n")
         f.write("## 1) Overview\n\n")
-        f.write("Novous is a local-first agent workspace with a FastAPI backend and static frontend. It provides agent and tool management, knowledge retrieval, scratchpad memory, sandboxed file utilities, and a CodeBuilder pipeline. Squad runs use an ordered lead-and-sub-agent workflow designed to keep model context focused and serialize local inference work.\n\n")
+        f.write("Novous is a local-first agent workspace with a FastAPI backend and static frontend. It provides agent and tool management, knowledge retrieval, scratchpad memory, sandboxed file utilities, and a CodeBuilder pipeline. Squads run as ordered workflows or as Lead-driven squads, where the Lead picks each next step along a per-squad pipeline and Novous runs the mechanics; both keep model context focused and serialize local inference work.\n\n")
         f.write(f"Key components:\n{KEY_COMPONENTS}\n\n")
         f.write("## 2) Table of Contents\n\n")
         f.write("1. Overview\n")

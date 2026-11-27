@@ -8,11 +8,18 @@ RAG database, the configuration files that record the author's private folder
 paths, and everything the author keeps inside ``workspace/`` other than the
 package source itself. The rules are expressed as patterns rather than as lists
 of personal file names, so the generated documents never disclose them.
+
+On top of those rules, only files that git tracks are documented: the documents
+describe the repository, so untracked and gitignored files (local data, saved
+test results, the library trash, builder drafts, squads a person is still
+building) never appear in them. Without git, the pattern rules alone apply.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +90,30 @@ def _norm(rel: str) -> str:
     return rel.replace("\\", "/")
 
 
+@lru_cache(maxsize=4)
+def _git_tracked(root: str) -> tuple[frozenset[str], frozenset[str]] | None:
+    """The files git tracks under ``root`` (including staged new files) and their folders;
+    None when git is not available, so the pattern rules alone decide."""
+    try:
+        listed = subprocess.run(["git", "ls-files", "-z", "--cached"], cwd=root,
+                                capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    files = frozenset(path.decode("utf-8", "replace") for path in listed.split(b"\0") if path)
+    folders = {"/".join(path.split("/")[:depth]) for path in files for depth in range(1, path.count("/") + 1)}
+    return files, frozenset(folders)
+
+
+def is_tracked_file(rel: str, root: Path = ROOT) -> bool:
+    tracked = _git_tracked(str(root))
+    return tracked is None or _norm(rel) in tracked[0]
+
+
+def is_tracked_dir(rel: str, root: Path = ROOT) -> bool:
+    tracked = _git_tracked(str(root))
+    return tracked is None or _norm(rel) in tracked[1]
+
+
 def is_private_dir(rel: str) -> bool:
     """True for directories that hold local, user-owned content."""
     rel = _norm(rel)
@@ -136,7 +167,7 @@ def iter_source_files(root: Path = ROOT):
         kept_dirs = []
         for name in sorted(dirnames):
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if name in EXCLUDE_DIRS or is_private_dir(child):
+            if name in EXCLUDE_DIRS or is_private_dir(child) or not is_tracked_dir(child, root):
                 continue
             kept_dirs.append(name)
         dirnames[:] = kept_dirs
@@ -144,7 +175,7 @@ def iter_source_files(root: Path = ROOT):
             if name in EXCLUDE_DIRS or is_skipped_name(name):
                 continue
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if is_private_content(child):
+            if is_private_content(child) or not is_tracked_file(child, root):
                 continue
             path = Path(dirpath) / name
             if not is_included_file(path):
@@ -160,7 +191,7 @@ def iter_tree(root: Path = ROOT):
         kept_dirs = []
         for name in sorted(dirnames):
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if name in EXCLUDE_DIRS or is_private_dir(child):
+            if name in EXCLUDE_DIRS or is_private_dir(child) or not is_tracked_dir(child, root):
                 continue
             kept_dirs.append(name)
             entries.append((child, True))
@@ -169,7 +200,7 @@ def iter_tree(root: Path = ROOT):
             if name in EXCLUDE_DIRS or is_skipped_name(name):
                 continue
             child = f"{rel_dir}/{name}" if rel_dir else name
-            if is_private_file(child):
+            if is_private_file(child) or not is_tracked_file(child, root):
                 continue
             entries.append((child, False))
     entries.sort(key=lambda item: item[0])
