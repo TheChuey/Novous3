@@ -8,6 +8,7 @@ This module does folder and file work only and imports nothing from the registry
 ``orchestration`` reads definitions from here, and ``squads.logic_squads`` composes it with the
 registry and the agent library."""
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 START, FINISH = "START", "FINISH"
 DEFINITION_FILE = "squad.json"
 DEFINITION_VERSION = 1
+# The builder's unsaved work for a squad (gitignored); a successful save removes it.
+DRAFT_FILE = ".builder-draft.json"
+DRAFT_MAX_BYTES = 2_000_000
 
 # Ranges for per-node settings and run limits a pipeline may override.
 NODE_LIMITS = {"max_calls": (1, 20), "timeout_s": (10, 3600)}
@@ -252,17 +256,64 @@ class SquadManager:
         record = {"version": DEFINITION_VERSION, **data, "id": squad_id}
         ordered = {key: record[key] for key in order if key in record}
         ordered.update({key: value for key, value in record.items() if key not in ordered})
-        handle, temporary = tempfile.mkstemp(prefix=".squad.", suffix=".json", dir=folder)
+        self._write_json(folder / DEFINITION_FILE, ordered, prefix=".squad.")
+        return ordered
+
+    @staticmethod
+    def _write_json(path: Path, data: Any, prefix: str) -> None:
+        handle, temporary = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=path.parent)
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                json.dump(ordered, stream, indent=2, ensure_ascii=False)
+                json.dump(data, stream, indent=2, ensure_ascii=False)
                 stream.write("\n")
-            os.replace(temporary, folder / DEFINITION_FILE)
+            os.replace(temporary, path)
         except BaseException:
             if os.path.exists(temporary):
                 os.unlink(temporary)
             raise
-        return ordered
+
+    def definition_version(self, squad_id: str) -> str:
+        """A short fingerprint of ``squad.json`` (empty when there is none), to tell whether the saved
+        squad changed after a builder draft was made."""
+        path = self.folder(squad_id) / DEFINITION_FILE
+        return hashlib.sha1(path.read_bytes()).hexdigest()[:12] if path.is_file() else ""
+
+    # --- Builder drafts: unsaved work kept so an unfinished squad can be continued later ----
+
+    def read_draft(self, squad_id: str) -> dict[str, Any] | None:
+        """The builder's unsaved draft for a squad, or None (also when the file is unreadable)."""
+        path = self.folder(squad_id) / DRAFT_FILE
+        if not path.is_file():
+            return None
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return stored if isinstance(stored, dict) and isinstance(stored.get("data"), dict) else None
+
+    def write_draft(self, squad_id: str, data: dict[str, Any], base: str = "") -> dict[str, Any]:
+        """Keep the builder's draft (any JSON object up to 2 MB) next to the squad's definition."""
+        folder = self.folder(squad_id)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Squad folder not found: {squad_id}")
+        if not isinstance(data, dict):
+            raise ValueError("A squad draft must be a JSON object.")
+        stored = {
+            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "base": str(base or "")[:64],
+            "data": data,
+        }
+        if len(json.dumps(stored, ensure_ascii=False).encode("utf-8")) > DRAFT_MAX_BYTES:
+            raise ValueError("The squad draft is larger than 2 MB.")
+        self._write_json(folder / DRAFT_FILE, stored, prefix=".draft.")
+        return {"saved_at": stored["saved_at"], "base": stored["base"]}
+
+    def delete_draft(self, squad_id: str) -> bool:
+        path = self.folder(squad_id) / DRAFT_FILE
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
 
     def list_squads(self) -> list[dict[str, Any]]:
         squads = []
@@ -315,6 +366,21 @@ class SquadManager:
 
         return frozenset(squad_registry.DEFAULT_DEFINITIONS)
 
+    def _trash_target(self, label: str, extension: str = "") -> Path:
+        """A free ``library/.trash/<label>-<timestamp>[-n]<extension>`` path."""
+        self.TRASH_ROOT.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = self.TRASH_ROOT / f"{label}-{stamp}{extension}"
+        suffix = 2
+        while target.exists():
+            target = self.TRASH_ROOT / f"{label}-{stamp}-{suffix}{extension}"
+            suffix += 1
+        return target
+
+    @staticmethod
+    def _shown(path: Path) -> str:
+        return path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path)
+
     def delete_squad(self, name: str) -> dict[str, Any]:
         """Move a squad folder to ``library/.trash/<id>-<timestamp>/``; built-in squads are refused."""
         squad_id = self.resolve(name)
@@ -322,16 +388,18 @@ class SquadManager:
             raise FileNotFoundError(f"Squad not found: {name}")
         if squad_id in self.builtin_ids():
             raise ValueError(f"'{squad_id}' is a built-in squad and cannot be deleted.")
-        self.TRASH_ROOT.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        target = self.TRASH_ROOT / f"{squad_id}-{stamp}"
-        suffix = 2
-        while target.exists():
-            target = self.TRASH_ROOT / f"{squad_id}-{stamp}-{suffix}"
-            suffix += 1
+        target = self._trash_target(squad_id)
         shutil.move(str(self.folder(squad_id)), str(target))
-        return {"deleted": True, "id": squad_id, "trash": target.relative_to(REPO_ROOT).as_posix()
-                if target.is_relative_to(REPO_ROOT) else str(target)}
+        return {"deleted": True, "id": squad_id, "trash": self._shown(target)}
+
+    def trash_file(self, squad_id: str, path: Path) -> str:
+        """Move one agent file out of a squad folder to ``library/.trash/<id>-<name>-<timestamp><ext>``."""
+        folder = self.folder(squad_id)
+        if path.is_symlink() or not path.is_file() or path.parent.resolve() != folder.resolve():
+            raise ValueError(f"{path.name} is not a file in the squad folder '{squad_id}'.")
+        target = self._trash_target(f"{squad_id}-{path.stem}", path.suffix)
+        shutil.move(str(path), str(target))
+        return self._shown(target)
 
     def migrate_legacy(self) -> list[str]:
         """Move ``workspace/squads/<x>/squad.json`` into ``library/squads/<x>/`` once each."""

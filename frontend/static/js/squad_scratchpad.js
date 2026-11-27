@@ -2,6 +2,12 @@ import { Api } from './api.js';
 import { appendMarkdown } from './markdown.js';
 import { buildStandaloneHtml, setupScratchpadReader } from './scratchpad_reader.js';
 import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
+import {
+  buildCalls, callLabel, gaugeSegments, mergeEntries, parseJson, usageKey,
+} from './squad_context_model.js';
+
+// One squad scratchpad dialog at a time; opening another (e.g. for a new run) replaces it.
+let openDialog = null;
 
 async function request(path, options) {
   const response = await fetch(`/api/agent-memory/squad-scratchpads${path}`, options);
@@ -48,12 +54,159 @@ function markdown(run, entries) {
   return lines.join('\n');
 }
 
-/** Open a recoverable, run-scoped squad scratchpad. */
-export async function openSquadScratchpad(preferredRun = '') {
+// --- Context window view (Lead runs) -------------------------------------------------------
+
+const fmt = value => Number(value || 0).toLocaleString();
+
+function el(tag, className = '', text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function liveText(usage) {
+  return `Live · round ${usage.round}: ${fmt(usage.estimated_tokens)} tokens (${usage.percent}% of ${fmt(usage.num_ctx)})`;
+}
+
+function renderGauge(call, usage) {
+  const context = call.context || {};
+  const wrap = el('div', 'sp-ctx-gauge');
+  const bar = el('div', 'sp-ctx-bar');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', `Context window about ${context.percent ?? 0}% used, including the reply reserve`);
+  const keys = el('p', 'sp-ctx-keys small');
+  for (const segment of gaugeSegments(context)) {
+    const label = segment.name.replace('_', ' ');
+    const part = el('span', `sp-ctx-seg sp-ctx-seg-${segment.name}`);
+    part.style.width = `${segment.percent}%`;
+    part.title = `${label}: ${fmt(segment.tokens)} tokens`;
+    bar.append(part);
+    const key = el('span', 'sp-ctx-key');
+    key.append(el('span', `sp-ctx-swatch sp-ctx-seg-${segment.name}`), document.createTextNode(` ${label} ${fmt(segment.tokens)}`));
+    keys.append(key);
+  }
+  const measured = call.measured ? ` · measured prompt ${fmt(call.measured)}` : '';
+  wrap.append(bar, keys, el('p', 'sp-ctx-legend small',
+    `Estimated ${fmt(context.estimated_tokens)} tokens sent; ${context.percent ?? 0}% of ${fmt(context.num_ctx)} with the reply reserve${measured}`));
+  const live = el('p', 'sp-ctx-live small', usage ? liveText(usage) : '');
+  live.dataset.liveKey = usageKey(call.agent, call.kind === 'member' ? call.taskId : '');
+  live.hidden = !usage || call.status !== 'running';
+  wrap.append(live);
+  return wrap;
+}
+
+function renderSections(call) {
+  const box = el('div', 'sp-ctx-sections');
+  const context = call.context;
+  if (!context) {
+    box.append(el('p', 'text-muted', 'This context entry could not be read.'));
+    return box;
+  }
+  const system = el('details', 'sp-ctx-section');
+  system.append(el('summary', '', `System prompt · ${fmt(context.segments?.system)} tokens`),
+    el('pre', 'sp-ctx-pre', context.system_prompt || '(not recorded)'));
+  box.append(system);
+  for (const section of context.sections || []) {
+    const item = el('details', `sp-ctx-section${section.changed ? ' is-changed' : ''}`);
+    item.open = call.kind !== 'lead' || Boolean(section.changed);
+    const summary = el('summary', '', `${section.name.replace(/:$/, '')} · ${fmt(section.tokens)} tokens `);
+    if (call.kind === 'lead' && call.context?.sections?.some(row => 'changed' in row)) {
+      summary.append(el('span', `badge sp-ctx-flag${section.changed ? ' badge-warning' : ''}`, section.changed ? 'changed' : 'unchanged'));
+    }
+    item.append(summary, el('pre', 'sp-ctx-pre', section.text));
+    box.append(item);
+  }
+  if (context.truncated) box.append(el('p', 'small text-warning', 'Long sections were shortened to fit the scratchpad.'));
+  return box;
+}
+
+function markdownBlock(text) {
+  const body = el('div', 'prompt-rich-markdown');
+  appendMarkdown(body, text);
+  return body;
+}
+
+function renderOutcome(call) {
+  const box = el('div', 'sp-ctx-outcome');
+  if (call.kind === 'lead') {
+    box.append(el('h4', '', 'Lead decision'));
+    if (!call.decisions.length) box.append(el('p', 'text-muted', 'Waiting for the Lead…'));
+    for (const item of call.decisions) {
+      const decision = item.decision || {};
+      const head = decision.timed_out ? 'Decision timed out'
+        : decision.action === 'delegate' ? `Delegate → ${decision.agent}`
+        : decision.action === 'finish' ? `Finish (${decision.outcome})` : 'Unreadable decision';
+      const card = el('article', `sp-ctx-decision ${item.valid ? 'is-valid' : 'is-rejected'}`);
+      card.append(el('h5', '', `${item.valid ? '' : 'Rejected · '}${head}${item.attempt ? ` · attempt ${item.attempt}` : ''}`));
+      if (item.error) card.append(el('p', 'sp-ctx-error', item.error));
+      const rows = [['Assessment', decision.assessment], ['Task', decision.task],
+        ['Expected output', decision.expected_output], ['Note', decision.note], ['Reply', decision.raw]];
+      const list = el('dl');
+      for (const [label, value] of rows) {
+        if (value) list.append(el('dt', '', label), el('dd', '', value));
+      }
+      if (list.childElementCount) card.append(list);
+      box.append(card);
+    }
+  } else if (call.kind === 'member') {
+    if (call.task) box.append(el('h4', '', 'Task from the Lead'), el('pre', 'sp-ctx-pre', call.task.content));
+    box.append(el('h4', '', call.result ? `Result (${call.status.replace('_', ' ')})` : 'Result'));
+    box.append(call.result ? markdownBlock(call.result.content) : el('p', 'text-muted', 'Working…'));
+  } else {
+    box.append(el('h4', '', 'Final answer'));
+    box.append(call.answer ? markdownBlock(call.answer.content) : el('p', 'text-muted', 'Writing the final answer…'));
+  }
+  return box;
+}
+
+function renderContextView(target, { entries, selected, usage, onSelect }) {
+  target.replaceChildren();
+  const calls = buildCalls(entries);
+  if (!calls.length) {
+    target.append(el('p', 'text-muted', 'No context entries in this run. Lead squad runs record what every model call was given.'));
+    return null;
+  }
+  const chosen = calls.find(call => call.entryId === selected) || calls.at(-1);
+  const layout = el('div', 'sp-ctx');
+  const timeline = el('ol', 'sp-ctx-timeline');
+  timeline.setAttribute('aria-label', 'Model calls in this run');
+  for (const call of calls) {
+    const item = el('li');
+    const button = el('button', `sp-ctx-call${call === chosen ? ' is-selected' : ''}`);
+    button.type = 'button';
+    button.dataset.call = call.entryId;
+    button.dataset.status = call.status;
+    button.setAttribute('aria-current', call === chosen ? 'true' : 'false');
+    button.append(el('span', 'sp-ctx-call-label', callLabel(call)),
+      el('span', 'sp-ctx-call-status', call.status.replace('_', ' ')));
+    button.addEventListener('click', () => onSelect(call.entryId));
+    item.append(button);
+    timeline.append(item);
+  }
+  const detail = el('section', 'sp-ctx-detail');
+  const context = chosen.context || {};
+  detail.append(el('h3', '', callLabel(chosen)),
+    el('p', 'text-muted small', `${chosen.agent} · ${context.model || 'model unknown'} · window ${fmt(context.num_ctx)} tokens`),
+    renderGauge(chosen, usage.get(usageKey(chosen.agent, chosen.kind === 'member' ? chosen.taskId : ''))),
+    renderSections(chosen),
+    renderOutcome(chosen));
+  layout.append(timeline, detail);
+  target.append(layout);
+  return chosen.entryId;
+}
+
+/**
+ * Open a recoverable, run-scoped squad scratchpad. While the chosen run is running, it follows
+ * the run live; `view: 'context'` opens on the Context window (what each model call was given).
+ */
+export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries' } = {}) {
+  openDialog?.close();
   const dialog = document.createElement('dialog');
+  openDialog = dialog;
   dialog.className = 'squad-scratchpad-dialog reader-dialog';
   dialog.innerHTML = `
-    <header class="squad-scratchpad-header"><h2>Squad scratchpad</h2>
+    <header class="squad-scratchpad-header"><h2>Squad scratchpad <span class="badge badge-success sp-live-badge" data-role="live" hidden>Live</span></h2>
       <button type="button" class="cb-btn" data-action="close">Close</button></header>
     <p class="text-muted small">Each run keeps its own scratchpad. Closing preserves it in the Run dropdown for later.</p>
     <div class="squad-scratchpad-controls">
@@ -63,6 +216,11 @@ export async function openSquadScratchpad(preferredRun = '') {
         <option>plan</option><option>code</option><option>test</option><option>fix</option>
         <option>summary</option><option>note</option>
         <option>context</option><option>decision</option><option>task</option><option>result</option></select></label>
+      <div class="sp-view-toggle" role="group" aria-label="View">
+        <button type="button" class="cb-btn" data-view="entries">Entries</button>
+        <button type="button" class="cb-btn" data-view="context">Context window</button>
+      </div>
+      <label class="sp-follow" data-role="follow-label"><span><input type="checkbox" data-role="follow" checked> Follow newest call</span></label>
       <button type="button" class="cb-btn" data-action="refresh">Refresh</button>
       <button type="button" class="cb-btn" data-action="print">Print / Save PDF</button>
       <button type="button" class="cb-btn cb-btn-danger" data-action="clear">Clear notepad</button>
@@ -81,8 +239,16 @@ export async function openSquadScratchpad(preferredRun = '') {
   const kind = dialog.querySelector('[data-role="kind"]');
   const content = dialog.querySelector('[data-role="content"]');
   const status = dialog.querySelector('[data-role="status"]');
+  const liveBadge = dialog.querySelector('[data-role="live"]');
+  const followBox = dialog.querySelector('[data-role="follow"]');
+  const followLabel = dialog.querySelector('[data-role="follow-label"]');
   let run = null;
   let displayed = [];
+  let view = initialView === 'context' ? 'context' : 'entries';
+  let selectedCall = null;
+  let stream = null;
+  let fetchTimer = null;
+  const usage = new Map();
   const reader = setupScratchpadReader({
     content, toolbar: dialog.querySelector('[data-role="reader"]'),
     prefsKey: 'novous.squad.scratchpad.', title: 'Squad scratchpad',
@@ -98,8 +264,69 @@ export async function openSquadScratchpad(preferredRun = '') {
     onRestore: () => loadRuns().catch(err => { status.textContent = err.message; }),
   });
 
-  dialog.addEventListener('close', () => { dialog.remove(); });
+  dialog.addEventListener('close', () => {
+    stopLive();
+    if (openDialog === dialog) openDialog = null;
+    dialog.remove();
+  });
 
+  // --- Live following ----------------------------------------------------------------------
+  function stopLive() {
+    clearTimeout(fetchTimer);
+    stream?.close();
+    stream = null;
+    liveBadge.hidden = true;
+  }
+
+  function startLive() {
+    if (!run || run.status !== 'running' || stream?.runId === run.run_id) return;
+    stopLive();
+    const runId = run.run_id;
+    const source = new EventSource(`/api/orchestration/stream/${encodeURIComponent(runId)}`);
+    source.runId = runId;
+    stream = source;
+    liveBadge.hidden = false;
+    source.addEventListener('telemetry', message => {
+      const event = parseJson(message.data);
+      if (!event || !run || run.run_id !== runId) return;
+      if (event.event_type === 'SCRATCHPAD_ENTRY') {
+        clearTimeout(fetchTimer);
+        fetchTimer = setTimeout(fetchNew, 150);
+      } else if (event.event_type === 'CONTEXT_USAGE') {
+        const data = event.data || {};
+        const key = usageKey(data.agent_id, data.task_id);
+        usage.set(key, data);
+        content.querySelectorAll(`[data-live-key="${CSS.escape(key)}"]`).forEach(line => {
+          line.textContent = liveText(data);
+        });
+      } else if (event.event_type === 'RUN_COMPLETE') {
+        stopLive();
+        loadRun().catch(error => { status.textContent = `Could not reload: ${error.message}`; });
+      }
+    });
+    source.addEventListener('error', () => {
+      if (source.readyState === EventSource.CLOSED && stream === source) {
+        stream = null;
+        liveBadge.hidden = true;
+      }
+    });
+  }
+
+  async function fetchNew() {
+    if (!run) return;
+    const runId = run.run_id;
+    try {
+      const data = await request(`/${encodeURIComponent(runId)}?after_version=${run.version || 0}`);
+      if (!run || run.run_id !== runId) return;
+      run = { ...data, entries: mergeEntries(run.entries, data.entries) };
+      refreshAuthors();
+      render();
+    } catch (error) {
+      status.textContent = `Could not fetch new entries: ${error.message}`;
+    }
+  }
+
+  // --- Loading and rendering ---------------------------------------------------------------
   async function loadRuns() {
     const data = await request('');
     select.replaceChildren();
@@ -115,21 +342,47 @@ export async function openSquadScratchpad(preferredRun = '') {
     }
     await loadRun();
   }
-  async function loadRun() {
-    run = await request(`/${encodeURIComponent(select.value)}`);
+  function refreshAuthors() {
     const previous = author.value;
     author.replaceChildren(new Option('All agents', ''));
     for (const name of [...new Set(run.entries.map(entry => entry.author))].sort()) {
       author.add(new Option(name, name));
     }
     author.value = [...author.options].some(option => option.value === previous) ? previous : '';
+  }
+  async function loadRun() {
+    run = await request(`/${encodeURIComponent(select.value)}`);
+    refreshAuthors();
     render();
+    if (run.status === 'running') startLive();
+    else stopLive();
   }
   function render() {
+    if (!run) return;
     displayed = run.entries.filter(entry =>
       (!author.value || entry.author === author.value) && (!kind.value || entry.kind === kind.value));
-    renderEntries(content, displayed);
+    if (view === 'context') {
+      const detail = content.querySelector('.sp-ctx-detail');
+      const keepScroll = detail && content.querySelector('.sp-ctx-call.is-selected')?.dataset.call === selectedCall
+        ? detail.scrollTop : 0;
+      if (followBox.checked && stream) selectedCall = null;  // newest call
+      selectedCall = renderContextView(content, {
+        entries: run.entries, selected: selectedCall, usage,
+        onSelect: entryId => {
+          selectedCall = entryId;
+          followBox.checked = false;
+          render();
+        },
+      });
+      const fresh = content.querySelector('.sp-ctx-detail');
+      if (fresh && keepScroll) fresh.scrollTop = keepScroll;
+    } else {
+      renderEntries(content, displayed);
+    }
     reader.refresh();
+    dialog.querySelectorAll('[data-view]').forEach(button =>
+      button.setAttribute('aria-pressed', String(button.dataset.view === view)));
+    followLabel.hidden = view !== 'context';
     status.textContent = `${run.total} entries · ${run.status} · ${run.query}`;
   }
   function fullHtml() {
@@ -146,6 +399,12 @@ export async function openSquadScratchpad(preferredRun = '') {
   }
   dialog.addEventListener('cancel', () => { dialog.close(); });
   dialog.addEventListener('click', async event => {
+    const viewButton = event.target.closest('[data-view]');
+    if (viewButton) {
+      view = viewButton.dataset.view;
+      render();
+      return;
+    }
     const action = event.target.closest('button')?.dataset.action;
     if (!action) return;
     try {
@@ -178,8 +437,12 @@ export async function openSquadScratchpad(preferredRun = '') {
     }
   });
   select.addEventListener('change', () => {
+    stopLive();
+    usage.clear();
+    selectedCall = null;
     loadRun().catch(error => { status.textContent = `Could not load scratchpad: ${error.message}`; });
   });
+  followBox.addEventListener('change', () => { if (followBox.checked) render(); });
   author.addEventListener('change', render);
   kind.addEventListener('change', render);
   dialog.showModal();

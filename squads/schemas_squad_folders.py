@@ -1,6 +1,6 @@
 """Data contracts for squad-folder management."""
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -53,3 +53,10 @@ class SquadFolderSave(BaseModel):
     pipeline: Optional[PipelineDraft] = Field(
         default=None, description="None derives a linear pipeline from the members' order"
     )
+
+
+class SquadDraftSave(BaseModel):
+    """The builder's unsaved work for a squad, kept so an unfinished squad can be continued later."""
+
+    data: Dict[str, Any]
+    base: str = Field(default="", max_length=64, description="The squad.json version the draft started from")

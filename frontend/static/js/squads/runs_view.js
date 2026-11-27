@@ -138,6 +138,10 @@ export function renderRunsView(container, payload = null) {
 
   function addTimelineEvent(event) {
     meters.onEvent(event);
+    // A Lead run opens its live Context window: what each model call is given, as it happens.
+    if (event.event_type === 'RUN_STARTED' && event.data?.pattern === 'lead' && event.trace_id) {
+      openSquadScratchpad(event.trace_id, { view: 'context' });
+    }
     if (timeline.querySelector('.text-muted')) timeline.replaceChildren();
     const line = describeEvent(event);
     const item = document.createElement('li');
@@ -165,7 +169,8 @@ export function renderRunsView(container, payload = null) {
     resultBox.innerHTML = `
       <div class="card-head">
         <h3>Result</h3>
-        <span class="badge ${result.status === 'error' ? 'badge-danger' : 'badge-success'}">${esc(result.status)}</span>
+        <span class="badge ${result.status === 'error' ? 'badge-danger'
+          : ['incomplete', 'cancelled'].includes(result.status) ? 'badge-warning' : 'badge-success'}">${esc(result.status)}</span>
       </div>
       <p class="text-muted small">${esc(PATTERN_INFO[result.pattern]?.label || result.pattern)} · trace ${esc(result.trace_id)}</p>
       ${runHealthHtml(result.agent_stats)}

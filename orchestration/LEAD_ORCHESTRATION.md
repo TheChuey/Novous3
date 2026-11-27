@@ -1,19 +1,18 @@
 # Lead-driven squad orchestration
 
-**Status:** specification, agreed 2026-11-26. **Phases 1 to 3 of
-[section 17](#17-implementation-order) are built:**
+**Status:** specification agreed 2026-11-26. **All phases of [section 17](#17-implementation-order)
+are built:**
 
 - squad folders in `library/squads/`, `squad.json`, the one-call save with rollback, trash-based
   delete and migration;
 - the `LeadPattern` decision loop, so `lead` squads run;
-- the per-call timeouts, cancel at round boundaries, and the `CONTEXT_USAGE` events.
+- the per-call timeouts, cancel at round boundaries, and the `CONTEXT_USAGE` events;
+- the live Context window in the squad scratchpad;
+- the Prompt Starter's Lead templates;
+- the Squad folders builder.
 
-**Not built yet:**
-
-- the live scratchpad view (phases 4 and 5);
-- the Prompt Starter templates and the squad-folder builder UI (phases 6 and 7).
-
-Other squads still run the sequential workflow described in
+A real Lead run against `qwen2.5-coder:14b` passed end to end on the live server. Other squads still
+run the sequential workflow described in
 [README_orchestration.md](README_orchestration.md#squad-execution).
 
 This document defines a new squad execution pattern, `lead`. The squad's Lead agent decides each
@@ -416,11 +415,26 @@ Expected output:
 Input from the previous step (T3, researcher):
 {latest successful result, up to 3,000 chars; left out before any task has succeeded}
 
+Squad notepad:
+{only for a member that has read_squad_scratchpad or write_squad_scratchpad; see below}
+
 Instructions:
 Work only on this task. Reply with your result; Novous saves it for the Lead.
 ```
 
 `rag-retriever` is the exception: it receives the task text alone, as its search query.
+
+**Squad notepad section** (`LeadPattern.notepad_section`). A member given the squad notepad tools gets
+this section, so its prompt never has to explain them:
+- **It always starts with:** "Novous saves your reply for the Lead; you do not need to write it."
+- **With `read_squad_scratchpad`:** the section lists the entries the member can read, with the exact
+  `agent` and `title` to pass, for example `- agent "researcher", title "T1 result (done)"`.
+  - These are the earlier task results and any notes members wrote, up to 12, oldest first.
+  - Before any exist, it says "Nothing is in the squad notepad for you to read yet."
+- **With `write_squad_scratchpad`:** one line says to use it, with the member's own agent id, only for
+  extra notes that later steps can read.
+
+A member with neither tool gets no section.
 
 If the member fails or returns an empty reply, the task is `failed`. The error is recorded in the
 ledger and in a `result` entry, and the next Lead cycle sees it.
@@ -546,6 +560,14 @@ becomes the squad creation UI. The Squads page's "+ New squad", which today open
 └────────────┴───────────────────────────────────┴────────────────────┘
 ```
 
+**Panel sizes:** the page uses the whole window. The bars between the three panels set their widths.
+- **How to move a bar:** drag it, or focus it and use the arrow keys (Shift for bigger steps; Home and End
+  for the limits). Double-click resets it.
+- **Limits:** the squad list is 160 px to 40% of the width, the inspector 240 px to 60%, and the canvas
+  keeps at least 360 px.
+- **Memory:** the widths are remembered in the browser (`novous.squadBuilder.panels`).
+- **Narrow windows:** below 1200 px the panels stack and the bars are hidden.
+
 **Folders (left):** every `library/squads/*` folder, with name, pattern badge and health.
 
 - Built-in folders open too.
@@ -557,25 +579,100 @@ becomes the squad creation UI. The Squads page's "+ New squad", which today open
 [../frontend/static/js/squads/architect_canvas.js](../frontend/static/js/squads/architect_canvas.js),
 with the Lead pinned on top and the `START` / `FINISH` terminals.
 
-- **+ Sub-agent** adds a node.
-- **Connect** draws an edge: click the source, then the target. Back-edges for rework are allowed.
-- Selecting an edge allows deleting it.
+- **+ Sub-agent** adds a node below the pipeline, not connected yet.
+- **Connecting steps:** there are three ways:
+  - drag from a step's **● handle**, on the right edge of START and of each sub-agent, onto the step
+    that may follow it;
+  - click the handle, then click the next step;
+  - use **Connect** mode: click the source, then the target, which also works from the keyboard.
+
+  Back-edges for rework are allowed and are drawn as dashed arcs below the steps they skip back over.
+- **Dropping a sub-agent that is not connected yet onto an arrow** puts it there: A → B becomes
+  A → agent → B. The arrow is highlighted while the agent is over it.
+- **Step numbers:** each connected sub-agent shows its place in the order of execution.
+- **Deleting:** selecting an edge allows deleting it. The selected Lead or sub-agent shows a **×**, which
+  deletes it like the inspector's Delete button.
+  - Deleting a sub-agent joins the steps before it to the steps after it.
+  - Deleting the Lead leaves a dashed **+ Add Lead** placeholder, which creates a new, empty Lead.
+    Save is blocked until the squad has a Lead.
 - Dragging a node moves it, and positions are saved in `layout`.
 - Breaking a pipeline rule from [section 3](#3-squad-folder-and-squadjson) shows inline on the canvas
   and blocks Save.
 
+**Order of execution (under the canvas):** the pipeline as a numbered line: START → 1 → 2 → … → FINISH.
+
+- **How steps are numbered:** steps are ordered by their distance from START; ties go by their place
+  on the canvas.
+- **Reordering:** drag a step, or use its ‹ › buttons. Steps not connected yet are listed separately,
+  and **+** adds one as the last step.
+- **What a reorder does to the edges:** the pipeline becomes the straight line in the new order, and
+  the steps are lined up on the canvas. Rework edges that still point back are kept; the other edges
+  are replaced.
+- **Branching pipelines:** when the pipeline branches or skips steps, the strip says so, because a
+  reorder makes it a straight line.
+- The model lives in [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js):
+  `executionOrder`, `applyOrder`, `placeInOrder`, `takeOut`, `insertIntoEdge`.
+
 **Inspector (right):** for the selected node:
 
-- **Every node:** name, id (generated from the name) and a one-line role.
+- **Every node:** name, id (generated from the name) and a one-line role, plus a **Delete** button.
+  Deleting a saved agent asks first, and says what happens to its file (see step 5 of the save).
+- **Sub-agents:** an **Order of execution** choice, "Step n of m", moves the agent in the order.
+  "Not in the pipeline" takes it out and joins its neighbours, while keeping it in the squad.
 - **Sub-agents also get:** a model, and **tools, chosen with the existing categorized tool picker.**
-  Today the Prompt Starter's setup dialog hides tools for sub-agents
-  ([../frontend/static/js/prompt_starter.js:1035](../frontend/static/js/prompt_starter.js#L1035));
-  here they are first-class.
-- **The prompt** is edited in the embedded Prompt Starter
-  (`createPromptStarter(host, {embed: true})`, as
-  [../frontend/static/js/prompt_creation.js](../frontend/static/js/prompt_creation.js) does). It
-  loads the Lead or sub-agent template. In a new **draft mode** it hands the finished prompt back to
-  the builder instead of saving a file.
+  - Every category is offered (Memory & scratchpads, with the squad notepad tools; Files &
+    workspace; Agents & handoffs; Knowledge & research; Code & editor; User interaction & utilities;
+    MCP), except `call_subagent`, which squad agents cannot use.
+  - **New tool…** in the Tools header opens the Tool Builder's wizard (`renderToolWizard`) in a
+    dialog titled "New tool for <agent>". When the tool is promoted, it is added to that agent
+    (unsaved agents too) and to the Prompt Starter window. The wizard's last step then shows "Done —
+    attached to <agent>" (its `finishLabel` and `onFinish` options). A wizard closed part-way keeps its
+    own draft under the Tool Builder's "Unpromoted drafts".
+- **The prompt** is a text area in the inspector, with three buttons:
+  - **Load template** fills the Lead or sub-agent template with the squad's own values: names,
+    objective and the `[SQUAD AGENTS]` list.
+  - **Open in Prompt Starter** opens the full Prompt Starter in **draft mode**, described below.
+  - **Update agent list** (Lead only) rewrites the "## Squad Agents" section.
+
+  **Clicking the Lead or a sub-agent on the canvas** also opens the Prompt Starter. It opens in its
+  own browser window, the pop-out:
+  `starter.open({ popout: true, draft: { template, text, values, meta, onChange, onSave, onNewTool, onClose } })`.
+  - **What it loads:** the agent's current prompt, or the template filled with the agent's name when
+    the agent has no prompt yet.
+  - **Frontmatter:** the agent's name, role and tools appear as frontmatter at the top
+    (`withDraftFrontmatter` in [../frontend/static/js/starter_draft.js](../frontend/static/js/starter_draft.js)).
+    So **+ Add tools**, the tool picker, its **New tool…** button and the generated "## Available Tools"
+    section work for sub-agents too. Ticks in the inspector update that frontmatter.
+  - **Edits come back by themselves:** about 0.7 s after typing stops, the starter splits the text
+    (`splitDraftDefinition`) and passes back the body, name, role and tools. The builder applies only
+    what changed in the window, to the agent with that id, so it still works after a save.
+  - **Flushing:** before switching agents, closing the window, reloading the page or saving, the last
+    edits are passed back too. Nothing asks to discard anything.
+  - **While the window shows an agent**, the inspector's prompt text area is read-only, with **Show
+    window** and **Edit here instead**.
+  - **Text in the "## Available Tools" section** is generated from the selected tools. Text typed into
+    that section does not stay: the starter and the save both rewrite it.
+  - **Save squad** (in the window, where Use in squad was) saves the whole squad. When the squad is not
+    complete yet, it says "Kept as a draft; the squad can't be saved yet: <first problem>".
+  - **One window:** clicking another agent switches the same window to it.
+  - **Closing:** closing the window just closes it. Reloading or leaving the page closes it too.
+  - **Blocked pop-ups:** when the browser blocks pop-ups, the dialog opens over the builder instead,
+    and the status line says so.
+  - **Switching it off:** the toolbar's **Prompt Starter on click** box turns this off, so a click only
+    selects. The setting is remembered in the browser.
+
+  **Unsaved work is kept as a draft.** A moment after each change, the builder writes the whole draft
+  to `library/squads/<id>/.builder-draft.json`, which is gitignored.
+  - **Routes:** `PUT` and `DELETE /api/squads/{id}/draft`.
+  - **Toolbar:** it shows "Unsaved · draft kept HH:MM".
+  - **Reopening the squad** (even after a reload or a restart) restores the draft, with a banner and
+    **Discard draft**. The banner also says when the saved squad has changed since the draft was made:
+    `version`, a hash of `squad.json`, no longer matches.
+  - **A successful save** deletes the draft.
+  - **Leaving:** switching squads or leaving the page asks nothing, unless the draft itself could not
+    be saved.
+- **The Lead's agent list stays current.** It is rewritten whenever a member is added, removed,
+  renamed, or has its role or tools changed.
 - **The Lead and its sub-agents are created together.** All nodes stay in the draft until **Save
   squad**.
 
@@ -616,6 +713,14 @@ moves its root from `workspace/squads` to `library/squads`.
    and nothing is written to the registry file.
 4. **On any failure,** restore every changed file byte for byte, delete the files this call
    created, and remove the folder if this call created it.
+5. **Deleted agents:** this step runs after `squad.json` is saved. It covers agents that the saved
+   definition had, as Lead or member, and that this save leaves out.
+   - Their files in this squad folder move to `library/.trash/<squad>-<agent>-<timestamp>.<ext>`.
+   - A file is kept when the squad is built in, or when another squad still uses the agent. Files
+     outside the squad folder are never touched.
+   - The response lists each file under `removed_files`, with either `trash` or `kept` and the
+     reason, and the builder repeats that in its status line.
+   - Until the save, a deleted agent's id is not offered to new agents.
 
 **Migration:** on first start, `workspace/squads/<x>/squad.json` moves to
 `library/squads/<x>/squad.json` when the target does not exist yet. Today that is just `planner`.
@@ -679,6 +784,7 @@ limit. Anything longer is truncated and flagged.
 
 ### Layout
 
+- **The dialog fills the whole browser window.** Only the entries, or the call's details, scroll.
 - **Left:** a timeline (`C1 lead → T1 researcher → C2 lead → …`) with status chips.
 - **Right:** the selected call's gauge, section cards and decision card.
 - **Type filter:** gains `context`, `decision`, `task` and `result`.
@@ -747,14 +853,33 @@ field of `RUN_STARTED` also accepts `lead`.
 
    Tests are in [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
    [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
-4. **Telemetry and scratchpad:** the allow-list, the `after_version` query, and the new kinds.
-5. **The live Context window view,** plus auto-open from the builder, Squad Development and Runs.
-6. **Prompt Starter:** the `lead` / `lead_subagent` defaults, the Lead chain-fill instructions, and
-   the embedded draft mode.
-7. **The Squad folders builder UI:** canvas, inspector, edge drawing, layout and Test run. Route
-   "+ New squad" here.
+4. **Telemetry and scratchpad (built).** It covers:
+   - each squad scratchpad entry carries `seq`, the run version when it was posted;
+   - `GET /api/agent-memory/squad-scratchpads/{run_id}?after_version=N` returns only newer entries;
+   - `SquadScratchpadService.add_listener` lets orchestration emit `SCRATCHPAD_ENTRY` while a run is
+     active.
+5. **The live Context window (built).** It lives in
+   [../frontend/static/js/squad_scratchpad.js](../frontend/static/js/squad_scratchpad.js), with the
+   call-building logic in
+   [../frontend/static/js/squad_context_model.js](../frontend/static/js/squad_context_model.js).
+   It opens automatically for Lead runs started from Runs, Squad Development or the builder's Test
+   run.
+6. **Prompt Starter (built).** It covers:
+   - the `lead` and `lead_subagent` defaults;
+   - `templateKind()`, so the Lead counts as an agent and its sub-agents as sub-agents;
+   - the Lead chain-fill instructions;
+   - draft mode (`open({ draft })`). Edits pass back to the builder by themselves, tools can be
+     added through the frontmatter, and **Save squad** saves from the window.
+7. **The Squad folders builder (built).** It lives in
+   [../frontend/static/js/views/workspace_view.js](../frontend/static/js/views/workspace_view.js),
+   with the draft logic in
+   [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js).
+   The Squads page's "+ New squad" routes here.
 8. **Tests:**
-   - `tests/test_agents_and_squads.py`: mocked Lead replies covering a valid run, an illegal agent,
-     finish not allowed, retry exhaustion, each limit, timeout and cancel.
-   - `tests/test_interfaces.py` (the squad folders tests already patch `SQUAD_ROOT`): save with
-     rollback, trash delete, migration.
+   - Python: [../tests/test_squad_folders.py](../tests/test_squad_folders.py),
+     [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py),
+     [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
+     [../tests/test_live_scratchpad.py](../tests/test_live_scratchpad.py).
+   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs) and
+     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs). Run them with
+     `node --test tests/<file>.mjs`.

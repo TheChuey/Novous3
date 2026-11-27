@@ -10,6 +10,20 @@ from core_engine.schemas_core_engine import AgentProfile
 from squad_developement import flow_design
 
 GENERIC_PROMPT_PATH = flow_design.ROOT / "generic_prompt.md"
+# Lead squads (orchestration/LEAD_ORCHESTRATION.md, section 12): the Lead's full definition and
+# the prompt body for a Lead squad's sub-agents.
+LEAD_PROMPT_PATH = flow_design.ROOT / "lead_prompt.md"
+LEAD_SUBAGENT_PROMPT_PATH = flow_design.ROOT / "lead_subagent_prompt.md"
+
+
+def lead_templates() -> dict:
+    """The Prompt Starter's Lead templates, keyed like its other defaults."""
+    found = {}
+    for key, path in (("lead", LEAD_PROMPT_PATH), ("lead_subagent", LEAD_SUBAGENT_PROMPT_PATH)):
+        if path.is_symlink():
+            raise ValueError("Prompt templates cannot be symbolic links.")
+        found[key] = {"prompt": path.read_text(encoding="utf-8")}
+    return found
 
 
 def get_generic_prompt() -> str:

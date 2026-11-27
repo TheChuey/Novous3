@@ -1,0 +1,251 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  FINISH, START, addEdge, addLead, addMember, applyOrder, autoLayout, checkDraft, connectProblem, draftFromDetail,
+  edgeShape, executionOrder, fillTemplate, insertIntoEdge, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
+  refreshSquadAgents, removeAgent, removeMember, renameAgent, savePayload, squadAgentsText, takeOut, toId, uniqueId,
+} from '../frontend/static/js/squads/pipeline_model.js';
+
+function detail() {
+  return {
+    squad: {
+      id: 'research', name: 'Research', description: 'Finds and writes.', objective: 'Answer questions.',
+      pattern: 'lead', lead: 'research-lead', members: ['researcher', 'writer'],
+      pipeline: {
+        nodes: [{ agent: 'researcher', max_calls: 2 }, { agent: 'writer' }],
+        edges: [[START, 'researcher'], ['researcher', 'writer'], ['writer', FINISH]],
+        limits: { max_cycles: 6 }, layout: { researcher: { x: 300, y: 200 } },
+      },
+    },
+    has_definition: true,
+    nodes: {
+      'research-lead': { id: 'research-lead', kind: 'agent', name: 'Research Lead', tools: [], model: 'm', prompt: '# Lead\n\n## Squad Agents\nold list\n\n## Responsibilities\nx' },
+      researcher: { id: 'researcher', kind: 'subagent', name: 'Researcher', description: 'gathers sources', tools: ['read_file', 'call_subagent'], prompt: '# R' },
+      writer: { id: 'writer', kind: 'subagent', name: 'Writer', description: 'writes the report.', tools: [], prompt: '# W' },
+    },
+  };
+}
+
+test('a draft loads the squad, keeps node settings and places every node', () => {
+  const draft = draftFromDetail(detail());
+  assert.equal(draft.lead.agent_id, 'research-lead');
+  assert.equal(draft.lead.exists, true);
+  assert.deepEqual(draft.members.map(member => [member.agent_id, member.max_calls]), [['researcher', 2], ['writer', null]]);
+  assert.deepEqual(draft.members[0].tools, ['read_file'], 'call_subagent is never offered');
+  assert.deepEqual(draft.layout.researcher, { x: 300, y: 200 }, 'saved positions are kept');
+  for (const id of ['research-lead', START, 'writer', FINISH]) assert.ok(draft.layout[id], `${id} is placed`);
+  assert.deepEqual(checkDraft(draft).errors, []);
+});
+
+test('a new folder gets a placeholder Lead and a START -> FINISH pipeline', () => {
+  const draft = draftFromDetail({ squad: { id: 'notes', name: 'Notes', members: [] }, nodes: {} });
+  assert.equal(draft.lead.agent_id, 'notes-lead');
+  assert.equal(draft.lead.exists, false);
+  assert.deepEqual(draft.edges, [[START, FINISH]]);
+  assert.ok(checkDraft(draft).errors.includes('Lead: a new agent needs a prompt.'));
+});
+
+test('edges follow the pipeline rules', () => {
+  const draft = draftFromDetail(detail());
+  assert.match(connectProblem(draft, 'writer', START), /into START/);
+  assert.match(connectProblem(draft, FINISH, 'writer'), /follow FINISH/);
+  assert.match(connectProblem(draft, 'research-lead', 'writer'), /Lead is not part/);
+  assert.match(connectProblem(draft, 'researcher', 'writer'), /already exists/);
+  assert.equal(addEdge(draft, 'writer', 'researcher'), '', 'a rework edge is allowed');
+  assert.deepEqual(draft.edges.at(-1), ['writer', 'researcher']);
+});
+
+test('a new member must be connected and given a prompt before saving', () => {
+  const draft = draftFromDetail(detail());
+  const member = addMember(draft, 'Fact Checker');
+  assert.equal(member.agent_id, 'fact-checker');
+  assert.equal(uniqueId(draft, 'Fact Checker'), 'fact-checker-2');
+  const { errors } = checkDraft(draft);
+  assert.ok(errors.includes('Not reachable from START: fact-checker.'));
+  assert.ok(errors.includes('Member "fact-checker": a new agent needs a prompt.'));
+  addEdge(draft, 'researcher', 'fact-checker');
+  addEdge(draft, 'fact-checker', 'writer');
+  member.prompt = '# Fact Checker\n\n## Role\n[ROLE]';
+  const checked = checkDraft(draft);
+  assert.deepEqual(checked.errors, []);
+  assert.deepEqual(checked.warnings, ['Member "fact-checker": the prompt still has [ROLE].']);
+});
+
+test('removing or renaming a member updates its edges and position', () => {
+  const draft = draftFromDetail(detail());
+  renameAgent(draft, 'writer', 'author');
+  assert.ok(draft.edges.some(([from, to]) => from === 'researcher' && to === 'author'));
+  assert.ok(draft.layout.author && !draft.layout.writer);
+  removeMember(draft, 'author');
+  assert.deepEqual(draft.edges, [[START, 'researcher'], ['researcher', FINISH]], 'the steps around it are joined');
+  assert.deepEqual(checkDraft(draft).errors, []);
+});
+
+test('deleting a saved sub-agent joins its neighbours and keeps its id from being reused', () => {
+  const draft = draftFromDetail(detail());
+  draft.edges.push(['writer', 'researcher']);
+  assert.equal(removeAgent(draft, 'researcher').agent_id, 'researcher');
+  assert.deepEqual(draft.edges, [[START, 'writer'], ['writer', FINISH]], 'its rework edge goes with it');
+  assert.deepEqual(draft.removed, ['researcher']);
+  assert.equal(addMember(draft, 'Researcher').agent_id, 'researcher-2');
+  assert.equal(removeAgent(draft, 'nobody'), null);
+  const fresh = draftFromDetail(detail());
+  removeAgent(fresh, addMember(fresh, 'Temp').agent_id);
+  assert.deepEqual(fresh.removed, [], 'an agent that was never saved leaves nothing to clean up');
+});
+
+test('the Lead can be deleted and replaced', () => {
+  const draft = draftFromDetail(detail());
+  const spot = { ...draft.layout['research-lead'] };
+  removeAgent(draft, 'research-lead');
+  assert.equal(draft.lead, null);
+  assert.deepEqual(draft.removed, ['research-lead']);
+  assert.ok(checkDraft(draft).errors.includes('The squad needs a Lead: click "+ Add Lead" on the canvas.'));
+  assert.equal(savePayload(draft).lead, null);
+  assert.equal(connectProblem(draft, 'writer', 'researcher'), '', 'edges still work without a Lead');
+  autoLayout(draft, true);
+  const lead = addLead(draft);
+  assert.equal(lead.agent_id, 'research-lead-2', 'the deleted id is free only after saving');
+  assert.equal(lead.name, 'Research Lead');
+  assert.equal(lead.exists, false);
+  assert.deepEqual(draft.layout[lead.agent_id], spot, "the new Lead takes the old one's place");
+  assert.equal(addLead(draft), lead, 'a squad has one Lead');
+  assert.ok(checkDraft(draft).errors.includes('Lead: a new agent needs a prompt.'));
+});
+
+test('the order of execution reflects the pipeline', () => {
+  const draft = draftFromDetail(detail());
+  assert.deepEqual(executionOrder(draft), { order: ['researcher', 'writer'], loose: [], straight: true });
+  draft.edges.push(['writer', 'researcher']);
+  assert.equal(executionOrder(draft).straight, true, 'rework edges do not count');
+  const member = addMember(draft, 'Editor');
+  assert.deepEqual(executionOrder(draft).loose, [member.agent_id]);
+  draft.edges.push([START, 'writer']);
+  assert.equal(executionOrder(draft).straight, false, 'a skip makes it branch');
+});
+
+test('changing the order rebuilds the line and keeps rework edges that still point back', () => {
+  const draft = draftFromDetail(detail());
+  const editor = addMember(draft, 'Editor');
+  placeInOrder(draft, editor.agent_id, 1);
+  assert.deepEqual(draft.edges, [[START, 'researcher'], ['researcher', 'editor'], ['editor', 'writer'], ['writer', FINISH]]);
+  draft.edges.push(['writer', 'researcher']);
+  placeInOrder(draft, 'editor', 0);
+  assert.deepEqual(executionOrder(draft).order, ['editor', 'researcher', 'writer']);
+  assert.ok(draft.edges.some(([from, to]) => from === 'writer' && to === 'researcher'), 'rework still points back');
+  placeInOrder(draft, 'researcher', 99);
+  assert.deepEqual(executionOrder(draft).order, ['editor', 'writer', 'researcher']);
+  assert.equal(draft.edges.filter(([from, to]) => from === 'writer' && to === 'researcher').length, 1,
+    'a rework edge that now points forward becomes the chain edge, not a duplicate');
+  applyOrder(draft, ['writer']);
+  assert.deepEqual(draft.edges, [[START, 'writer'], ['writer', FINISH]]);
+  assert.deepEqual(executionOrder(draft).loose, ['researcher', 'editor']);
+});
+
+test('taking a step out joins the steps around it', () => {
+  const draft = draftFromDetail(detail());
+  takeOut(draft, 'researcher');
+  assert.deepEqual(draft.edges, [[START, 'writer'], ['writer', FINISH]]);
+  takeOut(draft, 'writer');
+  assert.deepEqual(draft.edges, [[START, FINISH]], 'with no steps left, START leads straight to FINISH');
+  const branched = draftFromDetail(detail());
+  branched.edges.push([START, 'writer']);
+  takeOut(branched, 'researcher');
+  assert.deepEqual(branched.edges, [['writer', FINISH], [START, 'writer']], 'no START -> FINISH while START has an edge');
+});
+
+test('a loose agent dropped on an arrow is inserted there', () => {
+  const draft = draftFromDetail(detail());
+  const member = addMember(draft, 'Editor');
+  const target = draft.edges.findIndex(([from, to]) => from === 'researcher' && to === 'writer');
+  assert.equal(insertIntoEdge(draft, member.agent_id, target), '');
+  assert.deepEqual(executionOrder(draft).order, ['researcher', 'editor', 'writer']);
+  assert.match(insertIntoEdge(draft, 'editor', 0), /already connected/);
+  assert.match(insertIntoEdge(draft, 'research-lead', 0), /not a sub-agent/);
+  assert.match(insertIntoEdge(draft, 'editor', 42), /no longer exists/);
+});
+
+test('edges are found where they are drawn', () => {
+  const draft = draftFromDetail(detail());
+  Object.assign(draft.layout, {
+    [START]: { x: 60, y: 290 }, researcher: { x: 300, y: 290 }, writer: { x: 540, y: 290 }, [FINISH]: { x: 780, y: 290 },
+  });
+  draft.edges.push(['writer', 'researcher']);
+  const depth = pipelineDepths(draft.edges);
+  assert.equal(edgeShape(draft, ['writer', 'researcher'], depth), 'rework');
+  assert.equal(edgeShape(draft, ['researcher', 'writer'], depth), 'line');
+  assert.equal(nearestEdge(draft, { x: 420, y: 296 }), 1, 'the straight researcher -> writer arrow');
+  assert.equal(nearestEdge(draft, { x: 420, y: 328 }), 3, 'the rework arc bends below the row');
+  assert.equal(nearestEdge(draft, { x: 420, y: 470 }), -1);
+  assert.equal(nearestEdge(draft, { x: 420, y: 296 }, { skip: 'writer' }), -1);
+  const late = draftFromDetail(detail());
+  late.edges.push([START, 'writer']);
+  assert.equal(edgeShape(late, ['writer', FINISH]), 'line', 'an edge into FINISH is never rework');
+});
+
+test('the ordered steps can be lined up', () => {
+  const draft = layoutOrder(draftFromDetail(detail()));
+  const xs = [START, 'researcher', 'writer', FINISH].map(id => draft.layout[id].x);
+  assert.deepEqual([...xs].sort((a, b) => a - b), xs);
+  assert.ok([START, 'researcher', 'writer', FINISH].every(id => draft.layout[id].y === 290));
+});
+
+test('the Lead prompt mentions the agents without call syntax and stays current', () => {
+  const draft = draftFromDetail(detail());
+  assert.equal(squadAgentsText(draft),
+    '- **Researcher** (`researcher`): gathers sources. Tools: read_file.\n- **Writer** (`writer`): writes the report.');
+  const refreshed = refreshSquadAgents(draft.lead.prompt, draft);
+  assert.match(refreshed, /## Squad Agents\n- \*\*Researcher\*\*/);
+  assert.match(refreshed, /\n## Responsibilities\nx$/);
+  assert.doesNotMatch(refreshed, /old list|call_subagent/);
+  assert.match(refreshSquadAgents('A\n[SQUAD AGENTS]\nB', draft), /^A\n- \*\*Researcher\*\*.*\nB$/s);
+  const filled = fillTemplate('# [AGENT NAME]\nfor [SQUAD NAME]: [SQUAD OBJECTIVE]\n[RESPONSIBILITIES]', draft, draft.lead);
+  assert.equal(filled, '# Research Lead\nfor Research: Answer questions.\n[RESPONSIBILITIES]');
+});
+
+test('the save body matches the PUT /api/squads/{id} contract', () => {
+  const draft = draftFromDetail(detail());
+  draft.limits.run_timeout_s = 900;
+  draft.limits.lead_timeout_s = null;
+  const body = savePayload(draft);
+  assert.deepEqual(Object.keys(body), ['name', 'description', 'objective', 'lead', 'members', 'pipeline']);
+  assert.deepEqual(body.lead, { agent_id: 'research-lead', name: 'Research Lead', description: '', model: 'm', tools: [], prompt: draft.lead.prompt });
+  assert.deepEqual(body.pipeline.nodes, [{ agent: 'researcher', max_calls: 2 }, { agent: 'writer' }]);
+  assert.deepEqual(body.pipeline.limits, { max_cycles: 6, run_timeout_s: 900 });
+  assert.ok(Object.values(body.pipeline.layout).every(point => Number.isInteger(point.x) && Number.isInteger(point.y)));
+});
+
+test('helpers', () => {
+  assert.equal(toId('  My Great Squad! '), 'my-great-squad');
+  const draft = autoLayout(draftFromDetail(detail()), true);
+  assert.ok(draft.layout[START].x < draft.layout.researcher.x);
+  assert.ok(draft.layout.researcher.x < draft.layout.writer.x);
+  assert.ok(draft.layout.writer.x < draft.layout[FINISH].x);
+});
+
+test('unsaved work kept on the server is restored over the saved squad', async () => {
+  const { draftFromStored, storedDraftData } = await import('../frontend/static/js/squads/pipeline_model.js');
+  const saved = draftFromDetail(detail());
+  const editor = addMember(saved, 'Editor');
+  editor.prompt = '# Editor\n\nHalf written.';
+  editor.tools = ['read_squad_scratchpad', 'call_subagent'];
+  placeInOrder(saved, editor.agent_id, 1);
+  saved.objective = 'A new objective';
+  removeAgent(saved, 'writer');
+  saved.readOnly = true;  // the server's facts win over whatever the draft says
+  const data = storedDraftData(saved);
+  assert.notEqual(data, saved);
+
+  const restored = draftFromStored(detail(), { saved_at: '2026-11-27T10:00:00+00:00', base: 'abc', data });
+  assert.equal(restored.objective, 'A new objective');
+  assert.deepEqual(restored.members.map(member => member.agent_id), ['researcher', 'editor']);
+  const restoredEditor = restored.members[1];
+  assert.equal(restoredEditor.prompt, '# Editor\n\nHalf written.');
+  assert.equal(restoredEditor.exists, false, 'no file yet, so it is still new');
+  assert.deepEqual(restoredEditor.tools, ['read_squad_scratchpad'], 'call_subagent never comes back');
+  assert.equal(restored.members[0].exists, true, 'the researcher has its file');
+  assert.equal(restored.readOnly, false);
+  assert.deepEqual(restored.removed, ['writer']);
+  assert.deepEqual(executionOrder(restored).order, ['researcher', 'editor']);
+  assert.equal(draftFromStored(detail(), null).objective, 'Answer questions.', 'no draft: the saved squad');
+});

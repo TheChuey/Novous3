@@ -2,8 +2,24 @@ import { Api } from './api.js';
 import { esc } from './shell.js';
 import { groupTools } from './tool_categories.js';
 import { chooseLibraryFolder, folderSegment } from './folder_picker.js';
+export { currentToolNames, replaceToolVariables, setFrontmatterFields } from './starter_draft.js';
+import { currentToolNames, replaceToolVariables, setFrontmatterFields, splitDraftDefinition, withDraftFrontmatter } from './starter_draft.js';
 
 const VARIABLE = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
+
+// Built-in templates: their key in /prompt-starter/defaults, label, and the kind of definition
+// each one creates (a Lead is an agent; a Lead squad sub-agent is a sub-agent).
+export const BUILTIN_TEMPLATES = {
+  agent: { label: 'Default (Novous Generic Prompt)', kind: 'agent', heading: 'Agent definition', loaded: 'Novous Generic Prompt' },
+  subagent: { label: 'Default (Novous Sub-agent YAML)', kind: 'subagent', heading: 'Sub-agent prompt', loaded: 'Novous sub-agent YAML' },
+  lead: { label: 'Lead (Novous Generic Lead Prompt)', kind: 'agent', heading: 'Lead definition', loaded: 'Novous Generic Lead Prompt' },
+  lead_subagent: { label: 'Lead squad sub-agent', kind: 'subagent', heading: 'Lead squad sub-agent prompt', loaded: 'Lead squad sub-agent prompt' },
+};
+
+/** 'agent' or 'subagent' for a template-select value (saved templates are agent definitions). */
+export function templateKind(value) {
+  return BUILTIN_TEMPLATES[value]?.kind || 'agent';
+}
 
 // What each standard agent-prompt variable means; sent to the LLM so generated
 // text and appended context are understood in their role within the prompt.
@@ -24,6 +40,20 @@ const STARTER_VARIABLE_DESCRIPTIONS = {
   'CONDITION': 'When the action should happen.',
   'TOOL REMINDER': "A short reminder appended to the end of the agent's user message every turn, "
     + 'telling it how to correctly use its tools (remind_every_turn in the frontmatter).',
+  'SQUAD NAME': 'The name of the squad this Lead coordinates.',
+  'SQUAD OBJECTIVE': 'What the squad as a whole must accomplish.',
+  'SQUAD AGENTS': "The squad's sub-agents, one line each: name, id, what it does and its tools. "
+    + 'It only mentions the agents; Novous starts them, so it never contains call syntax.',
+  'INSTRUCTIONS': 'Step-by-step instructions the sub-agent follows for the task the Lead assigns.',
+};
+
+// While the Lead template is open, these replace the generic chain-fill pre-prompts.
+const LEAD_VARIABLE_PREPROMPTS = {
+  'RESPONSIBILITIES': 'Write the Responsibilities section for a squad Lead: a bullet list of 3-6 duties for '
+    + 'coordinating the agents below toward the objective. Do not mention tools, function calls or how agents are invoked.',
+  'EXECUTION INSTRUCTIONS': "Write the Execution Instructions section for a squad Lead: a short numbered list describing "
+    + "how the Lead reviews each agent's result, chooses the next agent the pipeline allows or decides the objective is met, "
+    + 'and when to stop because it cannot be met. Do not mention tools, JSON or how agents are invoked.',
 };
 
 // Default pre-prompts the chain-fill wizard starts each variable with.
@@ -36,6 +66,8 @@ const STARTER_VARIABLE_PREPROMPTS = {
   'COMMUNICATION': 'Write the Communication section: a short bullet list of how the agent reports and communicates results.',
   'DESCRIPTION': 'Write a one-sentence description of what this agent does.',
   'OUTPUT FORMAT': 'Write the Output Format section: the exact format the agent must use for its final answer.',
+  'INSTRUCTIONS': 'Write the Instructions section: a short numbered list of steps this sub-agent follows to complete '
+    + 'the task the Lead assigns, using only its listed tools.',
   'TOOL REMINDER': 'Write ONE short, imperative reminder (1-2 sentences) telling the agent to correctly use '
     + 'its tools every turn, condensed from the Execution Instructions and tool descriptions in context below. '
     + 'Output only the reminder text — no preamble, no quotes, no heading.',
@@ -54,92 +86,6 @@ export function renderStarter(text, values) {
   });
 }
 
-// Finds the `tools:` block-list in YAML frontmatter, if any.
-// Returns { end, toolsIndex, blockEnd } where toolsIndex/blockEnd mark the
-// list items' line range, or null if there's no frontmatter, no `tools:`
-// key, or the field isn't a plain empty-list/block-list.
-function findToolsBlock(lines) {
-  if (lines[0]?.trim() !== '---') return null;
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) return null;
-  const toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
-  if (toolsIndex < 0) return { end, toolsIndex: -1, blockEnd: -1 };
-  const toolsLine = lines[toolsIndex].trim();
-  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) return { end, toolsIndex, blockEnd: toolsIndex + 1 };
-  if (!/^tools\s*:\s*$/.test(toolsLine)) return null;
-  let blockEnd = toolsIndex + 1;
-  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
-  if (blockEnd < end && /^\s/.test(lines[blockEnd])) return null;
-  return { end, toolsIndex, blockEnd };
-}
-
-// Reads the real tool names currently listed under YAML frontmatter `tools:`.
-// Tolerant: returns [] for missing/malformed frontmatter instead of throwing,
-// and drops any stale `[TOOL N]`-style bracket entry left over from a
-// template saved before tool names were written directly.
-export function currentToolNames(text) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  const found = findToolsBlock(lines);
-  if (!found || found.toolsIndex < 0) return [];
-  const names = [];
-  for (let i = found.toolsIndex + 1; i < found.blockEnd; i++) {
-    const match = lines[i].match(/^\s*-\s*"?([^"\r\n]*?)"?\s*$/);
-    const name = match?.[1]?.trim();
-    if (name && !/^\[.*\]$/.test(name)) names.push(name);
-  }
-  return names;
-}
-
-export function replaceToolVariables(text, toolNames) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  if (lines[0]?.trim() !== '---') throw new Error('Add tools only to an agent definition with YAML frontmatter.');
-  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
-  let toolsIndex = lines.findIndex((line, index) => index > 0 && index < end && /^tools\s*:/.test(line));
-  if (toolsIndex < 0) {
-    lines.splice(end, 0, toolNames.length ? 'tools:' : 'tools: []');
-    if (!toolNames.length) return lines.join('\n');
-    toolsIndex = end;
-    end += 1;
-  }
-  const toolsLine = lines[toolsIndex].trim();
-  if (/^tools\s*:\s*\[\s*\]$/.test(toolsLine)) {
-    if (!toolNames.length) return lines.join('\n');
-    lines[toolsIndex] = 'tools:';
-  } else if (!/^tools\s*:\s*$/.test(toolsLine)) {
-    throw new Error('The tools field must be an empty list or a block list before adding a tool.');
-  }
-  let blockEnd = toolsIndex + 1;
-  while (blockEnd < end && (!lines[blockEnd].trim() || /^\s+-\s/.test(lines[blockEnd]))) blockEnd += 1;
-  if (blockEnd < end && /^\s/.test(lines[blockEnd])) {
-    throw new Error('The tools field contains an unsupported YAML entry.');
-  }
-  lines.splice(toolsIndex + 1, blockEnd - toolsIndex - 1, ...toolNames.map(name => `  - ${name}`));
-  if (!toolNames.length) lines[toolsIndex] = 'tools: []';
-  return lines.join('\n');
-}
-
-// Sets or inserts top-level scalar fields (e.g. remind_every_turn, tool_reminder) in
-// YAML frontmatter. Updates an existing `key: ...` line in place, or appends a new
-// one just before the closing `---` when the key isn't present yet.
-export function setFrontmatterFields(text, fields) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  if (lines[0]?.trim() !== '---') throw new Error('This definition has no YAML frontmatter to update.');
-  let end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end < 0) throw new Error('The agent definition is missing its YAML frontmatter closing delimiter.');
-  for (const [key, rawValue] of fields) {
-    const line = `${key}: ${rawValue}`;
-    const existingIndex = lines.findIndex((entry, index) =>
-      index > 0 && index < end && new RegExp(`^${key}\\s*:`).test(entry));
-    if (existingIndex >= 0) {
-      lines[existingIndex] = line;
-    } else {
-      lines.splice(end, 0, line);
-      end += 1;
-    }
-  }
-  return lines.join('\n');
-}
 
 export function starterEditorText(node) {
   if (node.nodeType === 3) return node.nodeValue;
@@ -229,8 +175,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     <div class="sd-starter-template-bar">
       <label class="small" for="sd-starter-tpl-select">Template:</label>
       <select id="sd-starter-tpl-select" class="form-select form-select-sm" data-starter="tpl-select">
-        <option value="agent">Default (Novous Generic Prompt)</option>
-        <option value="subagent">Default (Novous Sub-agent YAML)</option>
+        ${Object.entries(BUILTIN_TEMPLATES).map(([key, tpl]) => `<option value="${key}">${esc(tpl.label)}</option>`).join('')}
       </select>
       <button type="button" class="btn btn-sm" data-starter="tpl-save" title="Save current editor as a reusable template">Save as Template</button>
       <button type="button" class="btn btn-sm" data-starter="tpl-delete" title="Delete the selected template" disabled>Delete</button>
@@ -316,6 +261,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
         <div class="editor-tools-list" data-starter="tool-options" role="group" aria-label="Available tools"></div>
         <p class="small text-danger" data-starter="tool-picker-error" role="alert"></p>
         <div class="workspace-save-actions">
+          <button type="button" class="btn" data-starter="tool-picker-new" hidden
+                  title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button>
+          <span class="spacer"></span>
           <button type="button" class="btn" data-starter="tool-picker-cancel">Cancel</button>
           <button type="button" class="btn btn-primary" data-starter="tool-picker-apply">Add selected tools</button>
         </div>
@@ -518,6 +466,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
               title="Save the finished prompt as a Markdown file">Save prompt</button>
       <span class="sd-starter-actions-sep"></span>
       <button type="button" class="btn btn-sm btn-primary" data-starter="apply-to-editor" hidden disabled>Apply to Editor</button>
+      <button type="button" class="btn btn-sm btn-primary" data-starter="apply-to-draft" hidden disabled
+              title="Save the whole squad. Your edits already reach the squad builder as you type.">Save squad</button>
       <button type="button" class="btn btn-sm btn-primary" data-starter="create-agent" disabled>Create Agent</button>
       <button type="button" class="btn btn-sm btn-primary" data-starter="create-squad" disabled>Create New Squad</button>
       <span class="small" role="status" data-starter="status"></span>
@@ -528,7 +478,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // Embedded panels have no modal/backdrop semantics or window chrome; these
   // helpers let the rest of the module call the same show/close/open points
   // regardless of whether `dialog` is a real <dialog> or a plain <div>.
-  function showHost() { if (!embed) dialog.showModal(); }
+  function showHost() { if (!embed && !dialog.open) dialog.showModal(); }
   function closeHost() { if (!embed) dialog.close(); }
   const fields = dialog.querySelector('[data-starter="fields"]');
   const editor = dialog.querySelector('[data-starter="editor"]');
@@ -545,6 +495,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const toolCount = dialog.querySelector('[data-starter="tool-count"]');
   const toolOptions = dialog.querySelector('[data-starter="tool-options"]');
   const toolPickerError = dialog.querySelector('[data-starter="tool-picker-error"]');
+  const toolPickerNewButton = dialog.querySelector('[data-starter="tool-picker-new"]');
   const error = dialog.querySelector('[data-starter="error"]');
   const status = dialog.querySelector('[data-starter="status"]');
   const tplSelect = dialog.querySelector('[data-starter="tpl-select"]');
@@ -562,6 +513,15 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const createAgentButton = dialog.querySelector('[data-starter="create-agent"]');
   const createSquadButton = dialog.querySelector('[data-starter="create-squad"]');
   const applyToEditorButton = dialog.querySelector('[data-starter="apply-to-editor"]');
+  const applyToDraftButton = dialog.querySelector('[data-starter="apply-to-draft"]');
+  // Draft mode (the squad-folder builder): { template, text, values, meta, onChange, onSave, onNewTool }.
+  // Edits are passed back to the builder as they happen; nothing is saved here.
+  let draftTarget = null;
+  // What the draft looked like when it was loaded or last handed back, to tell whether it changed since.
+  let draftBaseline = null;
+  // Edits flow back to the builder by themselves: this timer hands them back once they pause.
+  let handBackTimer = null;
+  let handBackPending = null;
   const setupDialog = dialog.querySelector('[data-starter="setup-dialog"]');
   const setupTitle = dialog.querySelector('#sd-setup-title');
   const setupKindSelect = dialog.querySelector('[data-starter="setup-kind"]');
@@ -630,6 +590,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   let preMaxRect = null;
   let popoutWindow = null;
   let catalogReady = false;
+  let catalogLoading = null;  // the tool/sub-agent catalog request while it is on its way
   let variablesKey = '';
   let pickerName = '';
   let toolInstructionsRequest = 0;
@@ -755,13 +716,87 @@ export function createPromptStarter(container, { embed = false } = {}) {
     popoutBtn.hidden = true;
     popoutControls.insertBefore(popinBtn, popoutControls.firstChild);
 
+    const ownWindow = popoutWindow;
     popoutWindow.addEventListener('beforeunload', () => {
-      if (disposed) return;
+      if (disposed || popoutWindow !== ownWindow) return;
+      // A squad-builder draft passes its last edits back and closes with its window; only when they
+      // cannot be passed back does it return to the page, so nothing is lost.
+      if (draftTarget && handBackDraft()) { closeDraftSession(); return; }
       doPopin();
     });
   }
 
-  function doPopin() {
+  /** Squad-builder draft session: the whole session ends (pop-out window closed, nothing shown here). */
+  function closeDraftSession() {
+    stopHandBack();
+    const target = draftTarget;
+    draftTarget = null;
+    draftBaseline = null;
+    if (popoutWindow) doPopin({ show: false });
+    else closeHost();
+    target?.onClose?.();
+  }
+
+  /**
+   * Squad builder: pass the draft's current state back (its prompt body, and the name, description and
+   * tools in its frontmatter) when it changed since the last hand-back. Returns false when the text
+   * cannot be split (an unclosed frontmatter), leaving the change to be passed back later.
+   */
+  function handBackDraft() {
+    if (!draftTarget?.onChange || disposed) return true;
+    const snapshot = draftSnapshot();
+    if (snapshot === draftBaseline) return true;
+    let result;
+    try {
+      result = splitDraftDefinition(finishedPrompt());
+    } catch (err) {
+      status.textContent = `Not passed back to the squad yet: ${err.message}`;
+      return false;
+    }
+    draftBaseline = snapshot;
+    try {
+      draftTarget.onChange(result);
+    } catch (err) {
+      showError(err);
+      return false;
+    }
+    if (status.textContent.startsWith('Not passed back')) status.textContent = '';
+    return true;
+  }
+
+  function startHandBack() {
+    stopHandBack();
+    handBackTimer = setInterval(() => {
+      if (!draftTarget || disposed) return;
+      const snapshot = draftSnapshot();
+      // Hand back once the text has stopped changing for one tick (about 0.7 s).
+      if (snapshot !== draftBaseline && snapshot === handBackPending) handBackDraft();
+      handBackPending = snapshot;
+    }, 700);
+  }
+
+  function stopHandBack() {
+    if (handBackTimer) clearInterval(handBackTimer);
+    handBackTimer = null;
+    handBackPending = null;
+  }
+
+  function draftSnapshot() {
+    const filled = Object.keys(values).sort().filter(key => String(values[key] || '').trim()).map(key => [key, values[key]]);
+    return `${editorText().replace(/\r\n/g, '\n')}\u0000${JSON.stringify(filled)}`;
+  }
+
+  function hasDraftChanges() {
+    return Boolean(draftTarget) && draftBaseline !== null && draftSnapshot() !== draftBaseline;
+  }
+
+  /** confirm() in the window the Prompt Starter is shown in, so a pop-out asks in front of the user. */
+  function ownerConfirm(message) {
+    const owner = popoutWindow && !popoutWindow.closed ? popoutWindow : window;
+    return owner.confirm(message);
+  }
+
+  function doPopin({ show = true } = {}) {
     if (!popoutWindow) return;
     closeHost();
     dialog.classList.remove('sd-starter-popout-mode');
@@ -770,15 +805,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const popoutBtn = dialog.querySelector('[data-starter="popout"]');
     if (popoutBtn) popoutBtn.hidden = false;
     container.append(dialog);
-    try { popoutWindow.close(); } catch {}
+    // Forget the window before closing it: Chromium runs its beforeunload handler inside close().
+    const closing = popoutWindow;
     popoutWindow = null;
+    try { closing.close(); } catch {}
     if (maximized) {
       maximized = false;
       dialog.classList.remove('sd-starter-maximized');
       dialog.style.removeProperty('border-radius');
       preMaxRect = null;
     }
-    showHost();
+    if (show) showHost();
   }
 
   function showError(err) { error.textContent = err.message || String(err); }
@@ -912,7 +949,8 @@ export function createPromptStarter(container, { embed = false } = {}) {
   }
   function renderToolPickerOptions() {
     const query = toolFilter.value.trim().toLowerCase();
-    const grouped = groupTools(tools)
+    // Squad agents cannot delegate (Novous starts them), so the builder's drafts never offer call_subagent.
+    const grouped = groupTools(draftTarget ? tools.filter(tool => tool.name !== 'call_subagent') : tools)
       .map(([category, entries]) => [category, entries.filter(tool => [
         category, tool.name, tool.provider, tool.description,
       ].flat().join(' ').toLowerCase().includes(query))])
@@ -978,6 +1016,16 @@ export function createPromptStarter(container, { embed = false } = {}) {
     updateToolPickerState();
   }
   function openToolPicker(trigger = addToolButton) {
+    if (!catalogReady && catalogLoading) {
+      // Opened a moment after the starter: wait for the tool list instead of refusing.
+      status.textContent = 'Loading the tool list…';
+      catalogLoading.catch(() => {}).then(() => {
+        if (status.textContent === 'Loading the tool list…') status.textContent = '';
+        if (catalogReady && !disposed) openToolPicker(trigger);
+        else if (!disposed) showError(new Error('The tool list could not be loaded. Close and reopen Prompt Starter to retry.'));
+      });
+      return;
+    }
     if (!catalogReady) {
       showError(new Error('The tool catalog is not available yet. Close and reopen Prompt Starter to retry.'));
       return;
@@ -985,6 +1033,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     toolPickerSelection = new Set(currentToolNames(editorText()));
     toolPickerReturnFocus = trigger;
     toolPickerError.textContent = '';
+    toolPickerNewButton.hidden = !draftTarget?.onNewTool;
     toolFilter.value = '';
     renderToolPickerOptions();
     toolPicker.showModal();
@@ -1046,7 +1095,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // 'cancelled' if they backed out (caller falls back to its old behavior).
   function openSetupDialog() {
     setupError.textContent = '';
-    setupKindSelect.value = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
+    setupKindSelect.value = templateKind(tplSelect.value);
     setupKindSelect.disabled = Boolean(applyTarget);
     const presetName = applyTarget?.agentName || '';
     setupNameInput.value = presetName;
@@ -1072,7 +1121,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const kind = setupKindSelect.value === 'subagent' ? 'subagent' : 'agent';
     const id = applyTarget?.agentId || (normalizeAgentId(setupIdInput.value) || toAgentId(name));
     setupIdInput.value = id;
-    const currentKind = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
+    const currentKind = templateKind(tplSelect.value);
     if (kind !== currentKind) {
       tplSelect.value = kind;
       tplDeleteBtn.disabled = true;
@@ -1460,8 +1509,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // accepted section into the context of the next one. ---------------------
   let chainQueue = [];
   let chainTotal = 0;
-  const CHAIN_SEED_VARIABLES = ['AGENT NAME', 'AGENT ID', 'DESCRIPTION', 'SUB-AGENT NAME', 'SUB-AGENT ID'];
+  // Seeds are context for the chain and never generated; a squad's name, objective and agent
+  // list come from the squad itself.
+  const CHAIN_SEED_VARIABLES = ['AGENT NAME', 'AGENT ID', 'DESCRIPTION', 'SUB-AGENT NAME', 'SUB-AGENT ID',
+    'SQUAD NAME', 'SQUAD OBJECTIVE', 'SQUAD AGENTS'];
   function defaultPreprompt(name) {
+    if (tplSelect.value === 'lead' && LEAD_VARIABLE_PREPROMPTS[name]) return LEAD_VARIABLE_PREPROMPTS[name];
     const saved = (choices[aiPrepromptKey(name)] || []).slice(-1)[0];
     return saved || STARTER_VARIABLE_PREPROMPTS[name]
       || `Write the value for the ${name} section of this agent prompt.`;
@@ -1686,10 +1739,10 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // --- Template selector ---
   function renderTemplateSelect() {
     const current = tplSelect.value;
-    tplSelect.innerHTML = `<option value="agent">Default (Novous Generic Prompt)</option>`
-      + `<option value="subagent">Default (Novous Sub-agent YAML)</option>`
+    tplSelect.innerHTML = Object.entries(BUILTIN_TEMPLATES)
+      .map(([key, tpl]) => `<option value="${key}">${esc(tpl.label)}</option>`).join('')
       + templates.map(t => `<option value="template:${esc(t.name)}">${esc(t.name)}</option>`).join('');
-    if (current === 'agent' || current === 'subagent'
+    if (BUILTIN_TEMPLATES[current]
         || (current.startsWith('template:') && templates.some(t => t.name === current.slice(9)))) {
       tplSelect.value = current;
     } else {
@@ -1711,17 +1764,18 @@ export function createPromptStarter(container, { embed = false } = {}) {
     const isCustom = name.startsWith('template:');
     const templateName = isCustom ? name.slice(9) : '';
     const tpl = isCustom ? templates.find(t => t.name === templateName) : null;
-    const kind = name === 'subagent' ? 'subagent' : 'agent';
+    const kind = templateKind(name);
+    const builtinKey = BUILTIN_TEMPLATES[name] ? name : kind;
     if (isCustom && !tpl) return;
     if (!isCustom) {
-      if (!starterDefaults) {
+      if (!starterDefaults?.[builtinKey]) {
         showError(new Error('Novous prompt defaults are not available yet.'));
         return;
       }
       createKindSelect.value = kind;
       updateCreateKindLabels();
     }
-    const body = tpl ? tpl.body : starterDefaults[kind].prompt;
+    const body = tpl ? tpl.body : starterDefaults[builtinKey].prompt;
     Object.keys(values).forEach(key => delete values[key]);
     variablesKey = '';
     picker.hidden = true;
@@ -1729,7 +1783,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     addToolButton.hidden = !body.trimStart().startsWith('---');
     toolInstructionsRequest += 1;
     renderEditor(body);
-    editorHeading.textContent = isCustom ? 'Prompt' : kind === 'subagent' ? 'Sub-agent prompt' : 'Agent definition';
+    editorHeading.textContent = isCustom ? 'Prompt' : BUILTIN_TEMPLATES[builtinKey].heading;
     renderFields();
     refreshToolInstructions();
   }
@@ -2044,7 +2098,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     applyTemplate(tplSelect.value);
     status.textContent = tplSelect.value.startsWith('template:')
       ? `Loaded template: ${tplSelect.value.slice(9)}`
-      : `Loaded ${tplSelect.value === 'subagent' ? 'Novous sub-agent YAML' : 'Novous Generic Prompt'} default.`;
+      : `Loaded ${BUILTIN_TEMPLATES[tplSelect.value]?.loaded || 'Novous Generic Prompt'} default.`;
   });
 
   // --- Auto-fill ID from name ---
@@ -2060,6 +2114,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
     error.textContent = '';
     status.textContent = '';
     if (action === 'close') {
+      if (draftTarget) {
+        // A squad-builder draft: its edits are already in the builder (the last ones are passed back
+        // now), so closing just ends it. A pop-out window closes instead of popping back in.
+        if (!handBackDraft() && !ownerConfirm(
+          `Close Prompt Starter? Your last edits cannot be passed back to the squad: ${status.textContent.replace(/^Not passed back to the squad yet: /, '')}`
+        )) return;
+        if (toolPicker.open) closeToolPicker();
+        if (maximized) { maximized = false; dialog.classList.remove('sd-starter-maximized'); dialog.style.borderRadius = ''; preMaxRect = null; }
+        closeDraftSession();
+        return;
+      }
       if (popoutWindow) { doPopin(); return; }
       if (!isUntouched() && !confirm(
         'Close Prompt Starter? This discards the current unfinished prompt (saved choices are kept).'
@@ -2461,6 +2526,29 @@ export function createPromptStarter(container, { embed = false } = {}) {
       return;
     }
 
+    // --- Use in squad (draft mode): hand the prompt back to the squad builder ---
+    // --- Save squad (draft mode): pass the last edits back, then the builder saves the whole squad ---
+    if (action === 'apply-to-draft') {
+      if (!draftTarget?.onSave || !handBackDraft()) return;
+      button.disabled = true;
+      status.textContent = 'Saving the squad…';
+      try {
+        const outcome = await draftTarget.onSave();
+        if (!disposed) status.textContent = outcome?.message || '';
+      } catch (err) {
+        if (!disposed) { status.textContent = ''; showError(err); }
+      } finally { button.disabled = false; }
+      return;
+    }
+    if (action === 'tool-picker-new') {
+      if (!draftTarget?.onNewTool) return;
+      closeToolPicker();
+      handBackDraft();
+      draftTarget.onNewTool();
+      if (popoutWindow) status.textContent = 'The Tool Builder opened in the Squad folders window.';
+      return;
+    }
+
     // --- Create Agent / Squad ---
     if (action === 'create-agent') {
       showCreateForm('agent');
@@ -2653,25 +2741,38 @@ export function createPromptStarter(container, { embed = false } = {}) {
   // its kind — the signal used both by hasChanges() and by the Setup Dialog gating
   // below, since reopening an already-edited session must never re-show it.
   function isUntouched() {
-    const kind = tplSelect.value === 'subagent' ? 'subagent' : 'agent';
-    const defaultPrompt = starterDefaults?.[kind]?.prompt || '';
+    const key = BUILTIN_TEMPLATES[tplSelect.value] ? tplSelect.value : templateKind(tplSelect.value);
+    const defaultPrompt = starterDefaults?.[key]?.prompt || '';
     return editorText().replace(/\r\n/g, '\n') === defaultPrompt
       && !Object.values(values).some(value => value.trim());
   }
 
   return {
+    /**
+     * Options: `applyTo` (the editor), or `draft` (the squad builder). `popout: true` shows the starter in
+     * its own browser window; it opens here, before any await, while the click still counts as a user
+     * gesture, and an open pop-out is reused (and raised unless `focus: false`).
+     */
     async open(options = {}) {
+      // Switching from one squad-builder agent to another: the last edits go back to the first one.
+      if (draftTarget) handBackDraft();
+      stopHandBack();
       error.textContent = '';
       status.textContent = '';
       hideCreateForm();
       container.querySelector('.sd-starter-minimized-bar')?.remove();
-      dialog.classList.remove('sd-starter-minimized', 'sd-starter-maximized', 'sd-starter-popout-mode');
+      const poppedOut = Boolean(popoutWindow && !popoutWindow.closed);
+      dialog.classList.remove('sd-starter-minimized', 'sd-starter-maximized', ...(poppedOut ? [] : ['sd-starter-popout-mode']));
       if (maximized) { maximized = false; preMaxRect = null; dialog.style.borderRadius = ''; }
       dialog.style.removeProperty('margin'); dialog.style.removeProperty('inset');
       dialog.style.removeProperty('top'); dialog.style.removeProperty('left');
       dialog.style.removeProperty('width'); dialog.style.removeProperty('height');
       dialog.style.removeProperty('max-width'); dialog.style.removeProperty('max-height');
+      if (options.popout && !embed && !poppedOut) doPopout();  // blocked pop-ups fall back to this window
+      else if (poppedOut && options.focus !== false) { try { popoutWindow.focus(); } catch { /* window gone */ } }
       applyTarget = options.applyTo || null;
+      draftTarget = options.draft || null;
+      draftBaseline = null;
       if (applyTarget) {
         createAgentButton.hidden = true;
         createSquadButton.hidden = true;
@@ -2681,8 +2782,42 @@ export function createPromptStarter(container, { embed = false } = {}) {
         createSquadButton.hidden = false;
         applyToEditorButton.hidden = true;
       }
+      applyToDraftButton.hidden = !draftTarget;
+      if (draftTarget) {
+        createAgentButton.hidden = true;
+        createSquadButton.hidden = true;
+        applyToEditorButton.hidden = true;
+      }
       let isFreshSession = false;
-      if (!starterDefaults) {
+      if (draftTarget) {
+        // The squad builder edits one node's prompt: its template, its current text and the
+        // squad's values (names, objective, agent list). No setup wizard, nothing saved here.
+        if (!starterDefaults) {
+          try {
+            starterDefaults = await Api.getStarterDefaults();
+            if (disposed) return;
+          } catch (err) {
+            if (!disposed) { showError(err); showHost(); }
+            return;
+          }
+        }
+        tplSelect.value = BUILTIN_TEMPLATES[draftTarget.template] ? draftTarget.template : 'lead';
+        tplDeleteBtn.disabled = true;
+        applyTemplate(tplSelect.value);
+        if (draftTarget.text && draftTarget.text.trim()) renderEditor(draftTarget.text);
+        // The agent's name, role and tools become frontmatter here, so "+ Add tools", the tool picker
+        // and the "## Available Tools" section work for every squad agent; they are split back out
+        // when the edits are passed back.
+        if (draftTarget.meta) renderEditor(withDraftFrontmatter(editorText(), draftTarget.meta));
+        addToolButton.hidden = !editorText().trimStart().startsWith('---');
+        Object.assign(values, draftTarget.values || {});
+        variablesKey = '';
+        renderFields();
+        Object.keys(draftTarget.values || {}).forEach(name => updateTokens(name));
+        refreshToolInstructions();
+        draftBaseline = draftSnapshot();
+        startHandBack();
+      } else if (!starterDefaults) {
         try {
           starterDefaults = await Api.getStarterDefaults();
           if (disposed) return;
@@ -2720,15 +2855,17 @@ export function createPromptStarter(container, { embed = false } = {}) {
       // showHost() as before), so its "Add Required Tools" button has data to show.
       let catalogLoadError = null;
       try {
-        const [catalog, agents, saved] = await Promise.all([
+        catalogLoading = Promise.all([
           Api.getTools(), Api.getOrchestrationCatalog(), choiceRequest('GET'),
         ]);
+        const [catalog, agents, saved] = await catalogLoading;
         if (disposed) return;
         tools = catalog.tools || [];
         subagents = agents.subagents || [];
         choices = saved;
         catalogReady = true;
       } catch (err) { catalogLoadError = err; }
+      finally { catalogLoading = null; }
       if (disposed || (!embed && !dialog.open)) return;
       let setupOutcome = 'skipped';
       if (isFreshSession && !pendingSubagentCreation) {
@@ -2779,7 +2916,58 @@ export function createPromptStarter(container, { embed = false } = {}) {
     hasChanges() {
       return !isUntouched();
     },
+    /** Squad builder: whether the open draft changed since it was loaded or last handed back. */
+    draftChanged() {
+      return hasDraftChanges();
+    },
+    /** Squad builder: whether a draft is still on screen (here or in the pop-out window). */
+    isDraftOpen() {
+      return Boolean(draftTarget) && (embed || dialog.open);
+    },
+    isPoppedOut() {
+      return Boolean(popoutWindow && !popoutWindow.closed);
+    },
+    focus() {
+      if (popoutWindow && !popoutWindow.closed) { try { popoutWindow.focus(); } catch { /* window gone */ } }
+    },
+    /** Squad builder: pass any edits not yet handed back to the builder now. */
+    flush() {
+      return handBackDraft();
+    },
+    /**
+     * Squad builder: the inspector changed the agent's name, role or tools. Rewrite the draft's
+     * frontmatter to match and refresh the tool instructions; a tool this starter has not seen yet
+     * (one just made in the Tool Builder) reloads the tool catalog first.
+     */
+    async updateDraftMeta(meta) {
+      if (!draftTarget?.meta) return;
+      handBackDraft();  // edits made here first, so they are not mistaken for the inspector's
+      draftTarget.meta = { ...draftTarget.meta, ...meta };
+      const unknown = (draftTarget.meta.tools || []).filter(name => !tools.some(tool => tool.name === name));
+      if (unknown.length) {
+        try { tools = (await Api.getTools()).tools || tools; } catch { /* keep the catalog we have */ }
+        if (disposed || !draftTarget) return;
+      }
+      try {
+        renderEditor(withDraftFrontmatter(editorText(), draftTarget.meta));
+      } catch (err) {
+        showError(err);
+        return;
+      }
+      draftBaseline = draftSnapshot();  // the builder already has these values
+      variablesKey = '';
+      renderFields();
+      await refreshToolInstructions();
+    },
+    /** End a squad-builder draft; its last edits are passed back first. */
+    closeDraft() {
+      if (!draftTarget) return;
+      handBackDraft();
+      closeDraftSession();
+    },
     dispose() {
+      if (draftTarget) handBackDraft();
+      stopHandBack();
       disposed = true;
       if (popoutWindow) { try { popoutWindow.close(); } catch {} popoutWindow = null; }
       dialog.remove();

@@ -54,6 +54,20 @@ may contain agent output and code, and are stored locally until cleared.
 The REST endpoints under `/api/agent-memory/squad-scratchpads` list runs and
 read, add notes to, or delete an individual run. An active run cannot be deleted.
 
+### Live following (Lead runs)
+
+- **Entry versions:** each entry carries `seq`, the run's version when it was posted.
+  `GET /api/agent-memory/squad-scratchpads/{run_id}?after_version=N` returns only entries posted after
+  version `N`. Entries written before versions existed count as 0.
+- **Announcements:** while a run is active, every new entry is announced on the run's telemetry
+  stream as a `SCRATCHPAD_ENTRY` event, carrying the entry id, kind, author and version but never its
+  text. The viewer then fetches what is new. The hook is `SquadScratchpadService.add_listener`.
+- **Kinds:** Lead runs post four squad-only kinds: `context` (what a model call was given, as JSON),
+  `decision`, `task` and `result`.
+- **The view:** the dialog's **Context window** view groups the entries by model call. It follows a
+  running run live (**Live** badge, **Follow newest call**) and opens automatically when a Lead run
+  starts.
+
 ## Recalling memory
 
 `read_agent_scratchpad` is a paged recall, so repeated lookups in a long chat

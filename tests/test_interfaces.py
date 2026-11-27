@@ -1421,6 +1421,7 @@ class TestSquadFolderRoutes(unittest.TestCase):
             {
                 "/api/squads",
                 "/api/squads/{squad_id}",
+                "/api/squads/{squad_id}/draft",
                 "/api/squads/create",
                 "/api/squads/rename",
                 "/api/squads/delete",

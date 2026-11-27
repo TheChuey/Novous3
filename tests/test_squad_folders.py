@@ -127,6 +127,83 @@ def test_second_save_updates_agents_and_keeps_omitted_prompts(library):
     assert writer["description"] == "writes and edits the report"
 
 
+def test_agents_removed_in_a_save_move_to_the_trash(library):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    draft = make_draft(
+        lead={"agent_id": "desk-lead", "name": "Desk Lead", "prompt": "# Desk Lead\n\n## Role\nLead."},
+        members=[make_draft().members[0]],
+    )
+    draft.members[0].prompt = None
+
+    result = squad_architect.save_folder("research", draft)
+
+    moved = {entry["file"]: entry for entry in result["removed_files"]}
+    assert set(moved) == {"research-lead.md", "writer.yaml"}
+    assert all("trash" in entry and "kept" not in entry for entry in moved.values())
+    assert not (folder / "research-lead.md").exists() and not (folder / "writer.yaml").exists()
+    assert (folder / "researcher.yaml").is_file() and (folder / "desk-lead.md").is_file()
+    trashed = sorted(path.name for path in squad_manager.TRASH_ROOT.iterdir())
+    assert any(name.startswith("research-writer-") and name.endswith(".yaml") for name in trashed)
+    assert any(name.startswith("research-research-lead-") and name.endswith(".md") for name in trashed)
+    assert squad_registry.get_squad("research")["primary_agent"] == "desk-lead"
+
+
+def test_a_removed_agent_another_squad_uses_keeps_its_file(library):
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.create_squad("Other", "", "", ["writer"])
+    draft = make_draft(members=[make_draft().members[0]])
+    draft.members[0].prompt = None
+
+    result = squad_architect.save_folder("research", draft)
+
+    assert result["removed_files"] == [{"agent_id": "writer", "file": "writer.yaml", "kept": "squad 'other' still uses it"}]
+    assert (library / "squads" / "research" / "writer.yaml").is_file()
+
+
+def test_a_builder_draft_is_kept_until_the_squad_is_saved(library):
+    squad_manager.create_squad("Research")
+    assert squad_architect.folder_detail("research")["draft"] is None
+    version = squad_architect.folder_detail("research")["version"]
+    assert len(version) == 12
+
+    kept = squad_manager.write_draft("research", {"name": "Research", "members": [{"agent_id": "a"}]}, base=version)
+    detail = squad_architect.folder_detail("research")
+    assert detail["draft"]["data"]["members"] == [{"agent_id": "a"}]
+    assert detail["draft"]["base"] == version and detail["draft"]["saved_at"] == kept["saved_at"]
+    assert (library / "squads" / "research" / ".builder-draft.json").is_file()
+    assert squad_manager.list_squads()[0]["id"] == "research", "the draft file is not a squad or an agent"
+
+    result = squad_architect.save_folder("research", make_draft())
+    assert result["draft"] is None, "a successful save replaces the draft"
+    assert result["version"] != version
+    assert not (library / "squads" / "research" / ".builder-draft.json").exists()
+
+
+def test_builder_drafts_are_checked(library):
+    with pytest.raises(FileNotFoundError):
+        squad_manager.write_draft("missing", {})
+    squad_manager.create_squad("Research")
+    with pytest.raises(ValueError, match="JSON object"):
+        squad_manager.write_draft("research", ["not", "an", "object"])
+    with pytest.raises(ValueError, match="larger than 2 MB"):
+        squad_manager.write_draft("research", {"text": "x" * 2_100_000})
+    (library / "squads" / "research" / ".builder-draft.json").write_text("{broken", encoding="utf-8")
+    assert squad_manager.read_draft("research") is None, "an unreadable draft is ignored"
+    assert squad_manager.delete_draft("research") is True
+    assert squad_manager.delete_draft("research") is False
+
+
+def test_a_failed_save_keeps_the_draft(library, monkeypatch):
+    squad_manager.create_squad("Research")
+    squad_manager.write_draft("research", {"name": "Research"})
+    draft = make_draft()
+    draft.members[1].prompt = None  # a new agent without a prompt is refused
+    with pytest.raises(ValueError):
+        squad_architect.save_folder("research", draft)
+    assert squad_manager.read_draft("research")["data"] == {"name": "Research"}
+
+
 def test_failed_save_restores_every_file(library, monkeypatch):
     squad_architect.save_folder("research", make_draft())
     folder = library / "squads" / "research"
@@ -285,4 +362,13 @@ def test_squad_folder_api_round_trip(library):
     body["members"][0]["tools"] = ["call_subagent"]
     assert client.put("/api/squads/research", json=body).status_code == 400
     assert client.get("/api/squads/missing").status_code == 404
+
+    kept = client.put("/api/squads/research/draft", json={"data": {"name": "Unfinished"}, "base": "abc"})
+    assert kept.status_code == 200 and kept.json()["base"] == "abc"
+    assert client.get("/api/squads/research").json()["draft"]["data"] == {"name": "Unfinished"}
+    assert client.put("/api/squads/missing/draft", json={"data": {}}).status_code == 404
+    assert client.put("/api/squads/research/draft", json={"data": []}).status_code == 422
+    assert client.put("/api/squads/Bad%20Id/draft", json={"data": {}}).status_code == 400
+    assert client.delete("/api/squads/research/draft").json() == {"deleted": True}
+    assert client.get("/api/squads/research").json()["draft"] is None
     assert client.post("/api/squads/delete", json={"name": "research"}).status_code == 200

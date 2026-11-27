@@ -76,8 +76,10 @@ def api_list_squad_scratchpads():
 
 
 @router.get("/api/agent-memory/squad-scratchpads/{run_id}")
-def api_read_squad_scratchpad(run_id: str, kind: str = "", author: str = ""):
-    run = squad_scratchpad.get(run_id, kind=kind, author=author)
+def api_read_squad_scratchpad(run_id: str, kind: str = "", author: str = "", after_version: int | None = None):
+    """A run's entries, newest first; ``after_version`` returns only entries posted after that
+    run version, so a live viewer can fetch just what is new."""
+    run = squad_scratchpad.get(run_id, kind=kind, author=author, after_version=after_version)
     if run is None:
         raise HTTPException(status_code=404, detail="Squad scratchpad not found.")
     return run

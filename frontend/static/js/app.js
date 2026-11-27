@@ -4,7 +4,7 @@ import { renderChatView } from './chat.js';
 import { leavePromptCreationView, renderPromptCreationView } from './prompt_creation.js';
 import { renderCodeBuilderView } from './codebuilder/codebuilder.js';
 import { AppState, esc, refreshAgents, refreshSquads, updateHealthBadge } from './shell.js';
-import { renderWorkspaceView } from './views/workspace_view.js';
+import { leaveSquadFolders, renderWorkspaceView } from './views/workspace_view.js';
 import { renderFileManagerView } from './views/file_manager_view.js';
 import { renderKnowledgeView } from './views/knowledge_view.js';
 import { renderMcpServersView } from './views/mcp_servers_view.js';
@@ -43,6 +43,7 @@ export function switchTab(tab, payload = null) {
   tab = TAB_ALIASES[tab] || tab;
   if (!Object.prototype.hasOwnProperty.call(views, tab)) tab = 'squads';
   if (AppState.activeTab === 'squad-development' && !leaveSquadDevelopment()) return;
+  if (AppState.activeTab === 'dashboard' && !leaveSquadFolders()) return;
   if (AppState.activeTab === 'prompt-creation') leavePromptCreationView();
   if (tab !== 'runs') stopRunStream();
   AppState.activeTab = tab;

@@ -229,7 +229,8 @@ export function renderSquadsView(container, payload = null) {
       renderDetail();
       return;
     }
-    if (event.target.closest('[data-act="new"]')) openBuilder(null);
+    // New squads are built in Squad folders (lead, sub-agents with tools and the pipeline together).
+    if (event.target.closest('[data-act="new"]')) navigate('dashboard', { create: true });
   });
 
   load().catch(err => {

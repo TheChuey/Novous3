@@ -5,7 +5,30 @@ Open **Squad Development** in the application. The Chat Agent remains available 
 prompt-writing conversations.
 
 **Prompt Starter** opens a separate editor containing the starter definition.
-Its **Novous Generic Prompt** default includes the generated YAML frontmatter and prompt;
+Its template list has four built-in templates:
+- **Novous Generic Prompt** (an agent);
+- **Novous Sub-agent YAML**;
+- **Lead (Novous Generic Lead Prompt)**, from `lead_prompt.md`;
+- **Lead squad sub-agent**, from `lead_subagent_prompt.md`.
+
+The Lead template mentions the squad's agents through `[SQUAD AGENTS]` and never tells the Lead
+how to call them. While it is open, AI fill writes Lead-specific Responsibilities and Execution
+Instructions. `[SQUAD NAME]`, `[SQUAD OBJECTIVE]` and `[SQUAD AGENTS]` are seeds, so AI fill never
+generates them.
+
+The Squad folders builder opens the Prompt Starter in draft mode, in its pop-out window:
+- **Opening:** clicking an agent on the canvas loads that agent's prompt, with its name, role and tools
+  as frontmatter.
+- **Tools:** **+ Add tools** works for sub-agents, and the picker has a **New tool…** button that
+  opens the Tool Builder for that agent.
+- **Edits:** they go back to the builder by themselves, so nothing is created as files here.
+- **Saving:** **Save squad** saves the whole squad from the window. While the squad is incomplete,
+  the builder keeps the work as a draft.
+
+See `orchestration/LEAD_ORCHESTRATION.md`, sections 8, 12 and 13. Section 8 also covers the Squad
+notepad section that Novous adds for members with the squad notepad tools.
+
+The **Novous Generic Prompt** default includes the generated YAML frontmatter and prompt;
 the sub-agent editor edits its generated prompt body while creation writes the
 standard sub-agent YAML metadata and tools. **Add tools** opens the categorized,
 filterable multi-select tool chooser used by the Editor Prompt Library. Selected

@@ -10,6 +10,7 @@ import { esc, navigate } from './shell.js';
 import { loadMonaco } from './codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from './studio_paste_markdown.js';
 import { createPromptStarter } from './prompt_starter.js';
+import { openSquadScratchpad } from './squad_scratchpad.js';
 
 const MIN_FONT = 11, MAX_FONT = 22, DEFAULT_FONT = 14, FONT_STEP = 1;
 const STORAGE_KEY = 'sd-test-queries';
@@ -516,6 +517,9 @@ export function renderSquadDevelopment(container) {
       eventSource.addEventListener('telemetry', async msg => {
         if (!container.isConnected) { eventSource.close(); return; }
         const event = JSON.parse(msg.data);
+        if (event.event_type === 'RUN_STARTED' && event.data?.pattern === 'lead') {
+          openSquadScratchpad(started.trace_id, { view: 'context' });  // follow the Lead run live
+        }
         if (event.event_type !== 'RUN_COMPLETE') {
           runStatus.textContent = `${event.sender || ''}: ${event.event_type || ''}`.trim();
           return;

@@ -32,9 +32,11 @@ function emptyDraft() {
 
 /**
  * @param {HTMLElement} host
- * @param {{draftId?: string|null, onPromoted?: Function, onCancel: Function}} options
+ * @param {{draftId?: string|null, onPromoted?: Function, onCancel: Function, finishLabel?: string, onFinish?: Function|null}} options
+ *   `onFinish` (with `finishLabel`) replaces the last step's hub and attach buttons with one button,
+ *   for hosts that attach the promoted tool themselves (the squad builder).
  */
-export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, onCancel }) {
+export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, onCancel, finishLabel = '', onFinish = null }) {
   let id = draftId;
   let draft = emptyDraft();
   let step = 0;
@@ -84,6 +86,16 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
   function canAdvance() {
     if (step === 0) return draft.name.trim().length > 0;
     return true;
+  }
+
+  /** Enable Next and the later step tabs as soon as the step allows it, without re-rendering the form. */
+  function updateNavState() {
+    const allowed = canAdvance();
+    const next = host.querySelector('[data-act="next"]');
+    if (next) next.disabled = !allowed;
+    host.querySelectorAll('[data-step]').forEach(button => {
+      if (Number(button.dataset.step) > step) button.disabled = !allowed;
+    });
   }
 
   function assembledDescription() {
@@ -238,7 +250,11 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
       });
       return;
     }
-    body.innerHTML = promotedResult ? `
+    body.innerHTML = promotedResult && onFinish ? `
+      <div class="sq-msg sq-msg-ok">Promoted <strong>${esc(promotedResult.name)}</strong> to the tool library.</div>
+      <div class="sq-field-inline">
+        <button type="button" class="btn btn-primary" data-act="finish">${esc(finishLabel || 'Done')}</button>
+      </div>` : promotedResult ? `
       <div class="sq-msg sq-msg-ok">Promoted <strong>${esc(promotedResult.name)}</strong> to the tool library.</div>
       <div class="sq-field-inline">
         <button type="button" class="btn btn-primary" data-act="open-hub">Open Tool &amp; Library Hub</button>
@@ -283,7 +299,12 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
 
   host.addEventListener('input', event => {
     const field = event.target.dataset.field;
-    if (field) { draft[field] = event.target.value; scheduleAutosave(); return; }
+    if (field) {
+      draft[field] = event.target.value;
+      if (field === 'name') updateNavState();  // a name is what lets the wizard move on
+      scheduleAutosave();
+      return;
+    }
     const param = event.target.dataset.param;
     if (param) {
       const row = event.target.closest('[data-index]');
@@ -413,6 +434,7 @@ export function renderToolWizard(host, { draftId = null, onPromoted = () => {}, 
       return;
     }
     if (act === 'open-hub') { onCancel(); return; }
+    if (act === 'finish') { onFinish?.(promotedResult); return; }
     if (act === 'attach-tool') {
       try { localStorage.setItem('novous2.prompt-creation.attachTool', promotedResult.name); } catch { /* storage unavailable */ }
       onCancel();

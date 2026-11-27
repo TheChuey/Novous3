@@ -121,7 +121,7 @@ A Lead-driven pattern, `lead`, is specified in [LEAD_ORCHESTRATION.md](LEAD_ORCH
 - **Built:** `LeadPattern` runs them. Each cycle the lead returns schema-enforced JSON (Delegate or Finish); Novous checks it against the pipeline, runs the member and repeats. A plain-text consolidation turn then writes the answer.
 - **Statuses:** `success` (finished complete), `incomplete` (finished blocked, or a limit was reached), `error`, or `cancelled`.
 - **Limits and cancel:** each Lead decision is bounded by `lead_timeout_s` (120 s); a decision that times out counts as invalid. Each member turn is bounded by its node's `timeout_s` (300 s), capped by the run's `run_timeout_s`, and the task becomes `timed_out`. Cancel stops a member at its next model call.
-- **Not built:** the live scratchpad view.
+- **Creating and watching Lead squads:** build them in the **Squad folders** page (canvas, inspector, one-call save). When a Lead run starts, the squad scratchpad opens on its live **Context window**: what each model call was given, the Lead's decisions and each agent's result.
 - **Registry interaction:** registry updates and deletes of a folder-defined squad are refused (`DELETE /api/orchestration/squads/{id}` returns 409). Change those squads in Squad folders.
 
 Squads use one controlled workflow: the primary lead, ordered sub-agent steps, then lead synthesis.

@@ -374,6 +374,8 @@ class SquadArchitect:
             "dedicated_pipeline": squad_id == CODE_SQUAD_ID,
             "pipeline_errors": validate_pipeline(pipeline, lead, members) if (lead or members) else [],
             "nodes": nodes,
+            "version": squad_manager.definition_version(squad_id),
+            "draft": squad_manager.read_draft(squad_id),
         }
 
     def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
@@ -401,6 +403,7 @@ class SquadArchitect:
             raise ValueError("code-squad runs its own plan/build/test/fix pipeline and cannot be redefined here.")
         plan, pipeline = self._plan_folder_save(folder, draft)
         member_ids = [member.agent_id for member in draft.members]
+        removed = self._removed_agents(squad_id, {draft.lead.agent_id, *member_ids})
         created: list[Path] = []
         backups: dict[Path, bytes] = {}
         created_folder = not folder.exists()
@@ -439,7 +442,51 @@ class SquadArchitect:
             if created_folder and folder.is_dir() and not any(folder.iterdir()):
                 folder.rmdir()
             raise
-        return self.folder_detail(squad_id)
+        removed_files = self._trash_removed_agents(squad_id, folder, removed)
+        squad_manager.delete_draft(squad_id)  # the unsaved work is now the saved squad
+        return {**self.folder_detail(squad_id), "removed_files": removed_files}
+
+    @staticmethod
+    def _removed_agents(squad_id: str, kept: set[str]) -> list[str]:
+        """Agents the saved definition had (Lead or member) that this save leaves out."""
+        try:
+            previous = squad_manager.read_definition(squad_id) or {}
+        except ValueError:
+            return []
+        if not previous.get("pattern"):
+            return []
+        before = [previous.get("lead"), *(previous.get("members") or [])]
+        return [agent_id for agent_id in dict.fromkeys(before)
+                if isinstance(agent_id, str) and agent_id and agent_id not in kept]
+
+    def _trash_removed_agents(self, squad_id: str, folder: Path, removed: list[str]) -> list[dict[str, str]]:
+        """Runs after squad.json is saved. Files of removed agents in this squad's folder move to
+        library/.trash, except in built-in squads or while another squad still uses the agent."""
+        if not removed:
+            return []
+        builtin = squad_id in squad_manager.builtin_ids()
+        users: dict[str, str] = {}
+        for squad in squad_registry.list_squads():
+            if squad["squad_id"] != squad_id:
+                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+                    users.setdefault(agent_id, squad["squad_id"])
+        results = []
+        for agent_id in removed:
+            for path in (folder / f"{agent_id}.md", folder / f"{agent_id}.yaml"):
+                if not path.is_file():
+                    continue
+                entry = {"agent_id": agent_id, "file": path.name}
+                if builtin:
+                    entry["kept"] = "built-in squads keep their agent files"
+                elif agent_id in users:
+                    entry["kept"] = f"squad '{users[agent_id]}' still uses it"
+                else:
+                    try:
+                        entry["trash"] = squad_manager.trash_file(squad_id, path)
+                    except (OSError, ValueError) as exc:
+                        entry["kept"] = f"it could not be moved ({exc})"
+                results.append(entry)
+        return results
 
     def _plan_folder_save(self, folder: Path, draft: SquadFolderSave) -> tuple[list[tuple], dict[str, Any]]:
         """Check the whole draft before anything is written; every problem is reported at once."""

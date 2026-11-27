@@ -439,6 +439,12 @@ class SquadScratchpadService:
     def __init__(self):
         self._lock = threading.RLock()
         self._active: set[str] = set()
+        self._listeners: list = []
+
+    def add_listener(self, listener) -> None:
+        """Call ``listener(run_id, entry, version, active)`` after every post. Orchestration uses
+        this to announce new entries on a run's live stream; a failing listener is ignored."""
+        self._listeners.append(listener)
 
     def _read(self) -> dict[str, Any]:
         if not self.PATH.is_file():
@@ -481,9 +487,18 @@ class SquadScratchpadService:
             runs = self._read()
             if run_id not in runs:
                 raise KeyError(run_id)
+            version = runs[run_id].get("version", 0) + 1
+            # The run version at posting: lets a live viewer fetch only newer entries.
+            entry["seq"] = version
             runs[run_id]["entries"] = (runs[run_id]["entries"] + [entry])[-self.MAX_ENTRIES:]
-            runs[run_id]["version"] = runs[run_id].get("version", 0) + 1
+            runs[run_id]["version"] = version
             self._write(runs)
+            active = run_id in self._active
+        for listener in list(self._listeners):
+            try:
+                listener(run_id, entry, version, active)
+            except Exception:
+                pass
         return entry
 
     def finish(self, run_id: str, status: str) -> None:
@@ -496,7 +511,10 @@ class SquadScratchpadService:
             self._write(runs)
             self._active.discard(run_id)
 
-    def get(self, run_id: str, kind: str = "", author: str = "") -> dict[str, Any] | None:
+    def get(self, run_id: str, kind: str = "", author: str = "",
+            after_version: int | None = None) -> dict[str, Any] | None:
+        """A run with its entries, newest first. ``after_version`` keeps only entries posted after
+        that run version (entries written before entries carried a version count as 0)."""
         with self._lock:
             run = self._read().get(run_id)
             active = run_id in self._active
@@ -507,7 +525,8 @@ class SquadScratchpadService:
             **run, "status": "interrupted" if run["status"] == "running" and not active else run["status"],
             "total": len(entries),
             "entries": [entry for entry in reversed(entries)
-                        if (not kind or entry["kind"] == kind) and (not author or entry["author"] == author)],
+                        if (not kind or entry["kind"] == kind) and (not author or entry["author"] == author)
+                        and (after_version is None or entry.get("seq", 0) > after_version)],
         }
 
     def list_runs(self) -> list[dict[str, Any]]:

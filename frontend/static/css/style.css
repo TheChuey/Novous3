@@ -1393,7 +1393,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .reader-dialog .codebuilder-scratchpad-entry-meta { color: var(--sp-muted); }
 .reader-dialog .scratchpad-section h3 {
   color: var(--text-main);
-  font-size: 0.98rem;
+  font-size: 1.09em;  /* follows A-/A+ */
   padding-bottom: 0.35rem;
   margin-bottom: 0.6rem;
   border-bottom: 1px solid var(--sp-line);
@@ -1439,7 +1439,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
 .reader-dialog .badge { font-weight: 700; }
 
 /* Entry headers: a readable kind chip instead of a bare outlined word. */
-.reader-dialog .codebuilder-scratchpad-entry { border-left-width: 4px; font-size: 0.85rem; }
+.reader-dialog .codebuilder-scratchpad-entry { border-left-width: 4px; font-size: 0.9444em; }  /* 0.85rem at the default size; follows A-/A+ */
 .reader-dialog .codebuilder-scratchpad-entry-meta { font-size: 0.8em; margin-bottom: 0.25rem; }
 .reader-dialog .codebuilder-scratchpad-entry-title { margin: 0.2rem 0 0.35rem; font-size: 0.95em; color: var(--sp-text); }
 .reader-dialog .codebuilder-scratchpad-kind {

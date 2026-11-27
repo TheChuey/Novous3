@@ -621,6 +621,26 @@ export const Api = {
   async deleteSquad(name) {
     return send('POST', '/api/squads/delete', { name });
   },
+  // A squad folder (library/squads/<id>/) for the builder, and its one-call save.
+  async getSquadFolder(squadId) {
+    return get(`/api/squads/${encodeURIComponent(squadId)}`);
+  },
+  async saveSquadFolder(squadId, body) {
+    return send('PUT', `/api/squads/${encodeURIComponent(squadId)}`, body);
+  },
+  // The builder's unsaved work for a squad, restored when the squad is opened again. `keepalive`
+  // lets the last save finish while the page is being left.
+  async saveSquadDraft(squadId, data, base = '', { keepalive = false } = {}) {
+    const body = JSON.stringify({ data, base });
+    return fetch(`/api/squads/${encodeURIComponent(squadId)}/draft`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      keepalive: keepalive && body.length < 60_000,  // browsers refuse larger keepalive bodies
+      body,
+    }).then(jsonOrThrow);
+  },
+  async deleteSquadDraft(squadId) {
+    return send('DELETE', `/api/squads/${encodeURIComponent(squadId)}/draft`);
+  },
 
   // --- Testing & Prompt Builder ---
 

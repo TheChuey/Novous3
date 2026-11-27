@@ -93,6 +93,7 @@ def starter_defaults():
     return {
         "agent": invoke(agent_management.render_prompt_starter_definition),
         "subagent": invoke(squad_registry.default_subagent_template),
+        **invoke(agent_design.lead_templates),  # "lead" and "lead_subagent"
     }
 
 

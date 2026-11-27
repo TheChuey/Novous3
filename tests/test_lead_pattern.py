@@ -33,15 +33,16 @@ def library(tmp_path, monkeypatch):
     return library
 
 
-def save_squad(pipeline: dict | None = None) -> None:
+def save_squad(pipeline: dict | None = None, tools: dict | None = None) -> None:
+    tools = {"researcher": ["read_file"], "writer": [], **(tools or {})}
     squad_architect.save_folder("research", SquadFolderSave(
         name="Research", objective="Answer research questions.",
         lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
         members=[
             {"agent_id": "researcher", "name": "Researcher", "description": "gathers sources",
-             "tools": ["read_file"], "prompt": "# Researcher\n\n## Role\nFind sources."},
+             "tools": tools["researcher"], "prompt": "# Researcher\n\n## Role\nFind sources."},
             {"agent_id": "writer", "name": "Writer", "description": "writes the report",
-             "prompt": "# Writer\n\n## Role\nWrite the report."},
+             "tools": tools["writer"], "prompt": "# Writer\n\n## Role\nWrite the report."},
         ],
         pipeline=PipelineDraft(**pipeline) if pipeline else None,
     ))
@@ -200,6 +201,30 @@ def test_every_step_is_recorded_in_the_squad_scratchpad(library, lead, members):
     assert member["task_id"] == "T1" and member["segments"]["tools"] is None
     assert "## Squad run constraint" in member["system_prompt"]
     assert [row["name"] for row in member["sections"]][:2] == ["Squad objective:", "Your task (T1, assigned by the Lead):"]
+
+
+def test_squad_notepad_tools_come_with_their_entries_and_no_prompt_text(library, lead, members):
+    save_squad(tools={"researcher": ["read_squad_scratchpad"],
+                      "writer": ["read_squad_scratchpad", "write_squad_scratchpad"]})
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    researcher_prompt, writer_prompt = (prompt for _, prompt in members.calls)
+
+    assert "Squad notepad:\nNovous saves your reply for the Lead; you do not need to write it." in researcher_prompt
+    assert "Nothing is in the squad notepad for you to read yet." in researcher_prompt
+    assert "write_squad_scratchpad" not in researcher_prompt
+    assert '- agent "researcher", title "T1 result (done)"' in writer_prompt
+    assert 'use write_squad_scratchpad with agent "writer".' in writer_prompt
+    assert writer_prompt.index("Squad notepad:") < writer_prompt.index("Instructions:")
+    member = json.loads(entries(trace_id, "context")[3]["content"])
+    assert "Squad notepad:" in [row["name"] for row in member["sections"]], "the Context window shows it"
+
+
+def test_members_without_notepad_tools_get_no_notepad_section(library, lead, members):
+    save_squad()
+    lead([delegate("researcher", "Find sources"), finish("blocked"), FINAL])
+    run()
+    assert all("Squad notepad" not in prompt for _, prompt in members.calls)
 
 
 def test_telemetry_carries_ids_and_counts_but_no_text(library, lead, members):

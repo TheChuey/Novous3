@@ -142,6 +142,9 @@ _EVENT_DATA_KEYS = {
     "TASK_STATUS": {"task_id", "agent_id", "status", "cycle"},
     # One per model call of a Lead run (each member tool round, each Lead call): the live gauge.
     "CONTEXT_USAGE": {"agent_id", "task_id", "round", "estimated_tokens", "num_ctx", "percent"},
+    # A new squad scratchpad entry during a run: the live viewer fetches it by version. The
+    # entry's text stays in the local scratchpad and never crosses the stream.
+    "SCRATCHPAD_ENTRY": {"entry_id", "kind", "author", "version"},
 }
 _EVENT_TYPES = frozenset(_EVENT_DATA_KEYS)
 # Streamed token chunks are delivered to live listeners only; AGENT_DONE carries
@@ -161,7 +164,7 @@ _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
     "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
-    "cycle", "round", "estimated_tokens",
+    "cycle", "round", "estimated_tokens", "version",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
@@ -261,8 +264,10 @@ class TelemetryBus:
             return value if value in _ERROR_KINDS else ""
         if key == "flags":
             return ",".join(_safe_identifier(flag) for flag in value[:12]) if isinstance(value, list) else ""
-        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step", "task_id"}:
+        if key in {"tool_name", "subagent_id", "squad_id", "agent_id", "step", "task_id", "entry_id", "author"}:
             return _safe_identifier(value)
+        if key == "kind":
+            return value if value in squad_scratchpad.KINDS else "unknown"
         if key == "action":
             return value if value in {"delegate", "finish"} else "unknown"
         if key == "percent":
@@ -2824,8 +2829,39 @@ class LeadPattern(BasePattern):
         if previous:
             sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
                              _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
+        notepad = LeadPattern.notepad_section(state, task)
+        if notepad:
+            sections.append(("Squad notepad:", notepad))
         sections.append(("Instructions:", "Work only on this task. Reply with your result; Novous saves it for the Lead."))
         return sections
+
+    NOTEPAD_MAX_ENTRIES = 12
+
+    @staticmethod
+    def notepad_section(state: _LeadState, task: dict[str, Any]) -> str:
+        """For a member given the squad notepad tools: the exact agent and title of each entry it can
+        read, and that its reply is saved without it, so its prompt never has to explain either.
+        Empty for a member with neither tool."""
+        tools = set(state.tools.get(task["agent"]) or [])
+        can_read, can_write = "read_squad_scratchpad" in tools, "write_squad_scratchpad" in tools
+        if not (can_read or can_write):
+            return ""
+        lines = ["Novous saves your reply for the Lead; you do not need to write it."]
+        if can_read:
+            members = set(state.members)
+            entries = (squad_scratchpad.get(state.run.trace_id) or {}).get("entries", [])  # newest first
+            readable = [entry for entry in entries
+                        if entry.get("author") in members and entry.get("kind") in ("result", "note")]
+            if readable:
+                lines.append("Entries you can read with read_squad_scratchpad (pass exactly this agent and title):")
+                lines.extend(f"- agent {json.dumps(entry['author'])}, title {json.dumps(entry['title'])}"
+                             for entry in reversed(readable[:LeadPattern.NOTEPAD_MAX_ENTRIES]))
+            else:
+                lines.append("Nothing is in the squad notepad for you to read yet.")
+        if can_write:
+            lines.append(f"To leave extra notes that later steps can read, use write_squad_scratchpad "
+                         f"with agent {json.dumps(task['agent'])}.")
+        return "\n".join(lines)
 
     @staticmethod
     def _task_event(state: _LeadState, task: dict[str, Any]) -> None:
@@ -3618,3 +3654,15 @@ rag_retriever = RagRetriever()
 code_squad_pipeline = CodeSquadPipeline()
 pipeline_registry = PipelineRegistry()
 run_service = OrchestrationRunService()
+
+
+def _announce_scratchpad_entry(run_id: str, entry: dict[str, Any], version: int, active: bool) -> None:
+    """SCRATCHPAD_ENTRY on the run's stream for each entry posted while the run is active."""
+    if active and telemetry_bus.has_trace(run_id):
+        telemetry_bus.log_event(run_id, "SCRATCHPAD_ENTRY", entry.get("author") or "orchestrator", "scratchpad", {
+            "entry_id": entry.get("id"), "kind": entry.get("kind"), "author": entry.get("author"),
+            "version": version,
+        })
+
+
+squad_scratchpad.add_listener(_announce_scratchpad_entry)
