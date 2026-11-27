@@ -1,16 +1,15 @@
 # Lead-driven squad orchestration
 
-**Status:** specification, agreed 2026-11-26. **Phases 1 and 2 of
+**Status:** specification, agreed 2026-11-26. **Phases 1 to 3 of
 [section 17](#17-implementation-order) are built:**
 
 - squad folders in `library/squads/`, `squad.json`, the one-call save with rollback, trash-based
   delete and migration;
-- the `LeadPattern` decision loop, so `lead` squads run.
+- the `LeadPattern` decision loop, so `lead` squads run;
+- the per-call timeouts, cancel at round boundaries, and the `CONTEXT_USAGE` events.
 
 **Not built yet:**
 
-- the per-call timeouts (`lead_timeout_s`, member `timeout_s`), the mid-turn stop and
-  `CONTEXT_USAGE` (phase 3);
 - the live scratchpad view (phases 4 and 5);
 - the Prompt Starter templates and the squad-folder builder UI (phases 6 and 7).
 
@@ -27,7 +26,7 @@ UI pieces the pattern needs:
 
 ## 1. What changes
 
-Today `SequentialPattern.run_members` ([logic_orchestration.py:1990](logic_orchestration.py#L1990))
+Today `SequentialPattern.run_members` ([logic_orchestration.py:2138](logic_orchestration.py#L2138))
 runs the members in a fixed order. `BasePattern._synthesize` then runs the lead once to write the
 answer, so the lead never makes a decision. In the `lead` pattern the work is split like this:
 
@@ -92,7 +91,7 @@ library/squads/research/
 ```
 
 Runs already load prompts from this folder first, through `squad_library_folder`
-([logic_orchestration.py:2595](logic_orchestration.py#L2595)) under the "nearest copy wins" rule.
+([logic_orchestration.py:3408](logic_orchestration.py#L3408)) under the "nearest copy wins" rule.
 
 ```json
 {
@@ -168,7 +167,7 @@ Runs already load prompts from this folder first, through `squad_library_folder`
   Lead's role and the squad's agents in plain language. **It does not describe the JSON format.**
 - **Novous appends a runtime block** to the system prompt for each call, the same way
   `run_agent_turn` already appends its "Squad run constraint"
-  ([logic_orchestration.py:1603](logic_orchestration.py#L1603)). The format instructions therefore
+  ([logic_orchestration.py:1749](logic_orchestration.py#L1749)). The format instructions therefore
   always match the schema Novous enforces.
 
 **Decision protocol**, appended to every decision turn:
@@ -253,7 +252,7 @@ Cycle 3 of 8 · 4 min of 30 min
 ## 6. Lead decision format
 
 Novous passes this JSON schema in Ollama's `format` parameter. `serialized_ollama_chat` passes kwargs
-straight through ([../core_engine/logic_core_engine.py:57](../core_engine/logic_core_engine.py#L57)),
+straight through ([../core_engine/logic_core_engine.py:72](../core_engine/logic_core_engine.py#L72)),
 and the installed `ollama` client (0.6.2) accepts a schema. `requirements.txt` should require
 `ollama>=0.4`. **The schema is rebuilt every cycle**, so the `agent` enum lists only the allowed next
 agents:
@@ -335,10 +334,10 @@ agents:
 
 | # | Control | Rule | Builds on |
 | --- | --- | --- | --- |
-| 1 | Inject scratchpad into the Lead context | Build the [section 5](#5-cycle-context) message from the run's squad scratchpad every cycle | `squad_scratchpad.get` ([../scratchpadMemory/logic_scratchpadMemory.py:497](../scratchpadMemory/logic_scratchpadMemory.py#L497)) |
+| 1 | Inject scratchpad into the Lead context | Build the [section 5](#5-cycle-context) message from the run's squad scratchpad every cycle | `squad_scratchpad.get` ([../scratchpadMemory/logic_scratchpadMemory.py:499](../scratchpadMemory/logic_scratchpadMemory.py#L499)) |
 | 2 | Save Lead updates and agent results | Novous posts every entry itself ([section 11](#11-squad-scratchpad-entries)). The member's reply is the authoritative result, so members no longer need to write their own. Entries they do write are kept as extra notes | `squad_scratchpad.post` |
 | 3 | Start sub-agents | Build the member prompt ([section 8](#8-member-prompt)) and run one turn. Programmatic nodes dispatch through `PROGRAMMATIC_SQUAD_STEPS` | `subagent_runner.run_agent_turn`, which already strips `call_subagent` in squad runs |
-| 4 | Stop / end sub-agents | Turns are bounded by `max_tool_rounds` (default 6). A per-node `timeout_s` is checked cooperatively between tool rounds, through a new `should_stop` hook in `Agent.think`. Cancel (`POST /runs/{trace_id}/cancel`) is extended to Lead runs. A thread cannot be killed mid-call, so the hook stops at the next round boundary. The task is marked `timed_out` or `cancelled` | `Agent.think` ([../core_engine/logic_core_engine.py:1238](../core_engine/logic_core_engine.py#L1238)) |
+| 4 | Stop / end sub-agents | Turns are bounded by `max_tool_rounds` (default 6). Each member turn gets a deadline: the node's `timeout_s`, capped by the run deadline. `Agent.think` checks `should_stop` (cancel) and the deadline before every model call, and passes the remaining time to that call as a `timeout`, so one slow call cannot outlast it. Cancel (`POST /runs/{trace_id}/cancel`) works for Lead runs. The task is marked `timed_out` or `cancelled` (`AgentTurnStopped`), and any partial reply is kept as a `note` | `Agent._guarded_chat` and `serialized_ollama_chat(timeout=...)` in [../core_engine/logic_core_engine.py](../core_engine/logic_core_engine.py) |
 | 5 | Track task status | Task ledger ([section 7.3](#73-task-ledger)) | Saved in the run result |
 | 6 | Validate Lead decisions | [Section 7.1](#71-decision-validation) | — |
 | 7 | Repeat the Lead cycle | After every task, whatever its status, refresh the context and run the next decision | — |
@@ -378,8 +377,8 @@ invalid, the run ends with status `error` and reason `lead_invalid_decisions`.
 | `max_cycles` | 8 | `pipeline.limits` | Forced consolidation, reason `limit_reached` |
 | `max_calls` per node | 3 | node | Agent drops out of the allowed moves |
 | `max_invalid_retries` per cycle | 2 | `pipeline.limits` | Run ends `error` |
-| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle. *Enforced from phase 3* |
-| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision. *Enforced from phase 3* |
+| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle |
+| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision; recorded as `C# decision rejected` with `{"timed_out": true}` |
 | Run timeout | 1,800 s | `pipeline.limits` (`run_timeout_s`) | Forced consolidation, reason `limit_reached` |
 | Context caps | [Section 5](#5-cycle-context) | — | Text truncated, with a `[truncated]` marker |
 
@@ -438,6 +437,9 @@ After a Finish decision, or a forced finish when a limit is reached, Novous runs
 The reply is the run's `final_answer`. It is also posted as a `summary` entry titled
 `Final answer`.
 
+The consolidation call may use whatever is left of the run timeout, and at least 120 s. If it still
+times out, the final answer says so and lists the recorded results, and the run ends `incomplete`.
+
 ## 10. Run lifecycle and statuses
 
 1. `squad_scratchpad.begin`, then the `RUN_STARTED` event, with `pattern: "lead"`.
@@ -478,7 +480,7 @@ The coding scratchpad kinds are unchanged.
 Entries stay immutable. For Lead calls, the measured prompt tokens arrive in the `decision` entry
 that follows the call (`measured_prompt_tokens`), and the viewer merges them with the call's
 `context` entry. For members, measured usage arrives through the `AGENT_USAGE` telemetry event, which
-fills the agent meters, and later through `CONTEXT_USAGE` (phase 3).
+fills the agent meters, and through `CONTEXT_USAGE` after each tool round.
 
 ## 12. Prompt templates
 
@@ -685,7 +687,7 @@ limit. Anything longer is truncated and flagged.
 
 ## 15. Telemetry
 
-New event types are added to `_EVENT_DATA_KEYS` ([logic_orchestration.py:116](logic_orchestration.py#L116)).
+New event types are added to `_EVENT_DATA_KEYS` ([logic_orchestration.py:117](logic_orchestration.py#L117)).
 **They carry ids and counts only, never prompt, task or result text**, matching the existing policy
 for generic squads.
 
@@ -733,8 +735,18 @@ field of `RUN_STARTED` also accepts `lead`.
    `requirements.txt` now requires `ollama>=0.4`. One real decision call against
    `qwen2.5-coder:14b` returned a schema-valid decision. Tests are in
    [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
-3. **`Agent.think`:** a `should_stop` hook and per-round `CONTEXT_USAGE`; extend run cancel to Lead
-   runs.
+3. **Turn limits (built).** It covers:
+   - `Agent.should_stop` / `deadline` / `on_round`, checked in `Agent._guarded_chat` before every
+     model call;
+   - `serialized_ollama_chat(timeout=...)`, which bounds the wait for the shared inference lock
+     plus the request, and raises `TimeoutError`;
+   - `run_agent_turn` passing the hooks through;
+   - `lead_timeout_s` on decisions, member `timeout_s` capped by the run deadline, and a
+     consolidation timeout;
+   - `CONTEXT_USAGE` after every Lead call and member round.
+
+   Tests are in [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
+   [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py).
 4. **Telemetry and scratchpad:** the allow-list, the `after_version` query, and the new kinds.
 5. **The live Context window view,** plus auto-open from the builder, Squad Development and Runs.
 6. **Prompt Starter:** the `lead` / `lead_subagent` defaults, the Lead chain-fill instructions, and

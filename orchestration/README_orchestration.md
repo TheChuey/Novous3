@@ -120,7 +120,8 @@ A Lead-driven pattern, `lead`, is specified in [LEAD_ORCHESTRATION.md](LEAD_ORCH
 - **Built:** Lead squads are defined by `library/squads/<id>/squad.json` and saved through `PUT /api/squads/{id}`.
 - **Built:** `LeadPattern` runs them. Each cycle the lead returns schema-enforced JSON (Delegate or Finish); Novous checks it against the pipeline, runs the member and repeats. A plain-text consolidation turn then writes the answer.
 - **Statuses:** `success` (finished complete), `incomplete` (finished blocked, or a limit was reached), `error`, or `cancelled`.
-- **Not built:** per-call timeouts and the live scratchpad view.
+- **Limits and cancel:** each Lead decision is bounded by `lead_timeout_s` (120 s); a decision that times out counts as invalid. Each member turn is bounded by its node's `timeout_s` (300 s), capped by the run's `run_timeout_s`, and the task becomes `timed_out`. Cancel stops a member at its next model call.
+- **Not built:** the live scratchpad view.
 - **Registry interaction:** registry updates and deletes of a folder-defined squad are refused (`DELETE /api/orchestration/squads/{id}` returns 409). Change those squads in Squad folders.
 
 Squads use one controlled workflow: the primary lead, ordered sub-agent steps, then lead synthesis.
@@ -214,7 +215,7 @@ The response contains a `trace_id` for the live SSE stream. The asynchronous end
 | POST | `/run/start` | Asynchronous run; returns a `trace_id` |
 | GET | `/stream/{trace_id}` | SSE telemetry; resumes from `Last-Event-ID` or `?after=<sequence>` |
 | GET | `/runs/{trace_id}` | Completed run result |
-| POST | `/runs/{trace_id}/cancel` | Stop a running CodeBuilder workflow |
+| POST | `/runs/{trace_id}/cancel` | Stop a running CodeBuilder workflow or Lead run |
 | GET | `/runs/{trace_id}/scratchpad` | Scratchpad snapshot captured for the run |
 | GET | `/runs/{trace_id}/editor-preview` | The run's editor preview |
 | GET | `/runs/{trace_id}/editor-execution` | The run's execution result and diagnostics |

@@ -54,17 +54,52 @@ SCRATCHPAD_WRITE_TOOLS = ("write_coding_scratchpad", "write_chat_scratchpad", "w
 SCRATCHPAD_TOOLS = frozenset(SCRATCHPAD_READ_TOOLS + SCRATCHPAD_WRITE_TOOLS)
 
 
+def _is_timeout(exc: BaseException) -> bool:
+    try:
+        import httpx
+
+        if isinstance(exc, httpx.TimeoutException):
+            return True
+    except ImportError:
+        pass
+    return isinstance(exc, TimeoutError)
+
+
+def _seconds(value: float) -> str:
+    return f"{value:.0f}" if value >= 10 else f"{value:.1f}"
+
+
 def serialized_ollama_chat(**kwargs):
-    """Serialize local model inference while allowing a stream to hold the lock until it ends."""
+    """Serialize local model inference while allowing a stream to hold the lock until it ends.
+
+    An optional ``timeout`` (seconds) bounds a non-streamed call: the wait for the shared
+    inference lock plus the request itself. Running out raises ``TimeoutError``. For a stream it
+    bounds the wait for each chunk. Without ``timeout`` the call waits as long as it takes."""
     client = importlib.import_module("ollama")
+    timeout = kwargs.pop("timeout", None)
     if kwargs.get("stream"):
+        chat = client.chat if timeout is None else client.Client(timeout=timeout).chat
+
         def stream():
             with MODEL_INFERENCE_LOCK:
-                yield from client.chat(**kwargs)
+                yield from chat(**kwargs)
 
         return stream()
-    with MODEL_INFERENCE_LOCK:
-        return client.chat(**kwargs)
+    if timeout is None:
+        with MODEL_INFERENCE_LOCK:
+            return client.chat(**kwargs)
+    started = time.monotonic()
+    if not MODEL_INFERENCE_LOCK.acquire(timeout=max(0.0, float(timeout))):
+        raise TimeoutError(f"Waited {_seconds(timeout)} s for the model while another request was running.")
+    try:
+        remaining = max(1.0, float(timeout) - (time.monotonic() - started))
+        return client.Client(timeout=remaining).chat(**kwargs)
+    except Exception as exc:
+        if _is_timeout(exc):
+            raise TimeoutError(f"The model did not answer within {_seconds(timeout)} s.") from exc
+        raise
+    finally:
+        MODEL_INFERENCE_LOCK.release()
 
 
 def serialized_ollama_embed(**kwargs):
@@ -881,6 +916,16 @@ class AgentLibrary:
 
 # --- Runtime -----------------------------------------------------------------------
 
+class AgentTurnStopped(Exception):
+    """A squad run stopped an agent turn at a round boundary. ``reason`` is 'cancelled' or
+    'timed_out'; ``partial`` is the agent's last reply text so far, if any."""
+
+    def __init__(self, reason: str, message: str, partial: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.partial = partial
+
+
 class Agent:
     MAX_TOOL_ROUNDS = 6
     MAX_TOOL_STATS = 20
@@ -911,6 +956,44 @@ class Agent:
         self.llm_calls = 0
         self.failures: dict[str, int] = {}
         self.recent_failures: List[dict] = []
+        # Set by squad runs (all off for chat): a stop check before each model call (cancel), a
+        # time.monotonic() deadline for the whole turn (timeouts), and a callback after each
+        # model call with that round's context use (the live gauge).
+        self.should_stop: Callable[[], bool] | None = None
+        self.deadline: float | None = None
+        self.on_round: Callable[[dict], None] | None = None
+
+    def _partial_reply(self) -> str:
+        return next((str(m.get("content") or "") for m in reversed(self.messages)
+                     if m.get("role") == "assistant" and m.get("content")), "")
+
+    def _guarded_chat(self, round_index: int, estimate: int, **kwargs):
+        """One model request from think(): honours should_stop and the deadline, records usage
+        and reports the round. Stopping raises AgentTurnStopped."""
+        if self.should_stop is not None and self.should_stop():
+            raise AgentTurnStopped("cancelled", "The run was cancelled.", self._partial_reply())
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise AgentTurnStopped("timed_out", "The agent ran out of time.", self._partial_reply())
+            kwargs["timeout"] = remaining
+        try:
+            res = serialized_ollama_chat(**kwargs)
+        except TimeoutError as exc:
+            raise AgentTurnStopped("timed_out", str(exc), self._partial_reply()) from exc
+        self._record_usage(res, estimate)
+        if self.on_round is not None:
+            measured = context_window.read_field(res, "prompt_eval_count")
+            try:
+                self.on_round({
+                    "round": round_index,
+                    "estimated_tokens": int(measured) if measured else round(estimate * self.calibration),
+                    "measured": bool(measured),
+                    "num_ctx": self.num_ctx,
+                })
+            except Exception:
+                pass  # a reporting failure must never break the agent's turn
+        return res
 
     def run_stats(self) -> dict[str, Any]:
         """What a run reports for this agent: window use, tool calls and failures, and a level."""
@@ -1243,23 +1326,23 @@ class Agent:
 
         if self.profile.mode == "chat" or not self.tools:
             estimate = context_window.estimate_request(self.messages, "")
-            res = serialized_ollama_chat(
-                model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
+            res = self._guarded_chat(
+                1, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
             )
-            self._record_usage(res, estimate)
             reply = self._format_rag_presenter_reply(res["message"]["content"])
             self.messages.append({"role": "assistant", "content": reply})
             return reply
 
-        for _ in range(self.max_tool_rounds):
+        for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
-            res = serialized_ollama_chat(
+            res = self._guarded_chat(
+                round_index,
+                estimate,
                 model=self.model,
                 messages=self.messages,
                 tools=[self._ollama_schema(t) for t in self.tools.values()],
                 options={"num_ctx": self.num_ctx}
             )
-            self._record_usage(res, estimate)
             msg = res["message"]
             self.messages.append(msg)
 

@@ -33,6 +33,7 @@ from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
     Agent,
+    AgentTurnStopped,
     agent_library,
     apply_model_limits,
     reset_current_session_id,
@@ -139,6 +140,8 @@ _EVENT_DATA_KEYS = {
     # Lead-driven squads: ids and counts only, never the assessment, task or result text.
     "LEAD_DECISION": {"cycle", "action", "agent_id", "status"},
     "TASK_STATUS": {"task_id", "agent_id", "status", "cycle"},
+    # One per model call of a Lead run (each member tool round, each Lead call): the live gauge.
+    "CONTEXT_USAGE": {"agent_id", "task_id", "round", "estimated_tokens", "num_ctx", "percent"},
 }
 _EVENT_TYPES = frozenset(_EVENT_DATA_KEYS)
 # Streamed token chunks are delivered to live listeners only; AGENT_DONE carries
@@ -158,7 +161,7 @@ _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
     "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
-    "cycle",
+    "cycle", "round", "estimated_tokens",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
@@ -262,6 +265,11 @@ class TelemetryBus:
             return _safe_identifier(value)
         if key == "action":
             return value if value in {"delegate", "finish"} else "unknown"
+        if key == "percent":
+            try:
+                return round(min(1000.0, max(0.0, float(value))), 1)
+            except (TypeError, ValueError):
+                return 0.0
         if key == "path":
             path = _bounded_text(value, 512).replace("\\", "/")
             parts = path.split("/")
@@ -1715,7 +1723,14 @@ class SubAgentRunner:
         prompt_input: str,
         parameters: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        deadline: float | None = None,
+        on_round: Callable[[dict], None] | None = None,
     ) -> str:
+        """One agent turn. Lead runs pass ``should_stop`` (cancel), ``deadline`` (a time.monotonic()
+        limit for the turn) and ``on_round`` (context use after each model call); a stopped turn
+        raises AgentTurnStopped."""
         if trace_id is None:
             # A sub-agent called from a running turn belongs to that run's trace.
             inherited = telemetry_bus.current_context()
@@ -1738,8 +1753,14 @@ class SubAgentRunner:
                 apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
             else:
                 agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
+            agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
             try:
                 reply = str(agent_instance.think(prompt_input))
+            except AgentTurnStopped:
+                self._emit_usage(trace_id, agent_id, agent_instance)
+                if auto_started and trace_id:
+                    squad_scratchpad.finish(trace_id, "cancelled")
+                raise
             except Exception as exc:
                 agent_instance.note_failure("model_error", "", str(exc))
                 self._emit_usage(trace_id, agent_id, agent_instance)
@@ -2248,6 +2269,10 @@ class LeadDecisionsExhausted(RuntimeError):
     """The Lead kept returning invalid decisions (run reason ``lead_invalid_decisions``)."""
 
 
+class LeadRunCancelled(Exception):
+    """The user cancelled a Lead run; raised at the next step boundary."""
+
+
 def _lead_cap(text: Any, limit: int) -> str:
     value = str(text or "")
     return value if len(value) <= limit else value[:limit].rstrip() + " [truncated]"
@@ -2280,6 +2305,8 @@ class _LeadState:
         self.cycle = 0
         self.outcome = ""
         self.started = time.monotonic()
+        self.deadline = self.started + float(self.limits["run_timeout_s"])
+        self.final_failed = False  # consolidation did not produce the Lead's answer
         self.previous_sections: dict[str, str] = {}
 
         meta, body = subagent_runner.load_agent(self.lead)
@@ -2394,27 +2421,34 @@ class LeadPattern(BasePattern):
 
     def _run_cycles(self, state: _LeadState) -> tuple[str, str]:
         limits = state.limits
-        while True:
-            if codebuilder_run_state.is_cancelled(state.run.trace_id):
-                return self._cancelled(state)
-            reason = (
-                "max_cycles" if state.cycle >= limits["max_cycles"]
-                else "run_timeout_s" if state.elapsed() >= limits["run_timeout_s"] else ""
-            )
-            if reason:
-                state.outcome = "limit_reached"
-                state.run.add_step("orchestrator", "LIMIT_REACHED", "SUCCESS", f"Limit {reason} reached; consolidating.")
-                break
-            state.cycle += 1
-            decision = self._decide(state)
-            if decision["action"] == "finish":
-                state.outcome = decision["outcome"]
-                break
-            self._delegate(state, decision)
-        if codebuilder_run_state.is_cancelled(state.run.trace_id):
+        try:
+            while True:
+                self._check_cancel(state)
+                reason = (
+                    "max_cycles" if state.cycle >= limits["max_cycles"]
+                    else "run_timeout_s" if state.elapsed() >= limits["run_timeout_s"] else ""
+                )
+                if reason:
+                    state.outcome = "limit_reached"
+                    state.run.add_step("orchestrator", "LIMIT_REACHED", "SUCCESS", f"Limit {reason} reached; consolidating.")
+                    break
+                state.cycle += 1
+                decision = self._decide(state)
+                if decision["action"] == "finish":
+                    state.outcome = decision["outcome"]
+                    break
+                self._delegate(state, decision)
+            self._check_cancel(state)
+        except LeadRunCancelled:
             return self._cancelled(state)
         final_answer = self._consolidate(state)
-        return ("success" if state.outcome == "complete" else "incomplete"), final_answer
+        complete = state.outcome == "complete" and not state.final_failed
+        return ("success" if complete else "incomplete"), final_answer
+
+    @staticmethod
+    def _check_cancel(state: _LeadState) -> None:
+        if codebuilder_run_state.is_cancelled(state.run.trace_id):
+            raise LeadRunCancelled()
 
     @staticmethod
     def _cancelled(state: _LeadState) -> tuple[str, str]:
@@ -2436,9 +2470,18 @@ class LeadPattern(BasePattern):
                                 {"summary": f"Lead decision C{state.cycle}", "status": "running"})
         messages = [{"role": "system", "content": system}, {"role": "user", "content": _render_sections(sections)}]
         attempts = int(state.limits["max_invalid_retries"]) + 1
+        timeout = float(state.limits["lead_timeout_s"])
         problem = ""
         for attempt in range(1, attempts + 1):
-            reply, measured = self._chat(state, messages, self.decision_schema(state))
+            self._check_cancel(state)
+            try:
+                reply, measured = self._chat(state, messages, self.decision_schema(state),
+                                             timeout=timeout, round_index=attempt)
+            except TimeoutError:
+                # A decision that does not arrive in time counts as an invalid one.
+                problem = f"no decision arrived within {timeout:.0f} s (lead_timeout_s)."
+                self._record_decision(state, attempt, "", None, problem, None, timed_out=True)
+                continue
             try:
                 decision = self.validate_decision(state, reply)
             except LeadDecisionRejected as exc:
@@ -2542,10 +2585,12 @@ class LeadPattern(BasePattern):
 
     @staticmethod
     def _record_decision(state: _LeadState, attempt: int, reply: str, decision: dict[str, str] | None,
-                         problem: str, measured: int | None) -> None:
+                         problem: str, measured: int | None, timed_out: bool = False) -> None:
         run, valid = state.run, decision is not None
         if valid:
             shown = decision
+        elif timed_out:
+            shown = {"timed_out": True}
         else:
             try:
                 parsed = json.loads(reply)
@@ -2561,12 +2606,14 @@ class LeadPattern(BasePattern):
         target = str(shown.get("agent") or "")
         summary = (f"C{state.cycle}: delegate -> {target}" if action == "delegate"
                    else f"C{state.cycle}: finish ({shown.get('outcome')})" if action == "finish"
+                   else f"C{state.cycle}: decision timed out" if timed_out
                    else f"C{state.cycle}: unreadable decision")
         run.add_step(state.lead, "LEAD_DECISION" if valid else "DECISION_REJECTED",
-                     "SUCCESS" if valid else "REJECTED", summary, error_reason=problem or None)
+                     "SUCCESS" if valid else "TIMED_OUT" if timed_out else "REJECTED", summary,
+                     error_reason=problem or None)
         telemetry_bus.log_event(run.trace_id, "LEAD_DECISION", state.lead, "orchestrator", {
             "cycle": state.cycle, "action": action, "agent_id": target if action == "delegate" else state.lead,
-            "status": "success" if valid else "rejected",
+            "status": "success" if valid else "timed_out" if timed_out else "rejected",
         })
 
     def _cycle_sections(self, state: _LeadState) -> list[tuple[str, str]]:
@@ -2623,13 +2670,17 @@ class LeadPattern(BasePattern):
             ("Limits", f"Cycle {state.cycle} of {state.limits['max_cycles']} · {elapsed} min of {timeout} min"),
         ]
 
-    @staticmethod
-    def _chat(state: _LeadState, messages: list[dict[str, str]], schema: dict[str, Any] | None = None) -> tuple[str, int | None]:
-        """One Lead model call, without tools; ``schema`` enforces the decision JSON."""
+    @classmethod
+    def _chat(cls, state: _LeadState, messages: list[dict[str, str]], schema: dict[str, Any] | None = None,
+              *, timeout: float | None = None, round_index: int = 1) -> tuple[str, int | None]:
+        """One Lead model call, without tools; ``schema`` enforces the decision JSON. ``timeout``
+        bounds the call and raises TimeoutError."""
         kwargs: dict[str, Any] = {"model": state.lead_model, "messages": messages,
                                   "options": {"num_ctx": state.lead_num_ctx}}
         if schema is not None:
             kwargs["format"] = schema
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         with telemetry_bus.agent_context(state.run.trace_id, state.lead):
             result = serialized_ollama_chat(**kwargs)
         message = context_window.read_field(result, "message")
@@ -2638,7 +2689,20 @@ class LeadPattern(BasePattern):
         telemetry_bus.log_event(state.run.trace_id, "AGENT_USAGE", state.lead, "orchestrator", stream_usage_data(
             state.lead, state.lead_model, state.lead_num_ctx, prompt, context_window.read_field(result, "eval_count"),
         ))
+        cls._context_usage(state, state.lead, "", round_index,
+                           int(prompt) if prompt else context_window.estimate_request(messages, ""),
+                           state.lead_num_ctx)
         return text, prompt
+
+    @staticmethod
+    def _context_usage(state: _LeadState, agent: str, task_id: str, round_index: int,
+                       tokens: int, num_ctx: int) -> None:
+        """CONTEXT_USAGE: how full one model call's window was (counts only; the live gauge)."""
+        data: dict[str, Any] = {"agent_id": agent, "round": round_index, "estimated_tokens": tokens,
+                                "num_ctx": num_ctx, "percent": round(tokens / num_ctx * 100, 1) if num_ctx else 0.0}
+        if task_id:
+            data["task_id"] = task_id
+        telemetry_bus.log_event(state.run.trace_id, "CONTEXT_USAGE", agent, "orchestrator", data)
 
     # --- Context entries (what each model call was given) ------------------------------
 
@@ -2694,6 +2758,12 @@ class LeadPattern(BasePattern):
         if error is None:
             task["status"], text = "done", output
             state.position = agent
+        elif isinstance(error, AgentTurnStopped):
+            # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
+            task["status"], task["error"] = error.reason, str(error)
+            text = f"{'Timed out' if error.reason == 'timed_out' else 'Cancelled'}: {error}"
+            if error.partial:
+                squad_scratchpad.post(run.trace_id, agent, "note", f"{task['id']} partial output", error.partial)
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
@@ -2720,8 +2790,20 @@ class LeadPattern(BasePattern):
         self._post_context(state, agent=agent, title=f"{task['id']} member context", task_id=task["id"],
                            system=state.member_prompts[agent], sections=sections, model=model,
                            num_ctx=model_profiles.effective(model)["num_ctx"], track_changes=False, tools=None)
+        timeout_s = float(state.nodes.get(agent, {}).get("timeout_s") or LEAD_NODE_DEFAULTS["timeout_s"])
+        trace_id = run.trace_id
+
+        def report(info: dict[str, Any]) -> None:
+            self._context_usage(state, agent, task["id"], int(info["round"]),
+                                int(info["estimated_tokens"]), int(info["num_ctx"]))
+
         try:
-            output = subagent_runner.run_agent_turn(agent, prompt, run.request.parameters, trace_id=run.trace_id)
+            output = subagent_runner.run_agent_turn(
+                agent, prompt, run.request.parameters, trace_id=trace_id,
+                should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
+                deadline=min(time.monotonic() + timeout_s, state.deadline),
+                on_round=report,
+            )
         except Exception as exc:
             return None, exc
         if not str(output or "").strip():
@@ -2751,11 +2833,11 @@ class LeadPattern(BasePattern):
         telemetry_bus.log_event(run.trace_id, "TASK_STATUS", "orchestrator", task["agent"], {
             "task_id": task["id"], "agent_id": task["agent"], "status": task["status"], "cycle": task["cycle"],
         })
+        status = {"running": "running", "done": "success", "cancelled": "cancelled"}.get(task["status"], "error")
         telemetry_bus.log_event(
             run.trace_id, "AGENT_MESSAGE", "orchestrator" if running else task["agent"],
             task["agent"] if running else "orchestrator",
-            {"summary": f"{task['id']} {'started' if running else task['status']}",
-             "status": "running" if running else ("success" if task["status"] == "done" else "error")},
+            {"summary": f"{task['id']} {'started' if running else task['status']}", "status": status},
         )
 
     # --- Consolidation ----------------------------------------------------------------
@@ -2782,13 +2864,25 @@ class LeadPattern(BasePattern):
                            num_ctx=state.lead_num_ctx, track_changes=False, tools=0)
         telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", "orchestrator", state.lead,
                                 {"summary": "Consolidation started", "status": "running"})
-        answer, _ = self._chat(state, [{"role": "system", "content": system},
-                                       {"role": "user", "content": _render_sections(sections)}])
-        answer = answer or "The Lead returned an empty final answer."
+        # The answer may take longer than a decision: allow what is left of the run, at least 120 s.
+        timeout = max(120.0, state.deadline - time.monotonic())
+        try:
+            answer, _ = self._chat(state, [{"role": "system", "content": system},
+                                           {"role": "user", "content": _render_sections(sections)}],
+                                   timeout=timeout)
+        except TimeoutError as exc:
+            state.final_failed = True
+            answer = (f"The Lead did not finish the final answer within {timeout:.0f} s. "
+                      f"These are the squad's results as recorded:\n\n{sections[3][1]}")
+            run.add_step(state.lead, "CONSOLIDATION", "TIMED_OUT", "Final answer timed out", error_reason=str(exc))
+        else:
+            answer = answer or "The Lead returned an empty final answer."
+            run.add_step(state.lead, "CONSOLIDATION", "SUCCESS", f"Final answer ({state.outcome})")
         squad_scratchpad.post(run.trace_id, state.lead, "summary", "Final answer", answer)
-        run.add_step(state.lead, "CONSOLIDATION", "SUCCESS", f"Final answer ({state.outcome})")
-        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", state.lead, "orchestrator",
-                                {"summary": "Consolidation completed", "status": "success"})
+        telemetry_bus.log_event(run.trace_id, "AGENT_MESSAGE", state.lead, "orchestrator", {
+            "summary": "Consolidation completed" if not state.final_failed else "Consolidation timed out",
+            "status": "success" if not state.final_failed else "timed_out",
+        })
         return answer
 
 
