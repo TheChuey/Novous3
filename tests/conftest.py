@@ -46,6 +46,17 @@ def isolated_squad_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_squad_folders(tmp_path, monkeypatch):
+    """Keep squad folders (library/squads, its trash and the legacy workspace/squads) away from
+    real data, so the registry never reads a real squad.json during a test."""
+    from squads.logic_squad_folders import squad_manager
+
+    monkeypatch.setattr(squad_manager, "SQUAD_ROOT", tmp_path / "library" / "squads")
+    monkeypatch.setattr(squad_manager, "TRASH_ROOT", tmp_path / "library" / ".trash")
+    monkeypatch.setattr(squad_manager, "LEGACY_ROOT", tmp_path / "workspace" / "squads")
+
+
+@pytest.fixture(autouse=True)
 def isolated_test_suites(tmp_path, monkeypatch):
     """Keep saved test suites and their run history out of the real data directory."""
     from test_environment import logic_test_suites

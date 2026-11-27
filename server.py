@@ -40,11 +40,14 @@ def migrate_sandbox_environment():
     from orchestration.logic_orchestration import squad_registry
     from ragMemory.interface_ragMemory import start_document_scanner
     from scratchpadMemory.logic_scratchpadMemory import code_scratchpad, scratchpad
+    from squads.logic_squad_folders import squad_manager
     from test_environment.logic_test_environment import sandbox_env
 
     scratchpad.migrate_legacy()
     code_scratchpad.migrate_legacy()
     squad_registry.migrate_legacy()
+    # Squad folders moved from workspace/squads/ into library/squads/ (one squad.json each).
+    squad_manager.migrate_legacy()
     # Register library/ agents and sub-agents (all subfolders) plus the extra paths in library_paths.json.
     sync_libraries_on_startup()
     threading.Thread(target=sandbox_env.migrate_legacy, daemon=True).start()

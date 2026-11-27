@@ -26,10 +26,11 @@ class OrchestrationRequest(BaseModel):
     squad_id: Optional[str] = Field(
         default=None, description="Registered squad to associate with this run"
     )
-    pattern: Optional[Literal["sequential", "fanout", "router"]] = Field(
+    pattern: Optional[Literal["sequential", "fanout", "router", "lead"]] = Field(
         default=None,
         description=(
-            "Legacy execution strategy. All accepted values run sequentially; leave unset for the squad default."
+            "Execution strategy; leave unset for the squad default. 'fanout' and 'router' are legacy "
+            "aliases for 'sequential'. 'lead' squads cannot run until the Lead loop is built."
         ),
     )
     primary_agent: str = Field(
@@ -47,7 +48,8 @@ class OrchestrationRequest(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict, description="Custom parameters")
 
 
-SquadPattern = Literal["sequential", "fanout", "router"]
+# 'lead' is accepted so the registry can explain that Lead squads live in squad folders.
+SquadPattern = Literal["sequential", "fanout", "router", "lead"]
 
 
 class SquadCreateRequest(BaseModel):

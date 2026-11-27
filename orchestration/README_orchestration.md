@@ -115,6 +115,12 @@ it fails explicitly if no indexed vectors are compatible with the query embeddin
 
 ## Squad execution
 
+A Lead-driven pattern, `lead`, is specified in [LEAD_ORCHESTRATION.md](LEAD_ORCHESTRATION.md). In it, the lead chooses each next agent inside a pipeline the user draws.
+
+- **Built:** Lead squads are defined by `library/squads/<id>/squad.json` and saved through `PUT /api/squads/{id}`.
+- **Not built:** the Lead loop. Starting a `lead` squad returns 400 ("cannot run yet").
+- **Registry interaction:** registry updates and deletes of a folder-defined squad are refused (`DELETE /api/orchestration/squads/{id}` returns 409). Change those squads in Squad folders.
+
 Squads use one controlled workflow: the primary lead, ordered sub-agent steps, then lead synthesis.
 Only one orchestration run is active at a time, and Ollama chat and embedding requests share a
 process-wide inference lock. The legacy `fanout` and `router` values are accepted at older API

@@ -66,7 +66,11 @@ def update_registered_squad(squad_id: str, request: SquadUpdateRequest):
 
 @router.delete("/squads/{squad_id}")
 def delete_registered_squad(squad_id: str):
-    if not squad_registry.delete_squad(squad_id):
+    try:
+        deleted = squad_registry.delete_squad(squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not deleted:
         raise HTTPException(status_code=404, detail="Squad not found.")
     return {"deleted": True, "squad_id": squad_id}
 

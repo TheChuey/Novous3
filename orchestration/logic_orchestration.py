@@ -775,7 +775,64 @@ class SquadRegistry:
     def _read_metrics(self) -> dict[str, dict[str, Any]]:
         return self._read_json(self.METRICS_PATH, "Squad metrics")
 
+    @staticmethod
+    def _squad_folders():
+        """The squad-folder service, imported lazily: the ``squads`` package imports this module."""
+        from squads.logic_squad_folders import squad_manager
+
+        return squad_manager
+
+    def _folder_definition(self, squad_id: str, data: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any]:
+        """A registry-shaped definition built from a folder's ``squad.json``."""
+        from squads.logic_squad_folders import normalize_pipeline
+
+        pipeline = data.get("pipeline")
+        return {
+            **(saved or {}),
+            "squad_id": squad_id,
+            "name": str(data.get("name") or (saved or {}).get("name") or squad_id),
+            "description": str(data.get("description") or ""),
+            "objective": str(data.get("objective") or ""),
+            "primary_agent": str(data.get("lead") or ""),
+            "subagents": [str(member) for member in data.get("members") or []],
+            "default_pattern": self.normalize_pattern(str(data.get("pattern"))),
+            "max_parallel": 1,
+            "pipeline": normalize_pipeline(pipeline) if isinstance(pipeline, dict) else None,
+            "definition": "folder",
+        }
+
     def _read_definitions(self) -> dict[str, dict[str, Any]]:
+        """Every squad: registry entries, overlaid by their squad folder's ``squad.json``, plus
+        folder-only squads. A folder ``squad.json`` with a ``pattern`` is the squad's definition;
+        one with only labels just renames the registry entry. Write paths use ``_read_saved``
+        so folder data is never copied into the registry file."""
+        definitions = {key: {**value, "definition": "registry"} for key, value in self._read_saved().items()}
+        folders = self._squad_folders()
+        full = folders.definitions()
+        for squad_id, data in full.items():
+            try:
+                definitions[squad_id] = self._folder_definition(squad_id, data, definitions.get(squad_id))
+            except ValueError:
+                continue  # an unknown pattern in squad.json; the Squad folders page reports it
+        for squad_id, definition in definitions.items():
+            if squad_id in full:
+                continue
+            try:
+                labels = folders.read_definition(squad_id)
+            except ValueError:
+                labels = None
+            if labels:
+                definition["name"] = str(labels.get("name") or definition.get("name") or squad_id)
+                if "description" in labels:
+                    definition["description"] = str(labels.get("description") or "")
+        return definitions
+
+    def has_folder_definition(self, squad_id: str) -> bool:
+        """True when the squad is defined by ``library/squads/<id>/squad.json``."""
+        return squad_id in self._squad_folders().definitions()
+
+    def _read_saved(self) -> dict[str, dict[str, Any]]:
+        """The registry file as stored (the built-in defaults when it does not exist yet)."""
         if not self.SQUADS_PATH.is_file():
             return {key: dict(value) for key, value in self.DEFAULT_DEFINITIONS.items()}
         saved = self._read_json(self.SQUADS_PATH, "Squad definitions")
@@ -910,13 +967,24 @@ class SquadRegistry:
             None,
         )
 
-    SQUAD_PATTERNS = ("sequential",)
+    SQUAD_PATTERNS = ("sequential", "lead")
 
     @classmethod
     def normalize_pattern(cls, pattern: str | None) -> str:
         if pattern in {"sequential", "fanout", "router"}:
             return "sequential"
+        if pattern == "lead":
+            return "lead"
         raise ValueError(f"Pattern must be one of: {', '.join(cls.SQUAD_PATTERNS)}")
+
+    @staticmethod
+    def _refuse_registry_lead(pattern: str) -> None:
+        """Lead squads keep their pipeline in a squad folder, so the registry cannot hold one."""
+        if pattern == "lead":
+            raise ValueError(
+                "Lead-pattern squads are defined in a squad folder (library/squads/<id>/squad.json); "
+                "create or change them in Squad folders."
+            )
 
     def _validate_definition(self, name: str, primary_agent: str, subagents: list[str]) -> None:
         """Members must be sub-agents or known orchestrator-owned steps."""
@@ -959,17 +1027,19 @@ class SquadRegistry:
         max_parallel: int = DEFAULT_MAX_PARALLEL,
     ) -> dict[str, Any]:
         clean_name = name.strip()
-        self._validate_definition(clean_name, primary_agent, subagents)
         default_pattern = self.normalize_pattern(default_pattern)
+        self._refuse_registry_lead(default_pattern)
+        self._validate_definition(clean_name, primary_agent, subagents)
         self._validate_runtime(default_pattern, max_parallel)
         base_id = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-")
         if not base_id:
             raise ValueError("Squad name must contain letters or numbers.")
         with self._lock:
-            definitions = self._read_definitions()
+            taken = set(self._read_definitions())
+            definitions = self._read_saved()
             squad_id = base_id
             suffix = 2
-            while squad_id in definitions:
+            while squad_id in taken or squad_id in definitions:
                 squad_id = f"{base_id}-{suffix}"
                 suffix += 1
             definitions[squad_id] = {
@@ -991,13 +1061,16 @@ class SquadRegistry:
         unknown = set(fields) - set(self.UPDATABLE_FIELDS)
         if unknown:
             raise ValueError(f"Squad fields cannot be updated: {', '.join(sorted(unknown))}")
+        if self.has_folder_definition(squad_id):
+            return self._update_folder_labels(squad_id, fields)
         with self._lock:
-            definitions = self._read_definitions()
+            definitions = self._read_saved()
             if squad_id not in definitions:
                 return None
             updated = {**definitions[squad_id], **{k: v for k, v in fields.items() if v is not None}}
             updated["subagents"] = list(updated.get("subagents") or [])
             updated["default_pattern"] = self.normalize_pattern(updated.get("default_pattern", "sequential"))
+            self._refuse_registry_lead(updated["default_pattern"])
             self._validate_definition(
                 str(updated.get("name") or ""), str(updated.get("primary_agent") or ""), updated["subagents"]
             )
@@ -1009,18 +1082,62 @@ class SquadRegistry:
             _write_json_atomic(self.SQUADS_PATH, definitions)
         return self.get_squad(squad_id)
 
-    def delete_squad(self, squad_id: str) -> bool:
-        """Remove a registration and its metrics; agent definitions are never touched."""
+    def _update_folder_labels(self, squad_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """A folder-defined squad: only its name and description change here, written to squad.json.
+        Its lead, members and pattern belong to the squad folder builder."""
+        current = self.get_squad(squad_id) or {}
+        changes = {
+            "primary_agent": fields.get("primary_agent"),
+            "subagents": fields.get("subagents"),
+            "default_pattern": (
+                self.normalize_pattern(fields["default_pattern"]) if fields.get("default_pattern") else None
+            ),
+        }
+        changed = [key for key, value in changes.items() if value is not None and value != current.get(key)]
+        if changed:
+            raise ValueError(
+                f"'{squad_id}' is defined in library/squads/{squad_id}/squad.json; change its lead, "
+                "members or pattern in Squad folders."
+            )
+        folders = self._squad_folders()
         with self._lock:
-            definitions = self._read_definitions()
+            data = folders.read_definition(squad_id) or {}
+            if fields.get("name") is not None:
+                if not str(fields["name"]).strip():
+                    raise ValueError("Squad name is required.")
+                data["name"] = str(fields["name"]).strip()
+            if fields.get("description") is not None:
+                data["description"] = str(fields["description"]).strip()
+            folders.write_definition(squad_id, data)
+        return self.get_squad(squad_id)
+
+    def delete_squad(self, squad_id: str) -> bool:
+        """Remove a registration and its metrics; agent definitions are never touched.
+        A folder-defined squad is deleted from Squad folders instead."""
+        if self.has_folder_definition(squad_id):
+            raise ValueError(
+                f"'{squad_id}' is defined in library/squads/{squad_id}/squad.json; delete it from Squad folders."
+            )
+        with self._lock:
+            definitions = self._read_saved()
             if squad_id not in definitions:
                 return False
-            del definitions[squad_id]
-            _write_json_atomic(self.SQUADS_PATH, definitions)
+        return self.forget(squad_id)
+
+    def forget(self, squad_id: str) -> bool:
+        """Drop a squad's registry entry and metrics, if any. Used once its folder is removed."""
+        with self._lock:
+            definitions = self._read_saved()
+            found = squad_id in definitions
+            if found:
+                del definitions[squad_id]
+                _write_json_atomic(self.SQUADS_PATH, definitions)
             metrics = self._read_metrics()
-            metrics.pop(squad_id, None)
-            _write_json_atomic(self.METRICS_PATH, metrics)
-        return True
+            if squad_id in metrics:
+                metrics.pop(squad_id)
+                _write_json_atomic(self.METRICS_PATH, metrics)
+                found = True
+        return found
 
     SUBAGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
     SUBAGENT_DEFAULT_TOOLS = ("read_squad_scratchpad", "write_squad_scratchpad")
@@ -2571,9 +2688,18 @@ class PipelineRegistry:
         "sequential": SequentialPattern,
     }
 
-    def get_pattern(self, pattern_name: str | None) -> BasePattern:
+    def ensure_runnable(self, pattern_name: str | None) -> str:
+        """The normalized pattern, or ValueError when that pattern has no runner yet."""
         key = squad_registry.normalize_pattern((pattern_name or "sequential").lower().strip())
-        return self.PATTERNS[key]()
+        if key not in self.PATTERNS:
+            raise ValueError(
+                f"'{key}' squads cannot run yet: the Lead orchestration loop is specified "
+                "(orchestration/LEAD_ORCHESTRATION.md) but not built."
+            )
+        return key
+
+    def get_pattern(self, pattern_name: str | None) -> BasePattern:
+        return self.PATTERNS[self.ensure_runnable(pattern_name)]()
 
     @staticmethod
     def resolve_pattern(request: OrchestrationRequest) -> str:
@@ -2737,6 +2863,8 @@ class OrchestrationRunService:
         if len(editor_code.encode("utf-8")) > MAX_EDITOR_CONTENT_BYTES:
             raise EditorBufferTooLargeError("The CodeBuilder editor buffer exceeds the 1 MB workflow limit.")
         request.pattern = squad_registry.normalize_pattern(request.pattern or squad["default_pattern"])
+        if squad["squad_id"] != CODE_SQUAD_ID:
+            pipeline_registry.ensure_runnable(request.pattern)
         if not self._capacity.acquire(blocking=False):
             raise RunCapacityError("Orchestration capacity is full. Try again after a run completes.")
         request.trace_id = f"tr_{uuid.uuid4().hex}"

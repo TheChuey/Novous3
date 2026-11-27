@@ -1,0 +1,725 @@
+# Lead-driven squad orchestration
+
+**Status:** specification, agreed 2026-11-26. **Phase 1 of [section 17](#17-implementation-order) is
+built:**
+
+- squad folders in `library/squads/`, `squad.json`, the one-call save with rollback, trash-based
+  delete and migration;
+- `lead` registered as a pattern.
+
+**The Lead loop itself is not built yet.** Starting a `lead` squad returns a clear "cannot run yet"
+error. Other squads still run the sequential workflow described in
+[README_orchestration.md](README_orchestration.md#squad-execution).
+
+This document defines a new squad execution pattern, `lead`. The squad's Lead agent decides each
+next step inside a pipeline the user draws. Novous runs the mechanics. The document also covers the
+UI pieces the pattern needs:
+
+- prompt templates;
+- a squad-folder builder;
+- a live view of the context window.
+
+## 1. What changes
+
+Today `SequentialPattern.run_members` ([logic_orchestration.py:1990](logic_orchestration.py#L1990))
+runs the members in a fixed order. `BasePattern._synthesize` then runs the lead once to write the
+answer, so the lead never makes a decision. In the `lead` pattern the work is split like this:
+
+| The Lead decides | Novous does |
+| --- | --- |
+| What work needs to be done | Injects the objective, pipeline position, agent status and results into the Lead's context |
+| Which agent to assign | Saves Lead decisions and agent results to the squad scratchpad |
+| What task to give the agent | Starts sub-agents with the Lead's task |
+| Whether more work is needed | Stops and ends sub-agents (limits, timeouts, cancel) |
+| Whether the objective is complete | Tracks task status in a ledger |
+| | Validates every Lead decision against the pipeline |
+| | Repeats the Lead cycle |
+| | Enforces limits and timeouts |
+
+The cycle:
+
+1. Novous injects the context.
+2. The Lead returns **Delegate** or **Finish**.
+3. Novous validates the decision and executes it.
+4. Novous updates the scratchpad and the ledger, and the Lead runs again. After Finish, the Lead
+   writes the final answer instead.
+
+### Decisions this spec records
+
+1. **Each squad has its own pipeline**, drawn and edited in a graphical UI. The Lead prompt and the
+   orchestration work inside it together.
+2. **The pipeline is a graph of allowed moves.** Novous rejects any move the graph does not allow.
+3. **The Lead prompt mentions the sub-agents by role** but never explains how to call them; Novous
+   does the calling.
+4. **Lead decisions are schema-enforced JSON.** Decision turns have no tools.
+5. **Finish is followed by a separate plain-text consolidation turn** that writes the final answer.
+6. **Sub-agents are created together with the Lead, each with its own tools.**
+7. **The squad scratchpad shows the context window live** while a run is going.
+8. **A squad folder is `library/squads/<id>/`** and holds the whole squad.
+9. **The Squad folders page becomes the squad creation UI**, built from the Squads page canvas.
+
+## 2. Concepts
+
+- **Pipeline:** a per-squad directed graph. It has two fixed nodes, `START` and `FINISH`, plus one
+  node per member. A member is a sub-agent or a programmatic step such as `questionnaire`. The Lead
+  is not a node: it sits above the graph and chooses moves in it.
+- **Position:** the last node that completed **successfully**, starting at `START`. **Position
+  advances only on success.** After a failure or timeout it stays where it was, so the same moves,
+  including a retry of the failed agent, remain available.
+- **Allowed moves:** the out-edges of the current position. A move back to an earlier agent is
+  allowed only through an edge drawn for rework.
+- **Cycle:** one Lead decision plus the action Novous executes for it. Cycles are numbered `C1…Cn`.
+- **Task:** one delegation to one agent. Tasks are numbered `T1…Tn` and tracked in the task ledger.
+  Rejected decisions never become tasks.
+
+## 3. Squad folder and `squad.json`
+
+A squad folder holds everything that defines the squad:
+
+```
+library/squads/research/
+  squad.json            identity, lead, members, pipeline, layout
+  research-lead.md      the Lead (Markdown with YAML frontmatter)
+  researcher.yaml       sub-agents (YAML, each with its own tools)
+  analyst.yaml
+  writer.yaml
+```
+
+Runs already load prompts from this folder first, through `squad_library_folder`
+([logic_orchestration.py:2595](logic_orchestration.py#L2595)) under the "nearest copy wins" rule.
+
+```json
+{
+  "version": 1,
+  "id": "research",
+  "name": "Research",
+  "description": "Finds sources, analyses them and writes a short report.",
+  "objective": "Answer research questions with a sourced, structured report.",
+  "pattern": "lead",
+  "lead": "research-lead",
+  "members": ["researcher", "analyst", "writer"],
+  "pipeline": {
+    "nodes": [
+      {"agent": "researcher", "max_calls": 3, "timeout_s": 300},
+      {"agent": "analyst"},
+      {"agent": "writer"}
+    ],
+    "edges": [
+      ["START", "researcher"],
+      ["researcher", "analyst"],
+      ["analyst", "writer"],
+      ["analyst", "researcher"],
+      ["writer", "FINISH"]
+    ],
+    "limits": {"max_cycles": 8},
+    "layout": {
+      "research-lead": {"x": 260, "y": 20},
+      "researcher": {"x": 60, "y": 160},
+      "analyst": {"x": 260, "y": 160},
+      "writer": {"x": 460, "y": 160}
+    }
+  }
+}
+```
+
+- **`squad.json` is the source of truth for the definition, and its registration.** A folder whose
+  `squad.json` has a `pattern` is a squad. `SquadRegistry.list_squads` and `get_squad` read its lead,
+  members and pipeline from the folder, and mark it `"definition": "folder"`.
+  - `library/` is tracked in git, so a fresh clone sees folder squads without any registry file.
+  - The registry file `orchestration/data/orchestration_squads.json` (gitignored) keeps metrics
+    under the same id, plus the older registry-only squads.
+  - Reads merge both sources. Writes go to the raw registry file only, so folder data is never
+    copied into it.
+- **A `squad.json` holding only `name` and `description`** is a folder not yet saved as a squad. If
+  a registry squad has the same id, the file just relabels it.
+- **Built-in squads without a `squad.json`** (`rag-squad`, `code-squad`) keep their registry
+  definitions.
+- **The registry routes folder squads to Squad folders:**
+  - `update_squad` changes only their name and description, writing them to `squad.json`, and
+    refuses lead, member or pattern changes;
+  - `delete_squad` refuses them;
+  - `lead` is refused for registry-only squads, because a Lead squad's pipeline lives in its folder.
+- **Node fields:** `agent` (required), `max_calls` and `timeout_s` (optional; see section 7.2 for
+  defaults).
+- **`limits`** overrides the run defaults in section 7.2.
+- **`layout`** stores canvas positions for the builder. Runs ignore it.
+- **A squad without a pipeline** gets a linear one derived from `members`:
+  `START → m1 → … → mN → FINISH`.
+
+**Pipeline rules,** checked on save (and again at run start):
+
+1. `START` has at least one out-edge.
+2. Every node is reachable from `START`.
+3. `FINISH` is reachable from `START`.
+4. No edge goes into `START` or out of `FINISH`.
+5. Every node is a member of the squad, either a sub-agent or a supported programmatic step.
+6. An agent appears as at most one node.
+7. The Lead is not a node.
+
+## 4. The Lead's system prompt
+
+- **The stored prompt** follows the template in [section 12](#12-prompt-templates). It describes the
+  Lead's role and the squad's agents in plain language. **It does not describe the JSON format.**
+- **Novous appends a runtime block** to the system prompt for each call, the same way
+  `run_agent_turn` already appends its "Squad run constraint"
+  ([logic_orchestration.py:1603](logic_orchestration.py#L1603)). The format instructions therefore
+  always match the schema Novous enforces.
+
+**Decision protocol**, appended to every decision turn:
+
+```
+## Decision protocol (added by Novous)
+Each turn Novous gives you the squad's current state. Reply with one JSON object only.
+1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
+2. Choose "action":
+   - "delegate": give one allowed agent its next task. Set "agent" to an agent listed under Allowed next,
+     write the instruction in "task", describe the result you need in "expected_output", and set "outcome" to "none".
+   - "finish": stop the squad. Set "agent" to "none". Set "outcome" to "complete" only when Finish is allowed
+     and the results meet the objective. Set it to "blocked" when the objective cannot be met with the
+     available agents or limits.
+3. Use "note" for anything you want to remember next turn; otherwise leave it empty.
+Never claim work was done that no result shows.
+```
+
+**Consolidation**, appended to the final turn (see [section 9](#9-consolidation-turn)):
+
+```
+## Consolidation (added by Novous)
+The squad has finished (outcome: {complete | blocked | limit_reached}). Write the final answer for the user
+from the task results below, in clear Markdown. Base every statement on those results. If the outcome is not
+"complete", say plainly what is missing and why. Do not output JSON.
+```
+
+## 5. Cycle context
+
+**The Lead is stateless between cycles.** Every decision call sends the system prompt plus **one
+fresh user message** carrying the whole state. Context stays bounded, and the scratchpad is the
+squad's memory. The message has these sections, in this order:
+
+| # | Section | Content | Cap |
+| --- | --- | --- | --- |
+| 1 | Objective | The user's request | 2,000 chars |
+| 2 | Pipeline position | Last completed step; allowed next agents with one-line roles; whether Finish (complete) is allowed here. Finish (blocked) is always allowed | — |
+| 3 | Squad agents | Table: agent, role, tools, calls used / max, last status. This is the authoritative roster | — |
+| 4 | Task ledger | `T#`, agent, status, one-line task summary | — |
+| 5 | Latest result | The most recent result, full text | 3,000 chars |
+| 6 | Earlier results | Digest of the other results, newest first | ~400 chars each, 4,000 total |
+| 7 | Lead notes | The Lead's own `note` fields from earlier cycles | 1,500 chars |
+| 8 | Limits | Cycle n of max; elapsed time / run timeout | — |
+
+Rendered example, cycle 3 of a research run:
+
+```
+# Objective
+Compare the energy use of three common home heating systems.
+
+# Pipeline position
+Last completed step: analyst (T2)
+Allowed next:
+- writer: writes the final report from the analysis
+- researcher: gathers sources (rework)
+Finish (complete): not allowed from here. Finish (blocked): allowed.
+
+# Squad agents
+| agent      | role                       | tools                   | calls | last status |
+| researcher | gathers sources            | search_knowledge_branch | 1/3   | done        |
+| analyst    | compares and checks claims | (none)                  | 1/3   | done        |
+| writer     | writes the final report    | write_file              | 0/3   | -           |
+
+# Task ledger
+T1 researcher - done - Find recent sources on heat pumps, gas boilers and electric resistance heating
+T2 analyst    - done - Compare efficiency figures from T1's sources
+
+# Latest result (T2, analyst)
+Heat pumps: seasonal COP 2.5-4 in the sources ... gas boilers 85-95% ... resistance heating 100% ...
+Gap: no source gives running costs for the same climate.
+
+# Earlier results
+T1 researcher: Found 6 sources: two government efficiency guides, one manufacturer study ...
+
+# Lead notes
+Cost data may be missing; check before writing.
+
+# Limits
+Cycle 3 of 8 · 4 min of 30 min
+```
+
+## 6. Lead decision format
+
+Novous passes this JSON schema in Ollama's `format` parameter. `serialized_ollama_chat` passes kwargs
+straight through ([../core_engine/logic_core_engine.py:57](../core_engine/logic_core_engine.py#L57)),
+and the installed `ollama` client (0.6.2) accepts a schema. `requirements.txt` should require
+`ollama>=0.4`. **The schema is rebuilt every cycle**, so the `agent` enum lists only the allowed next
+agents:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "assessment": {"type": "string"},
+    "action": {"type": "string", "enum": ["delegate", "finish"]},
+    "agent": {"type": "string", "enum": ["writer", "researcher", "none"]},
+    "task": {"type": "string"},
+    "expected_output": {"type": "string"},
+    "outcome": {"type": "string", "enum": ["none", "complete", "blocked"]},
+    "note": {"type": "string"}
+  },
+  "required": ["assessment", "action", "agent", "task", "expected_output", "outcome", "note"]
+}
+```
+
+| Field | Delegate | Finish | Rules |
+| --- | --- | --- | --- |
+| `assessment` | required | required | First field, so the model reviews before choosing. Up to 600 chars; longer is truncated |
+| `action` | `"delegate"` | `"finish"` | — |
+| `agent` | an allowed next agent | `"none"` | — |
+| `task` | required | `""` | Up to 2,000 chars |
+| `expected_output` | recommended | `""` | Up to 1,000 chars |
+| `outcome` | `"none"` | `"complete"` or `"blocked"` | `complete` needs an edge to `FINISH` from the position |
+| `note` | optional | optional | Saved as a Lead note; up to 500 chars |
+
+- **The schema is flat and every field is required.** Grammar-constrained decoding is most reliable
+  that way. Unused fields take `""` or `"none"`.
+- **The enum blocks most illegal agent choices at generation time.** Novous still validates every
+  decision ([section 7.1](#71-decision-validation)), because a backend may ignore `format`.
+
+**Delegate:**
+
+```json
+{
+  "assessment": "The analysis compares efficiency but has no running costs for one climate, which the objective needs.",
+  "action": "delegate",
+  "agent": "researcher",
+  "task": "Find running-cost figures for heat pumps, gas boilers and electric resistance heating for one temperate climate. Use sources from the last five years.",
+  "expected_output": "A table of annual running cost per system with the source for each figure.",
+  "outcome": "none",
+  "note": "After costs arrive, send everything to the analyst, then the writer."
+}
+```
+
+**Finish (complete),** allowed only where the pipeline has an edge to `FINISH`:
+
+```json
+{
+  "assessment": "The writer's report covers efficiency and cost for all three systems with sources.",
+  "action": "finish",
+  "agent": "none",
+  "task": "",
+  "expected_output": "",
+  "outcome": "complete",
+  "note": ""
+}
+```
+
+**Finish (blocked)** is always allowed, and is the honest exit:
+
+```json
+{
+  "assessment": "No agent can reach cost data: the researcher found none in two attempts and has one call left that would repeat the same search.",
+  "action": "finish",
+  "agent": "none",
+  "task": "",
+  "expected_output": "",
+  "outcome": "blocked",
+  "note": ""
+}
+```
+
+## 7. Novous controls
+
+| # | Control | Rule | Builds on |
+| --- | --- | --- | --- |
+| 1 | Inject scratchpad into the Lead context | Build the [section 5](#5-cycle-context) message from the run's squad scratchpad every cycle | `squad_scratchpad.get` ([../scratchpadMemory/logic_scratchpadMemory.py:497](../scratchpadMemory/logic_scratchpadMemory.py#L497)) |
+| 2 | Save Lead updates and agent results | Novous posts every entry itself ([section 11](#11-squad-scratchpad-entries)). The member's reply is the authoritative result, so members no longer need to write their own. Entries they do write are kept as extra notes | `squad_scratchpad.post` |
+| 3 | Start sub-agents | Build the member prompt ([section 8](#8-member-prompt)) and run one turn. Programmatic nodes dispatch through `PROGRAMMATIC_SQUAD_STEPS` | `subagent_runner.run_agent_turn`, which already strips `call_subagent` in squad runs |
+| 4 | Stop / end sub-agents | Turns are bounded by `max_tool_rounds` (default 6). A per-node `timeout_s` is checked cooperatively between tool rounds, through a new `should_stop` hook in `Agent.think`. Cancel (`POST /runs/{trace_id}/cancel`) is extended to Lead runs. A thread cannot be killed mid-call, so the hook stops at the next round boundary. The task is marked `timed_out` or `cancelled` | `Agent.think` ([../core_engine/logic_core_engine.py:1238](../core_engine/logic_core_engine.py#L1238)) |
+| 5 | Track task status | Task ledger ([section 7.3](#73-task-ledger)) | Saved in the run result |
+| 6 | Validate Lead decisions | [Section 7.1](#71-decision-validation) | — |
+| 7 | Repeat the Lead cycle | After every task, whatever its status, refresh the context and run the next decision | — |
+| 8 | Enforce limits and timeouts | [Section 7.2](#72-limits) | — |
+
+### 7.1 Decision validation
+
+Novous runs these checks in order and stops at the first failure:
+
+1. The reply parses as one JSON object containing every field.
+2. `action`, `agent` and `outcome` hold legal enum values, and the field combination matches the
+   table in [section 6](#6-lead-decision-format).
+3. **Delegate:**
+   - `agent` is an allowed move from the current position;
+   - `task` is non-empty and at most 2,000 characters;
+   - the agent has not reached its `max_calls`.
+4. **Finish (complete):** the current position has an edge to `FINISH`.
+5. **No progress:** reject a delegation whose agent and normalized task text match a task already
+   `done`. Normalizing means lower-casing and collapsing whitespace.
+
+**On rejection,** Novous records a `decision` entry marked rejected. It then sends the Lead a
+follow-up message in the same cycle:
+
+```
+Your decision was rejected: "writer" is not an allowed next step after "researcher".
+Allowed next: analyst. Finish (complete) is not allowed here; finish (blocked) is.
+Reply again with one corrected JSON object.
+```
+
+Each cycle allows at most `max_invalid_retries` corrections (default 2). If the Lead is still
+invalid, the run ends with status `error` and reason `lead_invalid_decisions`.
+
+### 7.2 Limits
+
+| Limit | Default | Where to override | When reached |
+| --- | --- | --- | --- |
+| `max_cycles` | 8 | `pipeline.limits` | Forced consolidation, reason `limit_reached` |
+| `max_calls` per node | 3 | node | Agent drops out of the allowed moves |
+| `max_invalid_retries` per cycle | 2 | `pipeline.limits` | Run ends `error` |
+| Member `timeout_s` | 300 s | node | Task `timed_out`; next Lead cycle |
+| Lead decision timeout | 120 s | `pipeline.limits` (`lead_timeout_s`) | Counts as an invalid decision |
+| Run timeout | 1,800 s | `pipeline.limits` (`run_timeout_s`) | Forced consolidation, reason `limit_reached` |
+| Context caps | [Section 5](#5-cycle-context) | — | Text truncated, with a `[truncated]` marker |
+
+Forced consolidation runs the [section 9](#9-consolidation-turn) turn with outcome `limit_reached`,
+so the user always gets an answer that says what is missing.
+
+### 7.3 Task ledger
+
+```json
+{
+  "id": "T3", "cycle": 3, "agent": "researcher",
+  "task": "Find running-cost figures ...", "expected_output": "A table ...",
+  "status": "done", "started_at": "2026-11-26T10:04:11Z", "ended_at": "2026-11-26T10:05:02Z",
+  "result_entry_id": "a1b2c3d4e5f6", "error": ""
+}
+```
+
+Statuses: `running` → `done` | `failed` | `timed_out` | `cancelled`.
+
+## 8. Member prompt
+
+Novous builds this prompt for each task. The existing "Squad run constraint" is still appended to the
+member's system prompt, and `call_subagent` is still removed from its tools.
+
+```
+Squad objective: {objective}
+
+Your task (T4, assigned by the Lead):
+{task}
+
+Expected output:
+{expected_output}
+
+Input from the previous step (T3, researcher):
+{latest successful result, up to 3,000 chars}
+
+Work only on this task. Reply with your result; Novous saves it for the Lead.
+```
+
+If the member fails or returns an empty reply, the task is `failed`. The error is recorded in the
+ledger and in a `result` entry, and the next Lead cycle sees it.
+
+## 9. Consolidation turn
+
+After a Finish decision, or a forced finish when a limit is reached, Novous runs one more Lead turn:
+
+- **plain text, no `format`, no tools;**
+- the system prompt carries the Consolidation block from [section 4](#4-the-leads-system-prompt);
+- the user message holds the objective, the outcome, the task ledger and each result. Results are
+  capped at 3,000 characters each and 12,000 in total, newest first when trimming.
+
+The reply is the run's `final_answer`. It is also posted as a `summary` entry titled
+`Final answer`.
+
+## 10. Run lifecycle and statuses
+
+1. `squad_scratchpad.begin`, then the `RUN_STARTED` event, with `pattern: "lead"`.
+2. Repeat the cycle: post a `context` entry, run the decision call, validate (retrying if needed),
+   post the `decision` entry. Then either:
+   - **delegate:** post a `task` entry, run the member, post the `result` entry, update the ledger
+     and the position; or
+   - **finish:** leave the loop.
+3. The consolidation turn.
+4. `_finish`: record metrics, save the result **before** `RUN_COMPLETE` (as today), then
+   `squad_scratchpad.finish`.
+
+| Run status | Meaning |
+| --- | --- |
+| `success` | The Lead finished with `complete` |
+| `incomplete` | The Lead finished `blocked`, or a limit was reached. The answer says what is missing. Squad health counts it as a completed run, not a failure |
+| `error` | Repeated invalid decisions, or an infrastructure failure |
+| `cancelled` | Cancelled by the user |
+
+- **`execution_trace` phases:** `LEAD_DECISION`, `DECISION_REJECTED`, `SUBAGENT_EXECUTION`,
+  `CONSOLIDATION`.
+- **`result_payload`:** `{"ledger": [...], "position": "<node>", "outcome": "complete|blocked|limit_reached", "cycles": n}`.
+
+## 11. Squad scratchpad entries
+
+`SquadScratchpadService.KINDS` gains the squad-only kinds `context`, `decision`, `task` and `result`.
+The coding scratchpad kinds are unchanged.
+
+| Kind | Author | Title | Content |
+| --- | --- | --- | --- |
+| `context` | lead or member id | `C3 lead context` / `T4 member context` | JSON, see [section 14](#14-live-context-window-in-the-squad-scratchpad) |
+| `decision` | lead id | `C3 decision` / `C3 decision rejected` | `{"cycle", "attempt", "decision", "valid", "error", "measured_prompt_tokens"}` |
+| `task` | `orchestrator` | `T4 task → writer` | Task and expected output |
+| `result` | member id | `T4 result (done)` / `T4 result (failed)` | The member's reply, or the error |
+| `summary` | lead id | `Final answer` | The consolidation reply |
+| `note` | anyone | free | As today |
+
+Entries stay immutable. Measured token counts arrive in the entry that follows a call, and the viewer
+merges them with the call's `context` entry.
+
+## 12. Prompt templates
+
+There are two template files, both offered as Prompt Starter options next to "Default (Novous Generic
+Prompt)". They are served as new keys from `/api/squad-development/prompt-starter/defaults`
+([../squad_developement/interface_agent_studio.py:91](../squad_developement/interface_agent_studio.py#L91)).
+The Prompt Starter is shared, so the templates also appear in the editor and Prompt Creation.
+
+| Option | File |
+| --- | --- |
+| Lead (Novous Generic Lead Prompt) | [../squad_developement/lead_prompt.md](../squad_developement/lead_prompt.md) |
+| Lead squad sub-agent | [../squad_developement/lead_subagent_prompt.md](../squad_developement/lead_subagent_prompt.md) |
+
+**Lead template:**
+
+- **Fixed sections:** Role, Purpose, Boundaries, Communication.
+- **Generated sections:** Responsibilities and Execution Instructions.
+- **`[SQUAD AGENTS]` is filled automatically** from the squad's members, one line per agent, for
+  example `- **Researcher** (researcher): gathers sources. Tools: search_knowledge_branch.` It
+  mentions each agent and never says how to call it. It is refreshed whenever members change.
+- **Chain-fill for the generated sections** runs through the existing chain-fill
+  (`startChainFill`, `Api.generateStarterText`). The squad objective, the roster and the pipeline
+  order are passed as context. While the Lead template is active, these instructions replace the
+  generic entries in `STARTER_VARIABLE_PREPROMPTS`
+  ([../frontend/static/js/prompt_starter.js:30](../frontend/static/js/prompt_starter.js#L30)):
+  - `RESPONSIBILITIES`: "Write the Responsibilities section for a squad Lead: a bullet list of 3-6
+    duties for coordinating the agents below toward the objective. Do not mention tools, function
+    calls or how agents are invoked."
+  - `EXECUTION INSTRUCTIONS`: "Write the Execution Instructions section for a squad Lead: a short
+    numbered list describing how the Lead reviews each agent's result, chooses the next agent the
+    pipeline allows or decides the objective is met, and when to stop because it cannot be met. Do
+    not mention tools, JSON or how agents are invoked."
+- **The Lead has no tools** (`tools: []`), because decision and consolidation turns run without
+  them.
+
+**Sub-agent template for Lead squads:**
+
+- **Sections:** [ROLE], [PURPOSE], [INSTRUCTIONS], [OUTPUT FORMAT], and fixed Boundaries.
+- **Tool instructions** for each selected tool are appended as `## Tool: <name>` sections by
+  `agent_design.tool_instructions`
+  ([../squad_developement/agent_design.py:221](../squad_developement/agent_design.py#L221)).
+- **It tells the agent to return its result as its reply.** Unlike today's default sub-agent body,
+  it does not ask for `write_squad_scratchpad`.
+- **`SUBAGENT_DEFAULT_TOOLS` are not added** to Lead-squad sub-agents.
+
+All placeholders match the Prompt Starter's variable pattern
+([../frontend/static/js/prompt_starter.js:6](../frontend/static/js/prompt_starter.js#L6)).
+
+## 13. Squad folders builder
+
+The Squad folders page ([../frontend/static/js/views/workspace_view.js](../frontend/static/js/views/workspace_view.js))
+becomes the squad creation UI. The Squads page's "+ New squad", which today opens the 5-step
+`builder_steps.js`, routes here.
+
+```
+┌ Folders ───┬ Pipeline canvas ──────────────────┬ Inspector ─────────┐
+│ ▸ research │        [ ★ Lead ]                 │ analyst            │
+│   planner  │ START→[researcher]→[analyst]      │ Role / Model       │
+│   rag-squad│            ▲   rework  │          │ Tools [+] (picker) │
+│ + New squad│            └──────────┘           │ Prompt (starter)   │
+│            │            [writer]→FINISH        │ [AI fill]          │
+│            │ [+ Sub-agent] [Connect] [Save]    │                    │
+└────────────┴───────────────────────────────────┴────────────────────┘
+```
+
+**Folders (left):** every `library/squads/*` folder, with name, pattern badge and health.
+
+- Built-in folders open too.
+- `code-squad`'s pipeline is read-only, because it runs its own plan/build/test/fix pipeline.
+- A sequential squad such as `rag-squad` offers **Switch to Lead pattern**, which derives a linear
+  pipeline.
+
+**Canvas (centre):** an SVG grown from the node rendering in
+[../frontend/static/js/squads/architect_canvas.js](../frontend/static/js/squads/architect_canvas.js),
+with the Lead pinned on top and the `START` / `FINISH` terminals.
+
+- **+ Sub-agent** adds a node.
+- **Connect** draws an edge: click the source, then the target. Back-edges for rework are allowed.
+- Selecting an edge allows deleting it.
+- Dragging a node moves it, and positions are saved in `layout`.
+- Breaking a pipeline rule from [section 3](#3-squad-folder-and-squadjson) shows inline on the canvas
+  and blocks Save.
+
+**Inspector (right):** for the selected node:
+
+- **Every node:** name, id (generated from the name) and a one-line role.
+- **Sub-agents also get:** a model, and **tools, chosen with the existing categorized tool picker.**
+  Today the Prompt Starter's setup dialog hides tools for sub-agents
+  ([../frontend/static/js/prompt_starter.js:1035](../frontend/static/js/prompt_starter.js#L1035));
+  here they are first-class.
+- **The prompt** is edited in the embedded Prompt Starter
+  (`createPromptStarter(host, {embed: true})`, as
+  [../frontend/static/js/prompt_creation.js](../frontend/static/js/prompt_creation.js) does). It
+  loads the Lead or sub-agent template. In a new **draft mode** it hands the finished prompt back to
+  the builder instead of saving a file.
+- **The Lead and its sub-agents are created together.** All nodes stay in the draft until **Save
+  squad**.
+
+**Test run** starts a run and opens the live squad scratchpad
+([section 14](#14-live-context-window-in-the-squad-scratchpad)).
+
+**Backend:** the squad folders API in [../squads/logic_squad_folders.py](../squads/logic_squad_folders.py)
+moves its root from `workspace/squads` to `library/squads`.
+
+| Method | Path | Behaviour |
+| --- | --- | --- |
+| GET | `/api/squads` | List folders: `id`, `name`, `description`, `pattern`, `lead`, member count, `builtin`, `registered` |
+| GET | `/api/squads/{id}` | `squad.json`, plus each node from `squad_architect.describe_agent` and its prompt |
+| POST | `/api/squads/create` | Same request as today; creates the folder and a skeleton `squad.json` |
+| PUT | `/api/squads/{id}` | Saves the whole builder draft in one call (below) |
+| POST | `/api/squads/rename` | Changes `name` only. The folder id stays, so the registry entry and metrics keep their key |
+| POST | `/api/squads/delete` | **Moves** the folder to `library/.trash/<id>-<timestamp>/` instead of deleting it, because the folder holds agent files, then drops any registry entry and metrics. Refused for built-in squads, and while another squad uses an agent stored in the folder. The library scanner skips dot-folders ([../core_engine/logic_library_sources.py:148](../core_engine/logic_library_sources.py#L148)), and `library/.trash/` is in `.gitignore`. Restore a squad by moving its folder back |
+
+**Save (`PUT /api/squads/{id}`, `SquadArchitect.save_folder`):**
+
+1. **Validate everything first** and report every problem at once:
+   - an agent id that already exists outside this folder, or as the other kind (`.md` versus
+     `.yaml`), is refused;
+   - tools must be registered, and `call_subagent` is not allowed;
+   - a new agent needs a prompt;
+   - names and descriptions cannot contain double quotes, backslashes or line breaks, because
+     Markdown frontmatter is read by a line parser that does not unescape;
+   - the pipeline must follow the rules;
+   - `code-squad` cannot be redefined.
+2. Create new agent files and update existing ones:
+   - name, description and model are updated;
+   - the prompt is replaced only when one is sent;
+   - tools go through `agent_library.set_agent_tools`, which also regenerates the
+     "Available Tools" section.
+
+   Each file is read back the way a run loads it, and then the registry catalog check runs.
+3. **Write `squad.json` last.** Its `pattern: "lead"` is what makes the squad appear in squad lists,
+   and nothing is written to the registry file.
+4. **On any failure,** restore every changed file byte for byte, delete the files this call
+   created, and remove the folder if this call created it.
+
+**Migration:** on first start, `workspace/squads/<x>/squad.json` moves to
+`library/squads/<x>/squad.json` when the target does not exist yet. Today that is just `planner`.
+This follows the existing `migrate_legacy` pattern.
+
+## 14. Live context window in the squad scratchpad
+
+The squad scratchpad dialog ([../frontend/static/js/squad_scratchpad.js](../frontend/static/js/squad_scratchpad.js))
+gains a **Context window** view. It lets the person watch the orchestration work while it runs.
+
+### What it shows
+
+- **Each Lead cycle:** the injected context. That is the system prompt, collapsed by default, and the
+  [section 5](#5-cycle-context) message, section by section.
+- **The Lead's decision** as a card: action, agent, task and assessment. Rejected decisions appear
+  in red with the validation error.
+- **Each member task:** the prompt Novous built for it.
+- **A gauge per model call:** system, context, tool schemas, reply reserve and free space, out of
+  `num_ctx`.
+  - The estimate comes from `context_window.estimate_tokens` and `window_status`
+    ([../core_engine/logic_context_window.py:27](../core_engine/logic_context_window.py#L27)).
+  - Once the call returns, the measured `prompt_eval_count` replaces the estimate.
+  - It uses the same thresholds as chat: warn at 80%, critical at 95%.
+- **What changed:** each cycle-context section is tagged changed or unchanged since the previous
+  cycle. Changed sections are expanded and highlighted, for example a new ledger row, a new latest
+  result or a moved position. Unchanged sections collapse.
+- **Members with tools:** the gauge grows live from `CONTEXT_USAGE` events, and tool calls appear
+  from the existing `TOOL_CALL_START` / `TOOL_CALL_END` events.
+
+### Storage
+
+Before every model call, Novous posts a `context` entry:
+
+```json
+{
+  "cycle": 3, "task_id": "", "agent": "research-lead", "model": "qwen2.5-coder:14b",
+  "num_ctx": 8192, "estimated_tokens": 2310, "percent": 28.2,
+  "segments": {"system": 640, "context": 1420, "tools": 0, "reply_reserve": 250, "free": 5882},
+  "sections": [
+    {"name": "Objective", "text": "...", "tokens": 22, "changed": false},
+    {"name": "Pipeline position", "text": "...", "tokens": 70, "changed": true}
+  ]
+}
+```
+
+The [section 5](#5-cycle-context) caps keep each entry under the scratchpad's 20,000-character entry
+limit. Anything longer is truncated and flagged.
+
+### Live delivery
+
+- **Subscribe:** while the run's status is `running`, the viewer subscribes to the run's existing
+  SSE stream, `/api/orchestration/stream/{trace_id}`.
+- **Fetch new entries:** on each `SCRATCHPAD_ENTRY` event it fetches only the new entries. That uses
+  a new `after_version` query parameter on `GET /api/agent-memory/squad-scratchpads/{run_id}`
+  ([../scratchpadMemory/interface_scratchpadMemory.py:78](../scratchpadMemory/interface_scratchpadMemory.py#L78)).
+- **Controls:** a **Live** badge and a follow toggle that auto-scrolls to the newest call. The
+  subscription stops at `RUN_COMPLETE`.
+- **Prompt text never crosses telemetry.** The stream carries ids and counts only, and the text comes
+  from the local scratchpad.
+
+### Layout
+
+- **Left:** a timeline (`C1 lead → T1 researcher → C2 lead → …`) with status chips.
+- **Right:** the selected call's gauge, section cards and decision card.
+- **Type filter:** gains `context`, `decision`, `task` and `result`.
+- **Opens automatically,** already following the new run, from the builder's Test run, Squad
+  Development's Run button and the Runs page.
+
+## 15. Telemetry
+
+New event types are added to `_EVENT_DATA_KEYS` ([logic_orchestration.py:116](logic_orchestration.py#L116)).
+**They carry ids and counts only, never prompt, task or result text**, matching the existing policy
+for generic squads.
+
+| Event | Data keys |
+| --- | --- |
+| `LEAD_DECISION` | `cycle`, `action`, `agent_id`, `status` (`success` / `rejected`) |
+| `TASK_STATUS` | `task_id`, `agent_id`, `status`, `cycle` |
+| `SCRATCHPAD_ENTRY` | `entry_id`, `kind`, `author`, `version` |
+| `CONTEXT_USAGE` | `agent_id`, `task_id`, `round`, `estimated_tokens`, `num_ctx`, `percent` |
+
+New `_SAFE_STATUSES` values: `rejected`, `timed_out`, `incomplete`.
+
+## 16. Deferred
+
+- **Parallel delegation.** It is moot on local Ollama today, because chat and embedding share one
+  `MODEL_INFERENCE_LOCK`.
+- **A Lead-selected `inputs: [T#]` list** choosing which earlier results a member receives.
+- **The same agent at two pipeline positions.**
+- **Hard-killing a running model call.** v1 stops at round boundaries.
+- **Full per-tool-round message capture for members.** v1 shows token growth and tool-call events.
+- **Retiring `builder_steps.js` and the `squad_developement/NNN` rule-flow runner** once the builder
+  covers them.
+
+## 17. Implementation order
+
+1. **Squad folders backend (built).** It covers:
+   - the root move, `squad.json`, the save with rollback, trash-based delete and migration;
+   - `SquadRegistry` reading folder definitions;
+   - the `lead` pattern in `SQUAD_PATTERNS` / `normalize_pattern`, with `ensure_runnable` refusing
+     to start it until phase 2.
+
+   Code: [../squads/logic_squad_folders.py](../squads/logic_squad_folders.py),
+   [../squads/logic_squads.py](../squads/logic_squads.py), and tests in
+   [../tests/test_squad_folders.py](../tests/test_squad_folders.py).
+2. **`LeadPattern(BasePattern)` in `logic_orchestration.py`:** context builder, per-cycle schema,
+   validator, ledger, loop, consolidation, and scratchpad entries. Raise `requirements.txt` to
+   `ollama>=0.4`.
+3. **`Agent.think`:** a `should_stop` hook and per-round `CONTEXT_USAGE`; extend run cancel to Lead
+   runs.
+4. **Telemetry and scratchpad:** the allow-list, the `after_version` query, and the new kinds.
+5. **The live Context window view,** plus auto-open from the builder, Squad Development and Runs.
+6. **Prompt Starter:** the `lead` / `lead_subagent` defaults, the Lead chain-fill instructions, and
+   the embedded draft mode.
+7. **The Squad folders builder UI:** canvas, inspector, edge drawing, layout and Test run. Route
+   "+ New squad" here.
+8. **Tests:**
+   - `tests/test_agents_and_squads.py`: mocked Lead replies covering a valid run, an illegal agent,
+     finish not allowed, retry exhaustion, each limit, timeout and cancel.
+   - `tests/test_interfaces.py` (the squad folders tests already patch `SQUAD_ROOT`): save with
+     rollback, trash delete, migration.

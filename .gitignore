@@ -28,6 +28,9 @@ workspace/saved_test_suites/results/
 # Extra library source folders: local paths on this computer
 library/library_paths.json
 
+# Deleted squad folders (moved here by the Squad folders page; restore by moving back)
+library/.trash/
+
 # Library sync state (which definitions the last startup saw)
 library/.library_index.json
 library/.subagent_index.json

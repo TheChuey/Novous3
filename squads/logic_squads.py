@@ -10,12 +10,22 @@ each concern; it never runs an LLM itself:
 - registered tools                 -> ``core_engine.tool_catalog``
 """
 
+import json
+import re
+from pathlib import Path
 from typing import Any
 
+import yaml
+
+from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
-from orchestration.logic_orchestration import CODE_SQUAD_ID, squad_registry
+from orchestration.logic_orchestration import CODE_SQUAD_ID, PROGRAMMATIC_SQUAD_STEPS, squad_registry
+from squads.logic_squad_folders import (
+    DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
+)
+from squads.schemas_squad_folders import FolderAgentDraft, SquadFolderSave
 from squads.schemas_squads import BlueprintValidation, SquadBlueprint, SquadMember
 
 # Tools the workflow uses for scratchpad inspection and member handoffs.
@@ -296,6 +306,291 @@ class SquadArchitect:
             created = squad_registry.create_subagent(agent_id, name, description, folder=folder)
             return self.describe_agent(created.get("subagent_id") or agent_id)
         raise ValueError(f"Unknown member kind: {kind}")
+
+    # --- Squad folders (library/squads/<id>/) ----------------------------------------
+
+    DEFAULT_MODEL = "qwen2.5-coder:14b"
+    _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._:/-]{1,100}$")
+    # Markdown frontmatter is read by a line parser that strips quotes but does not unescape.
+    _UNSAFE_LABEL = re.compile(r'["\\\r\n]')
+
+    def list_folders(self) -> list[dict[str, Any]]:
+        """Every squad folder with its registry state: what the Squad folders page lists."""
+        folders = squad_manager.list_squads()
+        squads = {squad["squad_id"]: squad for squad in squad_registry.list_squads()}
+        builtin = squad_manager.builtin_ids()
+        for entry in folders:
+            squad = squads.get(entry["id"])
+            entry["registered"] = squad is not None
+            entry["builtin"] = entry["id"] in builtin
+            entry["dedicated_pipeline"] = entry["id"] == CODE_SQUAD_ID
+            entry["health"] = squad["metrics"]["last_status"] if squad else ""
+            if squad and not entry["has_definition"]:
+                entry.update({
+                    "name": squad["name"], "description": squad.get("description", ""),
+                    "pattern": squad["default_pattern"], "lead": squad.get("primary_agent", ""),
+                    "members": len(squad.get("subagents", [])),
+                })
+        return folders
+
+    def create_folder(self, name: str, description: str = "") -> dict[str, Any]:
+        """A new, empty squad folder; refuses an id a registry-only squad already uses."""
+        squad_id = squad_manager.slug(name)
+        if squad_id and squad_registry.get_squad(squad_id) and not squad_manager.folder(squad_id).exists():
+            raise ValueError(f"A registered squad already uses the id '{squad_id}'; choose another name.")
+        return squad_manager.create_squad(name, description)
+
+    def folder_detail(self, squad_id: str) -> dict[str, Any]:
+        """A squad folder for the builder: its definition, pipeline and each node with its prompt."""
+        folder = squad_manager.folder(squad_id)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"Squad folder not found: {squad_id}")
+        data = squad_manager.read_definition(squad_id) or {}
+        registered = squad_registry.get_squad(squad_id)
+        if data.get("pattern"):
+            definition = dict(data)
+        else:
+            source = registered or {}
+            definition = {
+                "version": 1, "id": squad_id,
+                "name": data.get("name") or source.get("name") or squad_id,
+                "description": data.get("description", source.get("description", "")),
+                "objective": "", "pattern": source.get("default_pattern", ""),
+                "lead": source.get("primary_agent", ""), "members": list(source.get("subagents", [])),
+            }
+        lead = str(definition.get("lead") or "")
+        members = [str(member) for member in definition.get("members") or []]
+        stored = definition.get("pipeline")
+        pipeline = normalize_pipeline(stored) if isinstance(stored, dict) else derive_linear_pipeline(members)
+        nodes = {}
+        with library_sources.prefer_folder(folder):
+            for agent_id in [agent for agent in [lead, *members] if agent]:
+                nodes[agent_id] = self._folder_node(folder, agent_id)
+        return {
+            "squad": {**definition, "pipeline": pipeline},
+            "has_definition": bool(data.get("pattern")),
+            "registered": registered is not None,
+            "builtin": squad_id in squad_manager.builtin_ids(),
+            "dedicated_pipeline": squad_id == CODE_SQUAD_ID,
+            "pipeline_errors": validate_pipeline(pipeline, lead, members) if (lead or members) else [],
+            "nodes": nodes,
+        }
+
+    def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
+        if agent_id in PROGRAMMATIC_SQUAD_STEPS:
+            return {"id": agent_id, "kind": "programmatic", "name": agent_id, "in_folder": False}
+        node = self._describe_or_none(agent_id)
+        if node is None:
+            return {"id": agent_id, "missing": True}
+        kind = agent_library.definition_kind(agent_id)
+        path = agent_library._definition_file(kind, agent_id)
+        if kind == "prompt":
+            model = agent_library.load_agent_definition_from_md(path).model
+        else:
+            model = str(agent_library.parse_subagent_yaml(agent_id)[0].get("model") or "")
+        return {
+            **node, "model": model, "prompt": self.get_agent_prompt(agent_id) or "",
+            "in_folder": path.parent.resolve() == folder.resolve(),
+        }
+
+    def save_folder(self, squad_id: str, draft: SquadFolderSave) -> dict[str, Any]:
+        """Save the whole squad-builder draft: validate everything, write the agent files and then
+        squad.json. A failure part-way restores every file this call changed or created."""
+        folder = squad_manager.folder(squad_id)
+        if squad_id == CODE_SQUAD_ID:
+            raise ValueError("code-squad runs its own plan/build/test/fix pipeline and cannot be redefined here.")
+        plan, pipeline = self._plan_folder_save(folder, draft)
+        member_ids = [member.agent_id for member in draft.members]
+        created: list[Path] = []
+        backups: dict[Path, bytes] = {}
+        created_folder = not folder.exists()
+        definition_path = folder / DEFINITION_FILE
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if definition_path.exists():
+                backups[definition_path] = definition_path.read_bytes()
+            with library_sources.prefer_folder(folder):
+                for kind, agent, path, exists in plan:
+                    if exists:
+                        backups[path] = path.read_bytes()
+                        self._update_agent_file(kind, path, agent)
+                    else:
+                        self._create_agent_file(kind, path, agent)
+                        created.append(path)
+                    agent_library.set_agent_tools(kind, agent.agent_id, list(agent.tools), mode="agent")
+                    self._check_agent_file(kind, path, agent)
+                squad_registry._validate_definition(draft.name, draft.lead.agent_id, member_ids)
+            if definition_path not in backups:
+                created.append(definition_path)
+            squad_manager.write_definition(squad_id, {
+                "name": draft.name.strip(),
+                "description": draft.description.strip(),
+                "objective": draft.objective.strip(),
+                "pattern": "lead",
+                "lead": draft.lead.agent_id,
+                "members": member_ids,
+                "pipeline": pipeline,
+            })
+        except Exception:
+            for path, content in backups.items():
+                path.write_bytes(content)
+            for path in reversed(created):
+                path.unlink(missing_ok=True)
+            if created_folder and folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+            raise
+        return self.folder_detail(squad_id)
+
+    def _plan_folder_save(self, folder: Path, draft: SquadFolderSave) -> tuple[list[tuple], dict[str, Any]]:
+        """Check the whole draft before anything is written; every problem is reported at once."""
+        errors: list[str] = []
+        agents = [("prompt", draft.lead), *(("subagent", member) for member in draft.members)]
+        ids = [agent.agent_id for _, agent in agents]
+        repeated = sorted({agent_id for agent_id in ids if ids.count(agent_id) > 1})
+        if repeated:
+            errors.append(f"Each agent id may appear once (the lead is not a member): {', '.join(repeated)}.")
+        if not draft.name.strip():
+            errors.append("Squad name is required.")
+        plan = []
+        for kind, agent in agents:
+            label = "Lead" if kind == "prompt" else f"Member '{agent.agent_id}'"
+            if not agent_management._ID_PATTERN.match(agent.agent_id):
+                errors.append(f"{label}: ids use lowercase letters, digits, '-' or '_' (max 64).")
+                continue
+            if not agent.name.strip():
+                errors.append(f"{label}: a name is required.")
+            if self._UNSAFE_LABEL.search(agent.name) or self._UNSAFE_LABEL.search(agent.description):
+                errors.append(f"{label}: names and descriptions cannot contain double quotes, backslashes or line breaks.")
+            if agent.model and not self._MODEL_PATTERN.match(agent.model):
+                errors.append(f"{label}: '{agent.model}' is not a valid model name.")
+            if len(set(agent.tools)) != len(agent.tools):
+                errors.append(f"{label}: tools must not repeat.")
+            if "call_subagent" in agent.tools:
+                errors.append(f"{label}: call_subagent is not allowed; Novous starts squad agents itself.")
+            unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
+            if unknown:
+                errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
+            if kind == "subagent" and agent.agent_id in PROGRAMMATIC_SQUAD_STEPS:
+                if agent.tools:
+                    errors.append(f"{label} is a programmatic step and takes no tools.")
+                continue
+            local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
+            other = (agent_library.find_subagent_file if kind == "prompt" else agent_library.find_library_file)(agent.agent_id)
+            if other is not None:
+                wanted = "an agent (.md)" if kind == "prompt" else "a sub-agent (.yaml)"
+                errors.append(f"{label}: '{agent.agent_id}' already exists as {agent_library.display_path(other)}; "
+                              f"it must be {wanted}.")
+                continue
+            exists = local.is_file()
+            if not exists:
+                elsewhere = (agent_library.find_library_file if kind == "prompt" else agent_library.find_subagent_file)(agent.agent_id)
+                if elsewhere is not None:
+                    errors.append(f"{label}: id '{agent.agent_id}' is already used by "
+                                  f"{agent_library.display_path(elsewhere)}; choose another id.")
+                    continue
+                if not (agent.prompt or "").strip():
+                    errors.append(f"{label}: a new agent needs a prompt.")
+            plan.append((kind, agent, local, exists))
+        member_ids = [member.agent_id for member in draft.members]
+        raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
+        pipeline = normalize_pipeline(raw)
+        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids))
+        if errors:
+            raise ValueError("; ".join(dict.fromkeys(errors)))
+        return plan, pipeline
+
+    def _create_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        model = agent.model or self.DEFAULT_MODEL
+        name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
+        body = (agent.prompt or "").strip("\n")
+        if kind == "prompt":
+            text = "\n".join([
+                "---", f"id: {agent.agent_id}", f"name: {json.dumps(name, ensure_ascii=False)}",
+                f"description: {json.dumps(description, ensure_ascii=False)}", "mode: agent",
+                f"model: {json.dumps(model)}", "environment: workspace", "version: 1", "tools: []", "---",
+                "", body, "",
+            ])
+        else:
+            text = self._render_subagent({
+                "id": agent.agent_id, "name": name, "description": description, "type": "subagent",
+                "mode": "agent", "model": model, "environment": "workspace", "version": 1, "tools": [],
+            }, body)
+        with path.open("x", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+
+    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
+        text = path.read_text(encoding="utf-8")
+        if kind == "subagent":
+            data = yaml.safe_load(text) or {}
+            if not isinstance(data, dict):
+                raise ValueError(f"Sub-agent definition must be a YAML mapping: {path.name}")
+            body = str(data.pop("prompt", "") or "")
+            data.update({"id": agent.agent_id, "name": name, "description": description})
+            if agent.model:
+                data["model"] = agent.model
+            prompt = body if agent.prompt is None else agent.prompt.strip("\n")
+            path.write_text(self._render_subagent(data, prompt), encoding="utf-8", newline="")
+            return
+        newline = "\r\n" if "\r\n" in text else "\n"
+        lines = text.splitlines()
+        fields = [("name", name), ("description", description)] + ([("model", agent.model)] if agent.model else [])
+        for key, value in fields:
+            start, end = agent_library._yaml_bounds("prompt", lines)
+            lines = agent_library._replace_top_level_key(lines, start, end, key, [f"{key}: {json.dumps(value, ensure_ascii=False)}"])
+        if agent.prompt is not None:
+            prefix, _, layout = agent_library._split_prompt_body("prompt", lines)
+            lines = agent_library._join_prompt_body(prefix, ["", *agent.prompt.strip("\n").splitlines()], layout)
+        path.write_text(newline.join(lines) + newline, encoding="utf-8", newline="")
+
+    @staticmethod
+    def _render_subagent(meta: dict[str, Any], body: str) -> str:
+        """Sub-agent YAML with the prompt as a literal block when that round-trips exactly."""
+        head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, default_flow_style=False)
+        text = head + "prompt: |\n" + "".join(f"  {line}\n" if line else "\n" for line in body.splitlines())
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError:
+            parsed = None
+        if isinstance(parsed, dict) and str(parsed.get("prompt") or "").rstrip("\n") == body.rstrip("\n"):
+            return text
+        return yaml.safe_dump({**meta, "prompt": body}, sort_keys=False, allow_unicode=True, default_flow_style=False)
+
+    @staticmethod
+    def _check_agent_file(kind: str, path: Path, agent: FolderAgentDraft) -> None:
+        """Read the written file back the way a run will load it."""
+        if kind == "prompt":
+            profile = agent_library.load_agent_definition_from_md(path)
+            agent_id, name = profile.id, profile.name
+            prompt = agent_library._read_agent_markdown(path)[1]
+        else:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            agent_id, name, prompt = data.get("id"), data.get("name"), data.get("prompt")
+        if agent_id != agent.agent_id or name != " ".join(agent.name.split()):
+            raise ValueError(f"{path.name} did not read back with the saved id and name.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{path.name} has no prompt after saving.")
+
+    def delete_folder(self, name_or_id: str) -> dict[str, Any]:
+        """Move a squad folder to the trash and drop its registry entry. Refused for built-in squads
+        and while another squad still uses an agent stored in this folder."""
+        squad_id = squad_manager.resolve(name_or_id)
+        if squad_id is None:
+            raise FileNotFoundError(f"Squad not found: {name_or_id}")
+        if squad_id in squad_manager.builtin_ids():
+            raise ValueError(f"'{squad_id}' is a built-in squad and cannot be deleted.")
+        folder = squad_manager.folder(squad_id)
+        users = [
+            f"{squad['squad_id']} uses {agent_id}"
+            for squad in squad_registry.list_squads() if squad["squad_id"] != squad_id
+            for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]
+            if agent_id and ((folder / f"{agent_id}.md").is_file() or (folder / f"{agent_id}.yaml").is_file())
+        ]
+        if users:
+            raise ValueError(f"Other squads use agents stored in '{squad_id}': {'; '.join(users)}.")
+        result = squad_manager.delete_squad(squad_id)
+        result["unregistered"] = squad_registry.forget(squad_id)
+        return result
 
 
 squad_architect = SquadArchitect()

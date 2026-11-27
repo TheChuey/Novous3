@@ -1420,29 +1420,32 @@ class TestSquadFolderRoutes(unittest.TestCase):
             paths,
             {
                 "/api/squads",
+                "/api/squads/{squad_id}",
                 "/api/squads/create",
                 "/api/squads/rename",
                 "/api/squads/delete",
             },
         )
 
-    def test_squad_folder_routes_create_rename_and_delete_metadata(self):
+    def test_squad_folder_routes_create_rename_and_delete_to_trash(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch.object(squad_manager, "SQUAD_ROOT", Path(temp_dir)):
+            root, trash = Path(temp_dir) / "squads", Path(temp_dir) / ".trash"
+            with patch.object(squad_manager, "SQUAD_ROOT", root), patch.object(squad_manager, "TRASH_ROOT", trash):
                 client = TestClient(app)
                 response = client.post(
                     "/api/squads/create",
                     json={"name": "Research Team", "description": "Research work"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertTrue((Path(temp_dir) / "research-team" / "squad.json").is_file())
+                self.assertTrue((root / "research-team" / "squad.json").is_file())
 
+                # Renaming changes the display name only; the folder id stays.
                 response = client.post(
                     "/api/squads/rename",
                     json={"name": "Research Team", "new_name": "Review Team"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["squad"]["id"], "review-team")
+                self.assertEqual(response.json()["squad"]["id"], "research-team")
 
                 response = client.get("/api/squads")
                 self.assertEqual(response.status_code, 200)
@@ -1450,7 +1453,8 @@ class TestSquadFolderRoutes(unittest.TestCase):
 
                 response = client.post("/api/squads/delete", json={"name": "Review Team"})
                 self.assertEqual(response.status_code, 200)
-                self.assertFalse((Path(temp_dir) / "review-team").exists())
+                self.assertFalse((root / "research-team").exists())
+                self.assertEqual(len(list(trash.glob("research-team-*"))), 1)
 
 
 if __name__ == "__main__":

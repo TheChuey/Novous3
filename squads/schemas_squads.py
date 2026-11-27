@@ -4,7 +4,8 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-SquadPattern = Literal["sequential", "fanout", "router"]
+# 'lead' is accepted so the registry can explain that Lead squads live in squad folders.
+SquadPattern = Literal["sequential", "fanout", "router", "lead"]
 MemberKind = Literal["agent", "subagent"]
 
 

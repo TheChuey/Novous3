@@ -38,7 +38,8 @@ export function renderWorkspaceView(container) {
               </div>
               <div class="toolbar-row">
                 <button class="btn btn-sm" type="button" data-open-squads>Open squads</button>
-                <button class="btn btn-sm btn-danger" type="button" data-delete-squad="${esc(squad.name)}">Delete</button>
+                ${squad.builtin ? '' : `<button class="btn btn-sm btn-danger" type="button"
+                  data-delete-squad="${esc(squad.id)}" data-squad-name="${esc(squad.name)}">Delete</button>`}
               </div>
             </li>`).join('')
             || '<li class="text-muted small">No squad folders yet.</li>'}
@@ -81,11 +82,12 @@ export function renderWorkspaceView(container) {
     }
     const deleteButton = event.target.closest('[data-delete-squad]');
     if (!deleteButton) return;
-    const name = deleteButton.dataset.deleteSquad;
-    if (!confirm(`Delete squad folder "${name}"? This cannot be undone.`)) return;
+    const squadId = deleteButton.dataset.deleteSquad;
+    const name = deleteButton.dataset.squadName || squadId;
+    if (!confirm(`Delete squad "${name}"? Its folder, including its agent files, moves to library/.trash.`)) return;
     deleteButton.disabled = true;
     try {
-      await Api.deleteSquad(name);
+      await Api.deleteSquad(squadId);
       await refreshSquads();
       renderWorkspaceView(container);
     } catch (error) {
