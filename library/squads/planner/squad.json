@@ -1,5 +1,84 @@
 {
+  "version": 1,
+  "id": "planner",
   "name": "Planner",
-  "description": "",
-  "id": "planner"
+  "description": "Helps make plans",
+  "objective": "Answer the user's task and report the findings back in nicely formatted text",
+  "pattern": "lead",
+  "lead": "lead_planning_architect",
+  "members": [
+    "questionnaire",
+    "knowledge_retrieval_filler",
+    "requirement_clarifier",
+    "timeline_detail_expander"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "questionnaire"
+      },
+      {
+        "agent": "knowledge_retrieval_filler"
+      },
+      {
+        "agent": "requirement_clarifier"
+      },
+      {
+        "agent": "timeline_detail_expander"
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "questionnaire"
+      ],
+      [
+        "questionnaire",
+        "knowledge_retrieval_filler"
+      ],
+      [
+        "knowledge_retrieval_filler",
+        "requirement_clarifier"
+      ],
+      [
+        "requirement_clarifier",
+        "timeline_detail_expander"
+      ],
+      [
+        "timeline_detail_expander",
+        "FINISH"
+      ]
+    ],
+    "limits": {},
+    "layout": {
+      "lead_planning_architect": {
+        "x": 450.0,
+        "y": 60.0
+      },
+      "START": {
+        "x": 60.0,
+        "y": 290.0
+      },
+      "questionnaire": {
+        "x": 212.0,
+        "y": 290.0
+      },
+      "knowledge_retrieval_filler": {
+        "x": 364.0,
+        "y": 290.0
+      },
+      "requirement_clarifier": {
+        "x": 516.0,
+        "y": 290.0
+      },
+      "timeline_detail_expander": {
+        "x": 668.0,
+        "y": 290.0
+      },
+      "FINISH": {
+        "x": 820.0,
+        "y": 290.0
+      }
+    }
+  }
 }
