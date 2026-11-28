@@ -76,10 +76,31 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
     agent's file moves to `library/.trash` on save.
 - **Order of execution:** a strip under the canvas shows the numbered steps. Drag them, or use ‹ ›, to
   reorder; the pipeline follows. Each sub-agent also has a "Step n of m" choice.
-- **Inspector:** per agent, the name, role, model, call limit, timeout, tools and prompt. The tools come
-  from every category except `call_subagent`. **New tool…** builds a tool in the Tool Builder and gives
-  it to that agent.
-- **Prompt Starter:** clicking an agent opens its prompt in the pop-out window.
+- **Inspector:** per agent, the name, description, model, call limit, timeout, tools and prompt. The
+  tools come from every category except `call_subagent`. **New tool…** builds a tool in the Tool
+  Builder and gives it to that agent.
+- **Squad Prompt Starter:** clicking an agent (or the toolbar's **Squad Starter**) opens a pop-up for
+  designing the Lead and its sub-agents, with the prompt in the Monaco editor.
+  - **Roster:** the Lead, then the sub-agents that report to it. Clicking one switches to it.
+  - **Setup** follows the squad pattern: name, role, description, the squad objective and
+    responsibilities (the Lead) or reports to (a sub-agent), and tools. Role and Responsibilities are the prompt's own sections.
+    **Draft with AI** suggests text for them and for the description.
+  - **Build** writes the prompt's remaining sections one at a time, in order.
+    - Each section is written with the sections before it as context and the rule not to repeat
+      them.
+    - A reply that still repeats earlier lines is flagged.
+    - **+ Section** injects a new section into the build, and it can be saved for reuse.
+    - Replies use `###` sub-headings and plain text: no numbered lists, bold, italics or backticks.
+  - **Output format** puts a standard format into `## Output Format`: Text, Markdown or HTML,
+    optionally with a structure such as the built-in Universal Agent Handoff or one you saved.
+  - **Tidy format** converts sections written earlier into that style.
+  - Names and descriptions turn straight quotes into “ ” and line breaks into spaces as you type,
+    because the save refuses them.
+  - **What it remembers:** every edit goes into the squad's draft as you type. It reopens on the agent,
+    tab and step you left.
+  - **Save squad** saves from the pop-up.
+- **Prompt Starter:** the inspector's **Open in Prompt Starter** opens the general Prompt Starter in
+  its pop-out window.
   - The agent's name, role and tools show as frontmatter, so **+ Add tools** works for sub-agents.
   - Edits come back to the builder by themselves.
   - **Save squad** saves from the window.
@@ -89,6 +110,9 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
   - Until then, unsaved work is kept as a draft (`.builder-draft.json`, gitignored).
   - The draft is restored when the squad is reopened, even while the squad is still incomplete.
 - **Test run:** saves if needed, starts the run and opens the live squad scratchpad.
+- **Scratchpad** (under the squad list): the Chat Console's **View scratchpad**, **Save scratchpad**
+  and **Clear scratchpad** buttons for the agent scratchpad, built from the same shared module
+  (`agent_scratchpad.js`).
 - **Layout:** the page uses the whole window. Drag the bars between the squad list, the canvas and the
   inspector to resize them.
 

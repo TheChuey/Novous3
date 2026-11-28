@@ -1,8 +1,8 @@
 # Novous — Master Copy
 
-Complete source copy of the Novous repository — 201 files.
+Complete source copy of the Novous repository — 207 files.
 Date: 2026-11-27
-Commit: 1557a5e
+Commit: 1e979aa
 
 ## `README.md`
 ````markdown
@@ -7456,6 +7456,7 @@ class DirectoryListing(BaseModel):
   <link rel="stylesheet" href="/static/css/test_panel.css">
   <link rel="stylesheet" href="/static/css/codebuilder.css">
   <link rel="stylesheet" href="/static/css/squads.css">
+  <link rel="stylesheet" href="/static/css/squad_starter.css">
 </head>
 <body class="bg-dark text-light">
   <div id="app" class="app-container">
@@ -8571,6 +8572,149 @@ body.codebuilder-modal-open {
 @media (max-width: 720px) {
   .sp-ctx { grid-template-columns: 1fr; }
   .sp-ctx-timeline { grid-auto-flow: column; grid-auto-columns: minmax(8rem, 1fr); overflow-x: auto; }
+}
+
+```
+
+## `frontend/static/css/squad_starter.css`
+```css
+/* ---------- Squad Prompt Starter (frontend/static/js/squad_starter/) ----------
+ * [ roster | Setup / Build | divider | prompt (Monaco) ] in a dialog over the Squad folders builder.
+ * The window buttons reuse .sd-wc-btn from squads.css. */
+.ss-dialog { width: min(1500px, 96vw); max-width: 96vw; height: 92vh; max-height: 92vh; padding: 0; overflow: hidden;
+  color: var(--text-main); background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 10px; color-scheme: dark; }
+.ss-dialog::backdrop { background: rgba(0, 0, 0, .7); }
+.ss-dialog[open] { display: flex; flex-direction: column; }
+.ss-dialog.ss-maximized { width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; margin: 0; border-radius: 0; }
+.ss-spacer { flex: 1 1 auto; }
+
+.ss-head, .ss-foot { display: flex; align-items: center; gap: .6rem; padding: .6rem .9rem; background: var(--bg-elev); }
+.ss-head { border-bottom: 1px solid var(--border-color); }
+.ss-foot { border-top: 1px solid var(--border-color); }
+.ss-title { display: flex; align-items: baseline; gap: .7rem; min-width: 0; }
+.ss-title h2 { margin: 0; font-size: 1.05rem; white-space: nowrap; }
+.ss-title .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ss-model { display: flex; align-items: center; gap: .4rem; color: var(--text-muted); }
+.ss-model .form-select { width: auto; min-width: 11rem; max-width: 16rem; padding: .25rem .5rem; }
+.ss-window { display: flex; gap: .15rem; }
+
+.ss-body { flex: 1 1 auto; min-height: 0; display: grid;
+  grid-template-columns: 13.5rem minmax(280px, var(--ss-design, 30rem)) 10px minmax(340px, 1fr); }
+
+/* Roster: the Lead, then its sub-agents */
+.ss-roster { overflow: auto; padding: .7rem .6rem; border-right: 1px solid var(--border-color); background: var(--bg-dark); }
+.ss-roster-title { margin: .2rem .2rem .4rem; font-size: .72rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); }
+.ss-roster-title .small { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.ss-roster-list { list-style: none; margin: 0 0 .9rem; padding: 0; display: grid; gap: .3rem; }
+.ss-agent { width: 100%; display: flex; align-items: center; gap: .55rem; padding: .45rem .5rem; text-align: left; cursor: pointer;
+  color: var(--text-main); background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 7px; }
+.ss-agent:hover { border-color: var(--primary); }
+.ss-agent.is-current { border-color: var(--primary); box-shadow: inset 3px 0 0 var(--primary); background: var(--bg-elev); }
+.ss-agent-text { display: grid; min-width: 0; }
+.ss-agent-text strong, .ss-agent-text .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ss-dot { flex: 0 0 auto; width: .6rem; height: .6rem; border-radius: 50%; background: var(--text-muted); }
+.ss-dot.is-done { background: var(--success); }
+.ss-dot.is-partial { background: var(--warning); }
+.ss-dot.is-empty { background: transparent; border: 2px solid var(--text-muted); }
+
+/* Design: Setup and Build tabs */
+.ss-design { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ss-tabs { display: flex; gap: .2rem; padding: .5rem .8rem 0; border-bottom: 1px solid var(--border-color); }
+.ss-tab { padding: .45rem .9rem; color: var(--text-muted); background: transparent; border: 1px solid transparent; border-bottom: none;
+  border-radius: 7px 7px 0 0; cursor: pointer; font: inherit; font-weight: 600; }
+.ss-tab:hover { color: var(--text-main); }
+.ss-tab.is-active { color: var(--text-main); background: var(--bg-elev); border-color: var(--border-color); }
+.ss-panel { flex: 1 1 auto; overflow: auto; padding: .8rem; display: grid; align-content: start; gap: .75rem; }
+.ss-hint { margin: 0; padding: .45rem .6rem; background: var(--bg-elev); border-left: 3px solid var(--primary); border-radius: 6px; }
+.ss-field { display: grid; gap: .3rem; }
+.ss-field-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.ss-field-head label, .ss-field > .small:first-child { font-weight: 600; }
+.ss-field-head .ss-ai { margin-left: auto; }
+.ss-field textarea { resize: vertical; }
+.ss-link { justify-self: start; padding: 0; color: var(--primary); background: none; border: none; cursor: pointer; font: inherit; text-decoration: underline; }
+.ss-chips, .ss-saved { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.ss-chip { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .25rem .15rem .55rem; font-size: .8rem;
+  background: var(--bg-elev); border: 1px solid var(--border-color); border-radius: 999px; }
+.ss-chip button { width: 1.2rem; height: 1.2rem; padding: 0; line-height: 1; color: var(--text-muted); background: none; border: none; border-radius: 50%; cursor: pointer; }
+.ss-chip button:hover { color: var(--danger); background: rgba(239, 68, 68, .12); }
+.ss-chip .ss-chip-pick { width: auto; height: auto; color: var(--text-main); }
+.ss-chip .ss-chip-pick:hover { color: var(--primary); background: none; }
+.ss-setup-actions { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; padding-top: .3rem; }
+.ss-row { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.ss-card { display: grid; gap: .55rem; padding: .7rem; background: var(--bg-dark); border: 1px solid var(--border-color); border-radius: 8px; }
+.ss-card label { display: grid; gap: .25rem; }
+.ss-card p { margin: 0; }
+.ss-busy::before { content: ''; display: inline-block; width: .75rem; height: .75rem; margin-right: .45rem; vertical-align: -1px;
+  border: 2px solid var(--primary); border-right-color: transparent; border-radius: 50%; animation: ss-spin .8s linear infinite; }
+@keyframes ss-spin { to { transform: rotate(360deg); } }
+.ss-warn { padding: .5rem .65rem; font-size: .85rem; background: rgba(245, 158, 11, .1); border: 1px solid rgba(245, 158, 11, .45); border-radius: 6px; }
+.ss-warn ul { margin: .3rem 0; padding-left: 1.1rem; }
+
+/* Build: progress, the outline of sections, the current step */
+.ss-progress { display: flex; align-items: center; gap: .6rem; }
+.ss-progress progress { flex: 1 1 auto; height: .5rem; accent-color: var(--primary); }
+.ss-outline { list-style: none; margin: 0; padding: 0; display: grid; gap: .2rem; }
+.ss-step button { width: 100%; display: flex; align-items: center; gap: .5rem; padding: .32rem .5rem; text-align: left; cursor: pointer;
+  color: var(--text-main); background: transparent; border: 1px solid transparent; border-radius: 6px; font: inherit; }
+.ss-step button:hover { background: var(--bg-elev); }
+.ss-step-state { margin-left: auto; }
+.ss-step-icon { flex: 0 0 auto; width: 1rem; text-align: center; font-size: .8rem; }
+.ss-step.is-written .ss-step-icon::before, .ss-step.is-new .ss-step-icon::before { content: '✓'; color: var(--success); }
+.ss-step.is-new button { background: rgba(34, 197, 94, .07); }
+.ss-step.is-current .ss-step-icon::before { content: '▶'; color: var(--primary); }
+.ss-step.is-current button { border-color: var(--primary); background: var(--bg-elev); font-weight: 600; }
+.ss-step.is-todo .ss-step-icon::before { content: '○'; color: var(--text-muted); }
+.ss-step.is-skipped .ss-step-icon::before { content: '⤼'; color: var(--warning); }
+.ss-step.is-skipped span:nth-child(2) { color: var(--text-muted); text-decoration: line-through; }
+.ss-step.is-auto .ss-step-icon::before { content: '⚙'; color: var(--text-muted); }
+.ss-step.is-auto button, .ss-step.is-written button { color: var(--text-muted); }
+.ss-step-title { margin: 0; font-size: .95rem; }
+.ss-step-title code { font-size: .75rem; color: var(--text-muted); }
+.ss-context-note { color: var(--text-muted); }
+.ss-done strong { color: var(--success); }
+
+/* Divider and prompt editor */
+.ss-divider { position: relative; cursor: col-resize; touch-action: none; }
+.ss-divider::before { content: ''; position: absolute; top: .5rem; bottom: .5rem; left: 50%; width: 2px; transform: translateX(-50%);
+  background: var(--border-color); border-radius: 2px; transition: background .12s, width .12s; }
+.ss-divider:hover::before, .ss-divider:focus-visible::before, .ss-divider.is-dragging::before { width: 4px; background: var(--primary); }
+.ss-divider:focus { outline: none; }
+.ss-prompt { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--border-color); }
+.ss-prompt-bar { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; padding: .5rem .7rem; border-bottom: 1px solid var(--border-color); }
+.ss-prompt-bar [aria-pressed="true"] { border-color: var(--primary); color: var(--primary); }
+.ss-editor { flex: 1 1 auto; min-height: 0; position: relative; }
+.ss-editor > p { padding: .8rem; }
+.ss-textarea { width: 100%; height: 100%; resize: none; border: none; border-radius: 0; font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; }
+.ss-writing-line { background: rgba(59, 130, 246, .12); }
+.ss-writing-gutter { background: var(--primary); width: 3px !important; margin-left: 3px; }
+
+/* Popovers inside the dialog: tools, + Section */
+.ss-popover { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; padding: 1rem; background: rgba(0, 0, 0, .55); }
+.ss-popover[hidden] { display: none; }
+.ss-pop-card { width: min(560px, 100%); max-height: 85%; overflow: auto; display: grid; gap: .6rem; padding: 1rem;
+  background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 10px; box-shadow: 0 18px 50px rgba(0, 0, 0, .5); }
+.ss-pop-card h3 { margin: 0; font-size: 1rem; }
+.ss-pop-card p { margin: 0; }
+.ss-pop-card label { display: grid; gap: .25rem; }
+.ss-pop-card .ss-check { display: flex; align-items: center; gap: .45rem; }
+.ss-tool-groups { display: grid; gap: .5rem; max-height: 50vh; overflow: auto; }
+.ss-tool-groups fieldset { margin: 0; padding: .4rem .6rem; border: 1px solid var(--border-color); border-radius: 6px; }
+.ss-tool { display: flex !important; align-items: center; gap: .4rem; padding: .1rem 0; cursor: pointer; }
+.ss-tool[hidden] { display: none !important; }
+.ss-pop-card.ss-pop-wide { width: min(760px, 100%); }
+
+/* Output format picker (Build's Output Format step and the prompt bar's "Output format") */
+.ss-format { display: grid; gap: .55rem; }
+.ss-format .ss-check { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
+.ss-format-card { display: grid; gap: .5rem; padding: .6rem; background: var(--bg-elev); border: 1px solid var(--border-color); border-radius: 7px; }
+.ss-format-card > p { margin: 0; }
+.ss-format-preview { font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: .8rem; white-space: pre; overflow: auto; }
+.ss-format-preview[readonly] { color: var(--text-muted); background: var(--bg-dark); }
+.ss-or { margin: .2rem 0 0; }
+
+@media (max-width: 1100px) {
+  .ss-body { grid-template-columns: 11rem minmax(260px, var(--ss-design, 24rem)) 10px minmax(280px, 1fr); }
+  .ss-model .form-select { min-width: 8rem; }
 }
 
 ```
@@ -10111,6 +10255,9 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .sf-folder.is-selected .sf-folder-open { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
 .sf-folder-delete { width: 1.8rem; color: var(--text-muted); background: transparent; border: 1px solid var(--border-color); border-radius: 6px; cursor: pointer; }
 .sf-folder-delete:hover { color: var(--danger); border-color: var(--danger); }
+/* The Chat Console's Scratchpad buttons (test_panel.css), under the squad list; one column when narrow. */
+.sf-scratchpad { margin-top: .9rem; }
+.sf-scratchpad .test-group-buttons { grid-template-columns: repeat(auto-fill, minmax(min(135px, 100%), 1fr)); }
 .sf-stage { display: grid; gap: .55rem; min-width: 0; }
 .sf-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
 .sf-title { font-size: 1rem; overflow-wrap: anywhere; }
@@ -12167,6 +12314,524 @@ export function runHealthHtml(stats) {
 
 ```
 
+## `frontend/static/js/agent_scratchpad.js`
+````javascript
+/**
+ * The Agent Scratchpad: sub-agent results, retrieved evidence, recent file reads and the latest
+ * workspace map (scratchpadMemory), plus a chat session's own entries.
+ *
+ * Shared by the Chat Console's "Chat & test controls" panel and the Squad folders page, which both
+ * offer the same three actions: View, Save (.md) and Clear.
+ *
+ *   const pad = createAgentScratchpad({ host, getChatSessionId, notify });
+ *   pad.open();          // View Scratchpad
+ *   pad.save(event);     // Save Scratchpad (click handler: disables its button while saving)
+ *   pad.clear(event);    // Clear Scratchpad (asks first)
+ */
+import { Api } from './api.js';
+import { appendMarkdown } from './markdown.js';
+import { setupScratchpadReader } from './scratchpad_reader.js';
+import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
+
+/** Saved sub-agent results, oldest first, including the latest one if history lacks it. */
+function scratchpadSubagentHistory(memory) {
+  const subagentHistory = Array.isArray(memory.subagent_history)
+    ? [...memory.subagent_history]
+    : [];
+  const latestSubagent = memory.latest_subagent_result;
+  if (
+    latestSubagent
+    && typeof latestSubagent === 'object'
+    && Object.keys(latestSubagent).length
+    && !subagentHistory.some(entry => entry.updated_at === latestSubagent.updated_at)
+  ) {
+    subagentHistory.push(latestSubagent);
+  }
+  return subagentHistory;
+}
+
+export function formatScratchpadMarkdown(memory) {
+  const lines = ['# Agent Scratchpad', '', `Exported: ${new Date().toLocaleString()}`, ''];
+  const subagentHistory = scratchpadSubagentHistory(memory);
+
+  lines.push('## Sub-agent Results', '');
+  if (!subagentHistory.length) {
+    lines.push('No sub-agent results are currently saved.', '');
+  } else {
+    subagentHistory.slice().reverse().forEach((entry, index) => {
+      const payload = entry.payload && typeof entry.payload === 'object'
+        ? entry.payload
+        : {};
+      lines.push(
+        `### ${index === 0 ? 'Latest: ' : ''}${entry.subagent_id || 'Unknown sub-agent'}`,
+        '',
+        `- **Status:** ${entry.status || 'unknown'}`,
+        `- **Task type:** ${entry.task_type || 'unspecified'}`
+      );
+      if (entry.updated_at) lines.push(`- **Updated:** ${entry.updated_at}`);
+      if (payload.query) lines.push(`- **Query:** ${String(payload.query).replace(/\r?\n/g, ' ')}`);
+      if (payload.knowledge_branch_name) {
+        lines.push(`- **Knowledge branch:** ${payload.knowledge_branch_name}`);
+      }
+      if (payload.knowledge_branch_id) {
+        lines.push(`- **Knowledge branch ID:** ${payload.knowledge_branch_id}`);
+      }
+      if (payload.error) lines.push(`- **Error:** ${payload.error}`);
+      if (payload.skipped_incompatible_chunks) {
+        lines.push(`- **Skipped incompatible vectors:** ${payload.skipped_incompatible_chunks}`);
+      }
+
+      const RETRIEVAL_KEYS = ['query', 'knowledge_branch_name', 'knowledge_branch_id', 'error',
+        'skipped_incompatible_chunks', 'results'];
+      const extraPayload = Object.fromEntries(
+        Object.entries(payload).filter(([key]) => !RETRIEVAL_KEYS.includes(key))
+      );
+      if (typeof entry.payload === 'string' && entry.payload.trim()) {
+        lines.push('', '```', entry.payload, '```');
+      } else if (Object.keys(extraPayload).length) {
+        lines.push('', '```json', JSON.stringify(extraPayload, null, 2), '```');
+      }
+
+      const results = Array.isArray(payload.results) ? payload.results : [];
+      if (results.length) {
+        lines.push('', `#### Retrieved passages (${results.length})`, '');
+        results.forEach((result, resultIndex) => {
+          lines.push(`##### ${resultIndex + 1}. ${result.path || 'Retrieved passage'}`);
+          if (result.score !== undefined && Number.isFinite(Number(result.score))) {
+            lines.push('', `- **Relevance:** ${Number(result.score).toFixed(4)}`);
+          }
+          if (result.chunk_index !== undefined) {
+            lines.push(`- **Chunk:** ${result.chunk_index}`);
+          }
+          lines.push('', '###### Passage', '');
+          const content = String(result.content || '');
+          const longestFence = Math.max(
+            0,
+            ...Array.from(content.matchAll(/`+/g), match => match[0].length)
+          );
+          const fence = '`'.repeat(Math.max(3, longestFence + 1));
+          lines.push(fence, content || '(No passage text returned.)', fence, '');
+        });
+      } else {
+        lines.push('', entry.status === 'nothing_found'
+          ? 'Retrieval completed without relevant passages.'
+          : 'No retrieved passages were saved.', '');
+      }
+      if (index < subagentHistory.length - 1) lines.push('---', '');
+    });
+  }
+
+  const reads = Array.isArray(memory.read_history)
+    ? memory.read_history
+    : (memory.latest_read ? [memory.latest_read] : []);
+  lines.push('## Recent File Reads', '');
+  if (!reads.length) {
+    lines.push('No file reads are currently saved.', '');
+  } else {
+    reads.forEach((entry, index) => {
+      if (index) lines.push('---', '');
+      lines.push(`### ${entry.path || 'Unknown file'}`, '');
+      if (entry.updated_at) lines.push(`- **Read at:** ${entry.updated_at}`);
+      if (entry.request) lines.push(`- **Request:** ${String(entry.request).replace(/\r?\n/g, ' ')}`);
+      lines.push('', '#### Contents', '');
+      const content = String(entry.content || '');
+      const longestFence = Math.max(
+        0,
+        ...Array.from(content.matchAll(/`+/g), match => match[0].length)
+      );
+      const fence = '`'.repeat(Math.max(3, longestFence + 1));
+      lines.push(fence, content, fence, '');
+    });
+  }
+
+  lines.push('## Latest Workspace Map', '');
+  if (memory.latest_map?.tree) {
+    lines.push(`Requested path: ${memory.latest_map.requested_path || 'Workspace root'}`, '');
+    const renderNode = (node, depth = 0) => {
+      const indent = '  '.repeat(depth);
+      (node.children || []).forEach(child => {
+        const label = child.type === 'directory' ? `**${child.name}/**` : child.name;
+        lines.push(`${indent}- ${label}${child.path ? ` — \`${child.path}\`` : ''}`);
+        if (child.type === 'directory') renderNode(child, depth + 1);
+      });
+    };
+    lines.push(`- **${memory.latest_map.tree.name || 'Workspace'}/**`);
+    renderNode(memory.latest_map.tree);
+    lines.push('');
+  } else {
+    lines.push('No workspace map is currently saved.', '');
+  }
+
+  return lines.join('\n');
+}
+
+// --- Dialog rendering ------------------------------------------------------------------------
+
+function scratchpadSection(title, count) {
+  const section = document.createElement('section');
+  section.className = 'scratchpad-section';
+  const heading = document.createElement('h3');
+  heading.textContent = count === undefined ? title : `${title} (${count})`;
+  section.appendChild(heading);
+  return section;
+}
+
+function emptyNote(text) {
+  const empty = document.createElement('p');
+  empty.className = 'text-muted';
+  empty.textContent = text;
+  return empty;
+}
+
+function renderSubagentEntry(entry, open) {
+  const payload = entry.payload && typeof entry.payload === 'object' ? entry.payload : {};
+  const details = document.createElement('details');
+  details.className = 'scratchpad-read';
+  details.dataset.readerItem = '';
+  details.open = open;
+  const summary = document.createElement('summary');
+  const statusValue = String(entry.status || 'unknown');
+  const status = document.createElement('span');
+  status.className = `badge ${statusValue === 'success' ? 'badge-success' : statusValue === 'error' ? 'badge-danger' : 'badge-warning'}`;
+  status.textContent = statusValue;
+  const timestamp = entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '';
+  const label = document.createElement('span');
+  label.textContent = [entry.subagent_id || 'Unknown sub-agent', entry.task_type || '', timestamp]
+    .filter(Boolean).join(' · ');
+  summary.append(status, ' ', label);
+  details.appendChild(summary);
+
+  if (payload.query) {
+    const query = document.createElement('p');
+    query.className = 'scratchpad-result-query';
+    query.textContent = `Query: ${payload.query}`;
+    details.appendChild(query);
+  }
+  if (payload.knowledge_branch_name) {
+    const branch = document.createElement('p');
+    branch.className = 'text-muted small';
+    branch.textContent = `Knowledge branch: ${payload.knowledge_branch_name}`;
+    details.appendChild(branch);
+  }
+  if (payload.error) {
+    const error = document.createElement('p');
+    error.className = 'text-danger';
+    error.textContent = payload.error;
+    details.appendChild(error);
+  }
+
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  // Payloads from other sub-agents and from write_agent_scratchpad have their own keys
+  // (for example "answers" and "summary"); show them instead of claiming nothing was saved.
+  const RETRIEVAL_KEYS = new Set(['query', 'knowledge_branch_name', 'error', 'results']);
+  const extra = entry.payload && typeof entry.payload === 'object'
+    ? Object.fromEntries(Object.entries(entry.payload).filter(([key]) => !RETRIEVAL_KEYS.has(key)))
+    : entry.payload;
+  const hasExtra = typeof extra === 'string' ? extra.trim() !== '' : !!extra && Object.keys(extra).length > 0;
+  if (!results.length && hasExtra) {
+    const content = document.createElement('pre');
+    content.className = 'scratchpad-payload';
+    content.textContent = typeof extra === 'string' ? extra : JSON.stringify(extra, null, 2);
+    details.appendChild(content);
+    return details;
+  }
+  if (!results.length) {
+    details.appendChild(emptyNote(statusValue === 'nothing_found'
+      ? 'Retrieval completed; no relevant passages were found.'
+      : statusValue === 'error'
+        ? 'Retrieval failed. See the error above.'
+        : 'No retrieved passages were saved.'));
+    return details;
+  }
+  const count = document.createElement('p');
+  count.className = 'text-muted small';
+  count.textContent = `${results.length} retrieved passage${results.length === 1 ? '' : 's'}`;
+  details.appendChild(count);
+  results.forEach((result, index) => {
+    const passage = document.createElement('details');
+    passage.className = 'scratchpad-read scratchpad-result';
+    passage.open = open && index === 0;
+    const passageSummary = document.createElement('summary');
+    const score = Number.isFinite(Number(result.score))
+      ? ` · relevance ${Number(result.score).toFixed(3)}`
+      : '';
+    passageSummary.textContent = `${index + 1}. ${result.path || 'Retrieved passage'}${score}`;
+    const excerpt = document.createElement('pre');
+    excerpt.textContent = result.content || '';
+    passage.append(passageSummary, excerpt);
+    details.appendChild(passage);
+  });
+  return details;
+}
+
+function renderChatScratchpadEntries(entries) {
+  const section = scratchpadSection('Current chat entries', entries.length);
+  if (!entries.length) {
+    section.appendChild(emptyNote('No entries are saved in this chat.'));
+    return section;
+  }
+  entries.forEach((entry, index) => {
+    const details = document.createElement('details');
+    details.className = 'scratchpad-read';
+    details.dataset.readerItem = '';
+    details.open = index === 0;
+    const summary = document.createElement('summary');
+    const timestamp = entry.created_at ? new Date(entry.created_at).toLocaleString() : '';
+    summary.textContent = [entry.author || 'Unknown agent', entry.title || '', timestamp]
+      .filter(Boolean).join(' · ');
+    const content = document.createElement('div');
+    content.className = 'prompt-rich-markdown';
+    appendMarkdown(content, String(entry.content || ''));
+    details.append(summary, content);
+    section.appendChild(details);
+  });
+  return section;
+}
+
+/** The workspace map as a folder tree; clicking a file opens it in the editor (onOpen runs first). */
+function createScratchpadTreeNode(node, onOpen, isRoot = false) {
+  const list = document.createElement('ul');
+  list.className = 'scratchpad-tree-list';
+  (node.children || []).forEach(child => {
+    const item = document.createElement('li');
+    if (child.type === 'directory') {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = `📁 ${child.name}`;
+      details.append(summary, createScratchpadTreeNode(child, onOpen));
+      item.appendChild(details);
+    } else {
+      const openFile = document.createElement('button');
+      openFile.type = 'button';
+      openFile.className = 'scratchpad-file-link';
+      openFile.textContent = `📄 ${child.name}`;
+      openFile.title = child.path;
+      openFile.addEventListener('click', () => {
+        if (document.getElementById('app')) {
+          window.dispatchEvent(new CustomEvent('novous:open-editor', {
+            detail: { path: child.path, managedFile: true }
+          }));
+        } else {
+          const params = new URLSearchParams({ path: child.path, managed: '1' });
+          window.location.assign(`/editor?${params}`);
+        }
+        onOpen();
+      });
+      item.appendChild(openFile);
+    }
+    list.appendChild(item);
+  });
+  if (isRoot) {
+    const root = document.createElement('details');
+    root.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = `📁 ${node.name || 'Workspace'}`;
+    root.append(summary, list);
+    return root;
+  }
+  return list;
+}
+
+/**
+ * Build the Agent Scratchpad dialog inside `host` and return its three actions.
+ *
+ * @param {Object}   options
+ * @param {Element}  options.host               Where the dialog lives; it goes when the host's page is replaced.
+ * @param {Function} [options.getChatSessionId] The chat session whose own entries to show, or '' for none.
+ * @param {Function} [options.notify]           Shows a one-line outcome of Save and Clear to the user.
+ * @param {string}   [options.prefsKey]         localStorage prefix for the reader's text size.
+ */
+export function createAgentScratchpad({
+  host, getChatSessionId = () => '', notify = () => {}, prefsKey = 'novous2.chat.scratchpad.',
+}) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'scratchpad-dialog reader-dialog';
+  dialog.innerHTML = `
+    <div class="scratchpad-dialog-head">
+      <div>
+        <h2>Agent Scratchpad</h2>
+        <p class="text-muted small">Sub-agent results, retrieved evidence, recent file reads, and the latest workspace map. Drag the bottom-right corner to resize.</p>
+      </div>
+      <div class="root-management-actions">
+        <button type="button" class="btn btn-sm" data-scratchpad-refresh>Refresh</button>
+        <button type="button" class="btn btn-sm" data-scratchpad-close aria-label="Close">Close</button>
+      </div>
+    </div>
+    <div data-scratchpad-toolbar></div>
+    <p class="small text-danger" data-scratchpad-status role="status" hidden></p>
+    <div class="scratchpad-content" data-scratchpad-content></div>`;
+  host.appendChild(dialog);
+  const content = dialog.querySelector('[data-scratchpad-content]');
+  const statusLine = dialog.querySelector('[data-scratchpad-status]');
+  const toolbar = dialog.querySelector('[data-scratchpad-toolbar]');
+
+  function showStatus(message) {
+    statusLine.textContent = message;
+    statusLine.hidden = false;
+  }
+
+  const reader = setupScratchpadReader({
+    content,
+    toolbar,
+    prefsKey,
+    title: 'Agent Scratchpad',
+    filenameBase: 'novous-agent-scratchpad',
+    getMarkdown: async () => formatScratchpadMarkdown(await Api.getAgentScratchpad()),
+    onError: error => showStatus(error.message),
+  });
+
+  /** chatEntries is null when there is no chat session (its section is left out). */
+  function render(memory, chatEntries = null) {
+    content.replaceChildren();
+    const chatSection = chatEntries ? renderChatScratchpadEntries(chatEntries) : null;
+    const subagents = scratchpadSubagentHistory(memory).reverse();
+    const reads = Array.isArray(memory.read_history)
+      ? memory.read_history
+      : (memory.latest_read ? [memory.latest_read] : []);
+
+    const subagentSection = scratchpadSection('Sub-agent results', subagents.length);
+    if (!subagents.length) subagentSection.appendChild(emptyNote('No sub-agent results are saved.'));
+    subagents.forEach((entry, index) => subagentSection.appendChild(renderSubagentEntry(entry, index === 0)));
+
+    const readsSection = scratchpadSection('Recent file reads', reads.length);
+    if (!reads.length) readsSection.appendChild(emptyNote('No file reads are saved.'));
+    [...reads].reverse().forEach((entry, index) => {
+      const details = document.createElement('details');
+      details.className = 'scratchpad-read';
+      details.dataset.readerItem = '';
+      details.open = index === 0;
+      const summary = document.createElement('summary');
+      const timestamp = entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '';
+      summary.textContent = [entry.path || 'Unknown file', timestamp].filter(Boolean).join(' · ');
+      const request = document.createElement('p');
+      request.className = 'text-muted small';
+      request.textContent = entry.request ? `Request: ${entry.request}` : 'No request context.';
+      const body = document.createElement('pre');
+      body.textContent = entry.content || '';
+      details.append(summary, request, body);
+      readsSection.appendChild(details);
+    });
+
+    const mapSection = scratchpadSection('Latest workspace map');
+    if (memory.latest_map?.tree) {
+      const path = document.createElement('p');
+      path.className = 'text-muted small';
+      path.textContent = memory.latest_map.requested_path || 'Workspace root';
+      const tree = document.createElement('div');
+      tree.className = 'scratchpad-tree';
+      tree.dataset.readerItem = '';
+      tree.appendChild(createScratchpadTreeNode(memory.latest_map.tree, () => dialog.close(), true));
+      mapSection.append(path, tree);
+    } else {
+      mapSection.appendChild(emptyNote('No workspace map is saved.'));
+    }
+
+    const sections = [
+      ...(chatSection ? [[`Current chat entries (${chatEntries.length})`, chatSection]] : []),
+      [`Sub-agent results (${subagents.length})`, subagentSection],
+      [`File reads (${reads.length})`, readsSection],
+      ['Workspace map', mapSection],
+    ];
+    const nav = document.createElement('nav');
+    nav.className = 'reader-nav';
+    nav.setAttribute('aria-label', 'Scratchpad sections');
+    sections.forEach(([label, section]) => {
+      const jump = document.createElement('button');
+      jump.type = 'button';
+      jump.textContent = label;
+      jump.addEventListener('click', () => section.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      nav.appendChild(jump);
+    });
+    content.append(nav, ...sections.map(([, section]) => section));
+    reader.refresh();
+  }
+
+  async function load() {
+    statusLine.hidden = true;
+    content.textContent = 'Loading scratchpad…';
+    try {
+      const sessionId = getChatSessionId();
+      const [memory, chatScratchpad] = await Promise.all([
+        Api.getAgentScratchpad(),
+        sessionId ? Api.getChatScratchpad(sessionId) : null,
+      ]);
+      render(memory, chatScratchpad ? chatScratchpad.entries || [] : null);
+    } catch (error) {
+      content.textContent = `Could not load scratchpad: ${error.message}`;
+    }
+  }
+
+  async function open() {
+    dialog.showModal();
+    await load();
+  }
+
+  dialog.querySelector('[data-scratchpad-close]').addEventListener('click', () => dialog.close());
+  dialog.querySelector('[data-scratchpad-refresh]').addEventListener('click', load);
+
+  attachScratchpadSwitcher({
+    toolbar,
+    content,
+    nativeControls: [],
+    currentStore: 'chat',
+    onRestore: load,
+    onNativeClear: async () => {
+      const sessionId = getChatSessionId();
+      if (sessionId) {
+        if (!confirm("Clear this chat's scratchpad entries? This cannot be undone.")) return;
+        await Api.clearChatScratchpad(sessionId);
+      } else {
+        if (!confirm('Clear all saved sub-agent results, file reads, and workspace maps? This cannot be undone.')) return;
+        await Api.clearAgentScratchpad();
+      }
+      await load();
+      showStatus('Scratchpad cleared.');
+    },
+  });
+
+  async function save(event) {
+    const button = event?.currentTarget;
+    if (button) button.disabled = true;
+    try {
+      const memory = await Api.getAgentScratchpad();
+      const date = new Date().toISOString().slice(0, 10);
+      await Api.saveMarkdown(
+        formatScratchpadMarkdown(memory),
+        `novous-agent-scratchpad-${date}.md`
+      );
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      notify(`Could not save scratchpad: ${error.message}`, 'danger');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function clear(event) {
+    if (!window.confirm('Clear all saved sub-agent results, file reads, and workspace maps? This cannot be undone.')) return;
+    const button = event?.currentTarget;
+    if (button) button.disabled = true;
+    try {
+      await Api.clearAgentScratchpad();
+      if (dialog.open) await load();
+      notify('Agent scratchpad cleared.');
+    } catch (error) {
+      notify(`Could not clear scratchpad: ${error.message}`, 'danger');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  /** Reload the dialog if it is showing (e.g. after an agent reply may have added entries). */
+  function refreshIfOpen() {
+    return dialog.open ? load() : Promise.resolve();
+  }
+
+  return { open, save, clear, refreshIfOpen };
+}
+
+````
+
 ## `frontend/static/js/api.js`
 ```javascript
 /**
@@ -12895,6 +13560,16 @@ export const Api = {
   async generateStarterText(model, prompt) {
     return send('POST', '/api/squad-development/prompt-starter/generate', { model, prompt });
   },
+  // Saved Prompt Starter choices ({ VARIABLE: [values] }): pre-prompts, saved squad sections, ...
+  async getStarterChoices() {
+    return (await get('/api/squad-development/prompt-starter/choices')).choices || {};
+  },
+  async addStarterChoice(variable, value) {
+    return (await send('POST', '/api/squad-development/prompt-starter/choices', { variable, value })).choices || {};
+  },
+  async removeStarterChoice(variable, value) {
+    return (await send('POST', '/api/squad-development/prompt-starter/choices/delete', { variable, value })).choices || {};
+  },
 
   // --- MCP servers (mcpServers component) ---
   async getMcpServers() {
@@ -13036,151 +13711,18 @@ boot();
 ```
 
 ## `frontend/static/js/chat.js`
-````javascript
+```javascript
 import { Api } from './api.js';
 import { createIcon, iconSvg } from './icons.js';
 import { appendMarkdown } from './markdown.js';
 import { ragWarningNodes } from './rag_warnings.js';
 import { loadKnowledgeCoverage, renderKnowledgeTree } from './knowledge_tree.js';
-import { setupScratchpadReader } from './scratchpad_reader.js';
-import { attachScratchpadSwitcher } from './scratchpad_switcher.js';
+import { createAgentScratchpad } from './agent_scratchpad.js';
 import { setupSidePanels } from './side_panels.js';
 import { buildTestPanel } from './test_panel.js';
 import { contextChipText, contextLevel, renderContextReport, summarizeReport } from './context_window.js';
 import { openTestSuiteRunner } from './test_suite_runner.js';
 import { renderTree } from './tree.js';
-
-/** Saved sub-agent results, oldest first, including the latest one if history lacks it. */
-function scratchpadSubagentHistory(memory) {
-  const subagentHistory = Array.isArray(memory.subagent_history)
-    ? [...memory.subagent_history]
-    : [];
-  const latestSubagent = memory.latest_subagent_result;
-  if (
-    latestSubagent
-    && typeof latestSubagent === 'object'
-    && Object.keys(latestSubagent).length
-    && !subagentHistory.some(entry => entry.updated_at === latestSubagent.updated_at)
-  ) {
-    subagentHistory.push(latestSubagent);
-  }
-  return subagentHistory;
-}
-
-export function formatScratchpadMarkdown(memory) {
-  const lines = ['# Agent Scratchpad', '', `Exported: ${new Date().toLocaleString()}`, ''];
-  const subagentHistory = scratchpadSubagentHistory(memory);
-
-  lines.push('## Sub-agent Results', '');
-  if (!subagentHistory.length) {
-    lines.push('No sub-agent results are currently saved.', '');
-  } else {
-    subagentHistory.slice().reverse().forEach((entry, index) => {
-      const payload = entry.payload && typeof entry.payload === 'object'
-        ? entry.payload
-        : {};
-      lines.push(
-        `### ${index === 0 ? 'Latest: ' : ''}${entry.subagent_id || 'Unknown sub-agent'}`,
-        '',
-        `- **Status:** ${entry.status || 'unknown'}`,
-        `- **Task type:** ${entry.task_type || 'unspecified'}`
-      );
-      if (entry.updated_at) lines.push(`- **Updated:** ${entry.updated_at}`);
-      if (payload.query) lines.push(`- **Query:** ${String(payload.query).replace(/\r?\n/g, ' ')}`);
-      if (payload.knowledge_branch_name) {
-        lines.push(`- **Knowledge branch:** ${payload.knowledge_branch_name}`);
-      }
-      if (payload.knowledge_branch_id) {
-        lines.push(`- **Knowledge branch ID:** ${payload.knowledge_branch_id}`);
-      }
-      if (payload.error) lines.push(`- **Error:** ${payload.error}`);
-      if (payload.skipped_incompatible_chunks) {
-        lines.push(`- **Skipped incompatible vectors:** ${payload.skipped_incompatible_chunks}`);
-      }
-
-      const RETRIEVAL_KEYS = ['query', 'knowledge_branch_name', 'knowledge_branch_id', 'error',
-        'skipped_incompatible_chunks', 'results'];
-      const extraPayload = Object.fromEntries(
-        Object.entries(payload).filter(([key]) => !RETRIEVAL_KEYS.includes(key))
-      );
-      if (typeof entry.payload === 'string' && entry.payload.trim()) {
-        lines.push('', '```', entry.payload, '```');
-      } else if (Object.keys(extraPayload).length) {
-        lines.push('', '```json', JSON.stringify(extraPayload, null, 2), '```');
-      }
-
-      const results = Array.isArray(payload.results) ? payload.results : [];
-      if (results.length) {
-        lines.push('', `#### Retrieved passages (${results.length})`, '');
-        results.forEach((result, resultIndex) => {
-          lines.push(`##### ${resultIndex + 1}. ${result.path || 'Retrieved passage'}`);
-          if (result.score !== undefined && Number.isFinite(Number(result.score))) {
-            lines.push('', `- **Relevance:** ${Number(result.score).toFixed(4)}`);
-          }
-          if (result.chunk_index !== undefined) {
-            lines.push(`- **Chunk:** ${result.chunk_index}`);
-          }
-          lines.push('', '###### Passage', '');
-          const content = String(result.content || '');
-          const longestFence = Math.max(
-            0,
-            ...Array.from(content.matchAll(/`+/g), match => match[0].length)
-          );
-          const fence = '`'.repeat(Math.max(3, longestFence + 1));
-          lines.push(fence, content || '(No passage text returned.)', fence, '');
-        });
-      } else {
-        lines.push('', entry.status === 'nothing_found'
-          ? 'Retrieval completed without relevant passages.'
-          : 'No retrieved passages were saved.', '');
-      }
-      if (index < subagentHistory.length - 1) lines.push('---', '');
-    });
-  }
-
-  const reads = Array.isArray(memory.read_history)
-    ? memory.read_history
-    : (memory.latest_read ? [memory.latest_read] : []);
-  lines.push('## Recent File Reads', '');
-  if (!reads.length) {
-    lines.push('No file reads are currently saved.', '');
-  } else {
-    reads.forEach((entry, index) => {
-      if (index) lines.push('---', '');
-      lines.push(`### ${entry.path || 'Unknown file'}`, '');
-      if (entry.updated_at) lines.push(`- **Read at:** ${entry.updated_at}`);
-      if (entry.request) lines.push(`- **Request:** ${String(entry.request).replace(/\r?\n/g, ' ')}`);
-      lines.push('', '#### Contents', '');
-      const content = String(entry.content || '');
-      const longestFence = Math.max(
-        0,
-        ...Array.from(content.matchAll(/`+/g), match => match[0].length)
-      );
-      const fence = '`'.repeat(Math.max(3, longestFence + 1));
-      lines.push(fence, content, fence, '');
-    });
-  }
-
-  lines.push('## Latest Workspace Map', '');
-  if (memory.latest_map?.tree) {
-    lines.push(`Requested path: ${memory.latest_map.requested_path || 'Workspace root'}`, '');
-    const renderNode = (node, depth = 0) => {
-      const indent = '  '.repeat(depth);
-      (node.children || []).forEach(child => {
-        const label = child.type === 'directory' ? `**${child.name}/**` : child.name;
-        lines.push(`${indent}- ${label}${child.path ? ` — \`${child.path}\`` : ''}`);
-        if (child.type === 'directory') renderNode(child, depth + 1);
-      });
-    };
-    lines.push(`- **${memory.latest_map.tree.name || 'Workspace'}/**`);
-    renderNode(memory.latest_map.tree);
-    lines.push('');
-  } else {
-    lines.push('No workspace map is currently saved.', '');
-  }
-
-  return lines.join('\n');
-}
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -13278,21 +13820,6 @@ export function renderChatView(container) {
         </div>
       </aside>
     </div>
-    <dialog id="chat-scratchpad-dialog" class="scratchpad-dialog reader-dialog">
-      <div class="scratchpad-dialog-head">
-        <div>
-          <h2>Agent Scratchpad</h2>
-          <p class="text-muted small">Sub-agent results, retrieved evidence, recent file reads, and the latest workspace map. Drag the bottom-right corner to resize.</p>
-        </div>
-        <div class="root-management-actions">
-          <button type="button" class="btn btn-sm" data-scratchpad-refresh>Refresh</button>
-          <button type="button" class="btn btn-sm" data-scratchpad-close aria-label="Close">Close</button>
-        </div>
-      </div>
-      <div id="chat-scratchpad-toolbar"></div>
-      <p id="chat-scratchpad-status" class="small text-danger" role="status" hidden></p>
-      <div id="chat-scratchpad-content" class="scratchpad-content"></div>
-    </dialog>
     <dialog id="chat-knowledge-catalog-dialog" class="scratchpad-dialog">
       <div class="scratchpad-dialog-head">
         <div>
@@ -13388,20 +13915,11 @@ export function renderChatView(container) {
   const sessionInfo = container.querySelector('#chat-session-info');
   const modelSelect = container.querySelector('#chat-model-select');
   const modelCount = container.querySelector('#model-count');
-  const scratchpadDialog = container.querySelector('#chat-scratchpad-dialog');
-  const scratchpadContent = container.querySelector('#chat-scratchpad-content');
-  const scratchpadStatus = container.querySelector('#chat-scratchpad-status');
-  const scratchpadReader = setupScratchpadReader({
-    content: scratchpadContent,
-    toolbar: container.querySelector('#chat-scratchpad-toolbar'),
-    prefsKey: 'novous2.chat.scratchpad.',
-    title: 'Agent Scratchpad',
-    filenameBase: 'novous-agent-scratchpad',
-    getMarkdown: async () => formatScratchpadMarkdown(await Api.getAgentScratchpad()),
-    onError: error => {
-      scratchpadStatus.textContent = error.message;
-      scratchpadStatus.hidden = false;
-    },
+  // View / Save / Clear Scratchpad, shared with the Squad folders page (agent_scratchpad.js).
+  const scratchpad = createAgentScratchpad({
+    host: container,
+    getChatSessionId: () => `chat-${agentSelect.value}`,
+    notify: message => appendMessage('system', message),
   });
   const chatMain = container.querySelector('.chat-main');
   const chatLayout = container.querySelector('.chat-layout');
@@ -13421,274 +13939,6 @@ export function renderChatView(container) {
         resizer: container.querySelector('.chat-resizer[data-resize="controls"]'),
         toggle: container.querySelector('#chat-controls-toggle'),
       },
-    },
-  });
-
-  function scratchpadSection(title, count) {
-    const section = document.createElement('section');
-    section.className = 'scratchpad-section';
-    const heading = document.createElement('h3');
-    heading.textContent = count === undefined ? title : `${title} (${count})`;
-    section.appendChild(heading);
-    return section;
-  }
-
-  function emptyNote(text) {
-    const empty = document.createElement('p');
-    empty.className = 'text-muted';
-    empty.textContent = text;
-    return empty;
-  }
-
-  function renderSubagentEntry(entry, open) {
-    const payload = entry.payload && typeof entry.payload === 'object' ? entry.payload : {};
-    const details = document.createElement('details');
-    details.className = 'scratchpad-read';
-    details.dataset.readerItem = '';
-    details.open = open;
-    const summary = document.createElement('summary');
-    const statusValue = String(entry.status || 'unknown');
-    const status = document.createElement('span');
-    status.className = `badge ${statusValue === 'success' ? 'badge-success' : statusValue === 'error' ? 'badge-danger' : 'badge-warning'}`;
-    status.textContent = statusValue;
-    const timestamp = entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '';
-    const label = document.createElement('span');
-    label.textContent = [entry.subagent_id || 'Unknown sub-agent', entry.task_type || '', timestamp]
-      .filter(Boolean).join(' · ');
-    summary.append(status, ' ', label);
-    details.appendChild(summary);
-
-    if (payload.query) {
-      const query = document.createElement('p');
-      query.className = 'scratchpad-result-query';
-      query.textContent = `Query: ${payload.query}`;
-      details.appendChild(query);
-    }
-    if (payload.knowledge_branch_name) {
-      const branch = document.createElement('p');
-      branch.className = 'text-muted small';
-      branch.textContent = `Knowledge branch: ${payload.knowledge_branch_name}`;
-      details.appendChild(branch);
-    }
-    if (payload.error) {
-      const error = document.createElement('p');
-      error.className = 'text-danger';
-      error.textContent = payload.error;
-      details.appendChild(error);
-    }
-
-    const results = Array.isArray(payload.results) ? payload.results : [];
-    // Payloads from other sub-agents and from write_agent_scratchpad have their own keys
-    // (for example "answers" and "summary"); show them instead of claiming nothing was saved.
-    const RETRIEVAL_KEYS = new Set(['query', 'knowledge_branch_name', 'error', 'results']);
-    const extra = entry.payload && typeof entry.payload === 'object'
-      ? Object.fromEntries(Object.entries(entry.payload).filter(([key]) => !RETRIEVAL_KEYS.has(key)))
-      : entry.payload;
-    const hasExtra = typeof extra === 'string' ? extra.trim() !== '' : !!extra && Object.keys(extra).length > 0;
-    if (!results.length && hasExtra) {
-      const content = document.createElement('pre');
-      content.className = 'scratchpad-payload';
-      content.textContent = typeof extra === 'string' ? extra : JSON.stringify(extra, null, 2);
-      details.appendChild(content);
-      return details;
-    }
-    if (!results.length) {
-      details.appendChild(emptyNote(statusValue === 'nothing_found'
-        ? 'Retrieval completed; no relevant passages were found.'
-        : statusValue === 'error'
-          ? 'Retrieval failed. See the error above.'
-          : 'No retrieved passages were saved.'));
-      return details;
-    }
-    const count = document.createElement('p');
-    count.className = 'text-muted small';
-    count.textContent = `${results.length} retrieved passage${results.length === 1 ? '' : 's'}`;
-    details.appendChild(count);
-    results.forEach((result, index) => {
-      const passage = document.createElement('details');
-      passage.className = 'scratchpad-read scratchpad-result';
-      passage.open = open && index === 0;
-      const passageSummary = document.createElement('summary');
-      const score = Number.isFinite(Number(result.score))
-        ? ` · relevance ${Number(result.score).toFixed(3)}`
-        : '';
-      passageSummary.textContent = `${index + 1}. ${result.path || 'Retrieved passage'}${score}`;
-      const excerpt = document.createElement('pre');
-      excerpt.textContent = result.content || '';
-      passage.append(passageSummary, excerpt);
-      details.appendChild(passage);
-    });
-    return details;
-  }
-
-  function renderChatScratchpadEntries(entries) {
-    const section = scratchpadSection('Current chat entries', entries.length);
-    if (!entries.length) {
-      section.appendChild(emptyNote('No entries are saved in this chat.'));
-      return section;
-    }
-    entries.forEach((entry, index) => {
-      const details = document.createElement('details');
-      details.className = 'scratchpad-read';
-      details.dataset.readerItem = '';
-      details.open = index === 0;
-      const summary = document.createElement('summary');
-      const timestamp = entry.created_at ? new Date(entry.created_at).toLocaleString() : '';
-      summary.textContent = [entry.author || 'Unknown agent', entry.title || '', timestamp]
-        .filter(Boolean).join(' · ');
-      const content = document.createElement('div');
-      content.className = 'prompt-rich-markdown';
-      appendMarkdown(content, String(entry.content || ''));
-      details.append(summary, content);
-      section.appendChild(details);
-    });
-    return section;
-  }
-
-  function renderScratchpad(memory, chatEntries = []) {
-    scratchpadContent.replaceChildren();
-    const chatSection = renderChatScratchpadEntries(chatEntries);
-    const subagents = scratchpadSubagentHistory(memory).reverse();
-    const reads = Array.isArray(memory.read_history)
-      ? memory.read_history
-      : (memory.latest_read ? [memory.latest_read] : []);
-
-    const subagentSection = scratchpadSection('Sub-agent results', subagents.length);
-    if (!subagents.length) subagentSection.appendChild(emptyNote('No sub-agent results are saved.'));
-    subagents.forEach((entry, index) => subagentSection.appendChild(renderSubagentEntry(entry, index === 0)));
-
-    const readsSection = scratchpadSection('Recent file reads', reads.length);
-    if (!reads.length) readsSection.appendChild(emptyNote('No file reads are saved.'));
-    [...reads].reverse().forEach((entry, index) => {
-      const details = document.createElement('details');
-      details.className = 'scratchpad-read';
-      details.dataset.readerItem = '';
-      details.open = index === 0;
-      const summary = document.createElement('summary');
-      const timestamp = entry.updated_at ? new Date(entry.updated_at).toLocaleString() : '';
-      summary.textContent = [entry.path || 'Unknown file', timestamp].filter(Boolean).join(' · ');
-      const request = document.createElement('p');
-      request.className = 'text-muted small';
-      request.textContent = entry.request ? `Request: ${entry.request}` : 'No request context.';
-      const content = document.createElement('pre');
-      content.textContent = entry.content || '';
-      details.append(summary, request, content);
-      readsSection.appendChild(details);
-    });
-
-    const mapSection = scratchpadSection('Latest workspace map');
-    if (memory.latest_map?.tree) {
-      const path = document.createElement('p');
-      path.className = 'text-muted small';
-      path.textContent = memory.latest_map.requested_path || 'Workspace root';
-      const tree = document.createElement('div');
-      tree.className = 'scratchpad-tree';
-      tree.dataset.readerItem = '';
-      tree.appendChild(createScratchpadTreeNode(memory.latest_map.tree, true));
-      mapSection.append(path, tree);
-    } else {
-      mapSection.appendChild(emptyNote('No workspace map is saved.'));
-    }
-
-    const nav = document.createElement('nav');
-    nav.className = 'reader-nav';
-    nav.setAttribute('aria-label', 'Scratchpad sections');
-    [
-      [`Current chat entries (${chatEntries.length})`, chatSection],
-      [`Sub-agent results (${subagents.length})`, subagentSection],
-      [`File reads (${reads.length})`, readsSection],
-      ['Workspace map', mapSection],
-    ].forEach(([label, section]) => {
-      const jump = document.createElement('button');
-      jump.type = 'button';
-      jump.textContent = label;
-      jump.addEventListener('click', () => section.scrollIntoView({ behavior: 'smooth', block: 'start' }));
-      nav.appendChild(jump);
-    });
-    scratchpadContent.append(nav, chatSection, subagentSection, readsSection, mapSection);
-    scratchpadReader.refresh();
-  }
-
-  function createScratchpadTreeNode(node, isRoot = false) {
-    const list = document.createElement('ul');
-    list.className = 'scratchpad-tree-list';
-    (node.children || []).forEach(child => {
-      const item = document.createElement('li');
-      if (child.type === 'directory') {
-        const details = document.createElement('details');
-        const summary = document.createElement('summary');
-        summary.textContent = `📁 ${child.name}`;
-        details.append(summary, createScratchpadTreeNode(child));
-        item.appendChild(details);
-      } else {
-        const openFile = document.createElement('button');
-        openFile.type = 'button';
-        openFile.className = 'scratchpad-file-link';
-        openFile.textContent = `📄 ${child.name}`;
-        openFile.title = child.path;
-        openFile.addEventListener('click', () => {
-          if (document.getElementById('app')) {
-            window.dispatchEvent(new CustomEvent('novous:open-editor', {
-              detail: { path: child.path, managedFile: true }
-            }));
-          } else {
-            const params = new URLSearchParams({ path: child.path, managed: '1' });
-            window.location.assign(`/editor?${params}`);
-          }
-          scratchpadDialog.close();
-        });
-        item.appendChild(openFile);
-      }
-      list.appendChild(item);
-    });
-    if (isRoot) {
-      const root = document.createElement('details');
-      root.open = true;
-      const summary = document.createElement('summary');
-      summary.textContent = `📁 ${node.name || 'Workspace'}`;
-      root.append(summary, list);
-      return root;
-    }
-    return list;
-  }
-
-  async function loadScratchpad() {
-    scratchpadStatus.hidden = true;
-    scratchpadContent.textContent = 'Loading scratchpad…';
-    try {
-      const sessionId = `chat-${agentSelect.value}`;
-      const [memory, chatScratchpad] = await Promise.all([
-        Api.getAgentScratchpad(),
-        Api.getChatScratchpad(sessionId),
-      ]);
-      renderScratchpad(memory, chatScratchpad.entries || []);
-    } catch (error) {
-      scratchpadContent.textContent = `Could not load scratchpad: ${error.message}`;
-    }
-  }
-
-  async function openScratchpad() {
-    scratchpadDialog.showModal();
-    await loadScratchpad();
-  }
-
-  container.querySelector('[data-scratchpad-close]').addEventListener('click', () => {
-    scratchpadDialog.close();
-  });
-  container.querySelector('[data-scratchpad-refresh]').addEventListener('click', loadScratchpad);
-
-  attachScratchpadSwitcher({
-    toolbar: container.querySelector('#chat-scratchpad-toolbar'),
-    content: scratchpadContent,
-    nativeControls: [],
-    currentStore: 'chat',
-    onRestore: loadScratchpad,
-    onNativeClear: async () => {
-      if (!confirm("Clear this chat's scratchpad entries? This cannot be undone.")) return;
-      await Api.clearChatScratchpad(`chat-${agentSelect.value}`);
-      await loadScratchpad();
-      scratchpadStatus.textContent = 'Scratchpad cleared.';
-      scratchpadStatus.hidden = false;
     },
   });
 
@@ -14144,39 +14394,6 @@ export function renderChatView(container) {
       submit.disabled = false;
     }
   });
-
-  async function saveScratchpad(event) {
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      const memory = await Api.getAgentScratchpad();
-      const date = new Date().toISOString().slice(0, 10);
-      await Api.saveMarkdown(
-        formatScratchpadMarkdown(memory),
-        `novous-agent-scratchpad-${date}.md`
-      );
-    } catch (error) {
-      if (error.name === 'AbortError') return;
-      appendMessage('system', `Could not save scratchpad: ${error.message}`);
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  async function clearScratchpad(event) {
-    if (!window.confirm('Clear all saved sub-agent results, file reads, and workspace maps? This cannot be undone.')) return;
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      await Api.clearAgentScratchpad();
-      if (scratchpadDialog.open) renderScratchpad({});
-      appendMessage('system', 'Agent scratchpad cleared.');
-    } catch (error) {
-      appendMessage('system', `Could not clear scratchpad: ${error.message}`);
-    } finally {
-      button.disabled = false;
-    }
-  }
 
   let agents = [];
   let installedModels = [];
@@ -14635,10 +14852,10 @@ export function renderChatView(container) {
     wipeChat,
     viewContext: openContext,
     runTestSuite: openTodoSuite,
-    viewScratchpad: openScratchpad,
+    viewScratchpad: scratchpad.open,
     viewKnowledgeCatalog: openKnowledgeCatalog,
-    saveScratchpad,
-    clearScratchpad,
+    saveScratchpad: scratchpad.save,
+    clearScratchpad: scratchpad.clear,
     viewRag: openRag
   });
   // Messages from a pop-out Test Suite window appear in this chat.
@@ -14731,7 +14948,7 @@ export function renderChatView(container) {
       appendMessage('assistant', res.reply);
       if (res.context) updateContextChip(res.context);
       if (res.health) updateToolsChip(res.health);
-      if (scratchpadDialog.open) await loadScratchpad();
+      await scratchpad.refreshIfOpen();
       if (contextDialog.open) await loadContext();
     } catch (err) {
       removeMessage(thinkingId);
@@ -15030,7 +15247,7 @@ function openQuestionDialogModal(requestId, questions) {
   document.body.appendChild(overlay);
 }
 
-````
+```
 
 ## `frontend/static/js/code_view.js`
 ```javascript
@@ -17357,6 +17574,7 @@ import { groupTools } from './tool_categories.js';
 import { chooseLibraryFolder, folderSegment } from './folder_picker.js';
 export { currentToolNames, replaceToolVariables, setFrontmatterFields } from './starter_draft.js';
 import { currentToolNames, replaceToolVariables, setFrontmatterFields, splitDraftDefinition, withDraftFrontmatter } from './starter_draft.js';
+import { LEAD_VARIABLE_PREPROMPTS, STARTER_VARIABLE_DESCRIPTIONS, STARTER_VARIABLE_PREPROMPTS } from './starter_prompts.js';
 
 const VARIABLE = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
 
@@ -17373,58 +17591,6 @@ export const BUILTIN_TEMPLATES = {
 export function templateKind(value) {
   return BUILTIN_TEMPLATES[value]?.kind || 'agent';
 }
-
-// What each standard agent-prompt variable means; sent to the LLM so generated
-// text and appended context are understood in their role within the prompt.
-const STARTER_VARIABLE_DESCRIPTIONS = {
-  'AGENT NAME': "The agent's display name.",
-  'AGENT ID': "The agent's unique file id (lowercase, hyphenated).",
-  'DESCRIPTION': 'A short description of what the agent does.',
-  'ROLE': 'Who the agent is and its primary responsibility.',
-  'PURPOSE': 'The specific goal this agent must accomplish.',
-  'RESPONSIBILITIES': 'The list of duties the agent is responsible for.',
-  'EXECUTION INSTRUCTIONS': 'Step-by-step instructions the agent follows when performing its task.',
-  'BOUNDARIES': 'Restrictions: what the agent must not do.',
-  'COMMUNICATION': 'How the agent reports and communicates results.',
-  'SUB-AGENT NAME': "The sub-agent's display name.",
-  'GOAL': 'The goal the agent works toward.',
-  'TASK': 'The task to send to a sub-agent.',
-  'OUTPUT FORMAT': 'The format the agent must use for its final answer.',
-  'CONDITION': 'When the action should happen.',
-  'TOOL REMINDER': "A short reminder appended to the end of the agent's user message every turn, "
-    + 'telling it how to correctly use its tools (remind_every_turn in the frontmatter).',
-  'SQUAD NAME': 'The name of the squad this Lead coordinates.',
-  'SQUAD OBJECTIVE': 'What the squad as a whole must accomplish.',
-  'SQUAD AGENTS': "The squad's sub-agents, one line each: name, id, what it does and its tools. "
-    + 'It only mentions the agents; Novous starts them, so it never contains call syntax.',
-  'INSTRUCTIONS': 'Step-by-step instructions the sub-agent follows for the task the Lead assigns.',
-};
-
-// While the Lead template is open, these replace the generic chain-fill pre-prompts.
-const LEAD_VARIABLE_PREPROMPTS = {
-  'RESPONSIBILITIES': 'Write the Responsibilities section for a squad Lead: a bullet list of 3-6 duties for '
-    + 'coordinating the agents below toward the objective. Do not mention tools, function calls or how agents are invoked.',
-  'EXECUTION INSTRUCTIONS': "Write the Execution Instructions section for a squad Lead: a short numbered list describing "
-    + "how the Lead reviews each agent's result, chooses the next agent the pipeline allows or decides the objective is met, "
-    + 'and when to stop because it cannot be met. Do not mention tools, JSON or how agents are invoked.',
-};
-
-// Default pre-prompts the chain-fill wizard starts each variable with.
-const STARTER_VARIABLE_PREPROMPTS = {
-  'ROLE': 'Write the Role section for this agent: who the agent is and its primary responsibility, in 2-4 sentences addressed to the agent ("You are…").',
-  'PURPOSE': 'Write the Purpose section: the specific goal this agent must accomplish, in 1-3 sentences.',
-  'RESPONSIBILITIES': 'Write the Responsibilities section: a bullet list of 3-6 concrete duties this agent is responsible for.',
-  'EXECUTION INSTRUCTIONS': 'Write the Execution Instructions section: a short numbered list of steps the agent follows when performing its task.',
-  'BOUNDARIES': 'Write the Boundaries section: a bullet list of restrictions describing what the agent must not do.',
-  'COMMUNICATION': 'Write the Communication section: a short bullet list of how the agent reports and communicates results.',
-  'DESCRIPTION': 'Write a one-sentence description of what this agent does.',
-  'OUTPUT FORMAT': 'Write the Output Format section: the exact format the agent must use for its final answer.',
-  'INSTRUCTIONS': 'Write the Instructions section: a short numbered list of steps this sub-agent follows to complete '
-    + 'the task the Lead assigns, using only its listed tools.',
-  'TOOL REMINDER': 'Write ONE short, imperative reminder (1-2 sentences) telling the agent to correctly use '
-    + 'its tools every turn, condensed from the Execution Instructions and tool descriptions in context below. '
-    + 'Output only the reminder text — no preamble, no quotes, no heading.',
-};
 
 export function starterVariables(text) {
   return [...new Set([...text.matchAll(VARIABLE)].map(match => match[1]))]
@@ -22959,6 +23125,67 @@ export function withDraftFrontmatter(text, meta) {
 
 ```
 
+## `frontend/static/js/starter_prompts.js`
+```javascript
+/**
+ * What each prompt section (variable) means and the default instructions an LLM gets to write it.
+ * Shared by the Prompt Starter's chain-fill wizard and the Squad Prompt Starter's section builder.
+ * Pure data: no DOM, so the squad starter's model and its tests can import it.
+ */
+// What each standard agent-prompt variable means; sent to the LLM so generated
+// text and appended context are understood in their role within the prompt.
+export const STARTER_VARIABLE_DESCRIPTIONS = {
+  'AGENT NAME': "The agent's display name.",
+  'AGENT ID': "The agent's unique file id (lowercase, hyphenated).",
+  'DESCRIPTION': 'A short description of what the agent does.',
+  'ROLE': 'Who the agent is and its primary responsibility.',
+  'PURPOSE': 'The specific goal this agent must accomplish.',
+  'RESPONSIBILITIES': 'The list of duties the agent is responsible for.',
+  'EXECUTION INSTRUCTIONS': 'Step-by-step instructions the agent follows when performing its task.',
+  'BOUNDARIES': 'Restrictions: what the agent must not do.',
+  'COMMUNICATION': 'How the agent reports and communicates results.',
+  'SUB-AGENT NAME': "The sub-agent's display name.",
+  'GOAL': 'The goal the agent works toward.',
+  'TASK': 'The task to send to a sub-agent.',
+  'OUTPUT FORMAT': 'The format the agent must use for its final answer.',
+  'CONDITION': 'When the action should happen.',
+  'TOOL REMINDER': "A short reminder appended to the end of the agent's user message every turn, "
+    + 'telling it how to correctly use its tools (remind_every_turn in the frontmatter).',
+  'SQUAD NAME': 'The name of the squad this Lead coordinates.',
+  'SQUAD OBJECTIVE': 'What the squad as a whole must accomplish.',
+  'SQUAD AGENTS': "The squad's sub-agents, one line each: name, id, what it does and its tools. "
+    + 'It only mentions the agents; Novous starts them, so it never contains call syntax.',
+  'INSTRUCTIONS': 'Step-by-step instructions the sub-agent follows for the task the Lead assigns.',
+};
+
+// While the Lead template is open, these replace the generic chain-fill pre-prompts.
+export const LEAD_VARIABLE_PREPROMPTS = {
+  'RESPONSIBILITIES': 'Write the Responsibilities section for a squad Lead: a bullet list of 3-6 duties for '
+    + 'coordinating the agents below toward the objective. Do not mention tools, function calls or how agents are invoked.',
+  'EXECUTION INSTRUCTIONS': "Write the Execution Instructions section for a squad Lead: a short numbered list describing "
+    + "how the Lead reviews each agent's result, chooses the next agent the pipeline allows or decides the objective is met, "
+    + 'and when to stop because it cannot be met. Do not mention tools, JSON or how agents are invoked.',
+};
+
+// Default pre-prompts the chain-fill wizard starts each variable with.
+export const STARTER_VARIABLE_PREPROMPTS = {
+  'ROLE': 'Write the Role section for this agent: who the agent is and its primary responsibility, in 2-4 sentences addressed to the agent ("You are…").',
+  'PURPOSE': 'Write the Purpose section: the specific goal this agent must accomplish, in 1-3 sentences.',
+  'RESPONSIBILITIES': 'Write the Responsibilities section: a bullet list of 3-6 concrete duties this agent is responsible for.',
+  'EXECUTION INSTRUCTIONS': 'Write the Execution Instructions section: a short numbered list of steps the agent follows when performing its task.',
+  'BOUNDARIES': 'Write the Boundaries section: a bullet list of restrictions describing what the agent must not do.',
+  'COMMUNICATION': 'Write the Communication section: a short bullet list of how the agent reports and communicates results.',
+  'DESCRIPTION': 'Write a one-sentence description of what this agent does.',
+  'OUTPUT FORMAT': 'Write the Output Format section: the exact format the agent must use for its final answer.',
+  'INSTRUCTIONS': 'Write the Instructions section: a short numbered list of steps this sub-agent follows to complete '
+    + 'the task the Lead assigns, using only its listed tools.',
+  'TOOL REMINDER': 'Write ONE short, imperative reminder (1-2 sentences) telling the agent to correctly use '
+    + 'its tools every turn, condensed from the Execution Instructions and tool descriptions in context below. '
+    + 'Output only the reminder text — no preamble, no quotes, no heading.',
+};
+
+```
+
 ## `frontend/static/js/studio_paste_markdown.js`
 ```javascript
 const SECTION_NAMES = [
@@ -23289,7 +23516,11 @@ const TEST_FUNCTIONS = [
   { id: 'viewRag', label: 'Knowledge Sources', icon: 'database', group: 'Knowledge', action: null }
 ];
 
-export function buildTestPanel(containerId, actions = {}) {
+/**
+ * Build the control buttons, grouped (Testing, Conversation, Scratchpad, Knowledge).
+ * `groups` limits it to those groups, e.g. ['Scratchpad'] on the Squad folders page.
+ */
+export function buildTestPanel(containerId, actions = {}, { groups: only = null } = {}) {
   const container = typeof containerId === 'string'
     ? document.getElementById(containerId)
     : containerId;
@@ -23317,7 +23548,7 @@ export function buildTestPanel(containerId, actions = {}) {
     return groups.get(name);
   };
 
-  TEST_FUNCTIONS.forEach((test) => {
+  TEST_FUNCTIONS.filter(test => !only || only.includes(test.group)).forEach((test) => {
     const action = actions[test.id] || test.action;
     const button = document.createElement('button');
     const label = document.createElement('span');
@@ -23340,6 +23571,8 @@ export function buildTestPanel(containerId, actions = {}) {
     groupFor(test.group).buttons.appendChild(button);
   });
 
+  // The to-do list feeds Run Test Suite, so it sits in the Testing group.
+  if (!groups.has('Testing')) return;
   const todoSection = document.createElement('div');
   todoSection.className = 'todo-selector-section';
 
@@ -23366,7 +23599,6 @@ export function buildTestPanel(containerId, actions = {}) {
   todoSelect.appendChild(loadingOption);
 
   todoSection.append(todoLabel, todoSelect, refreshTodoFiles);
-  // The to-do list feeds Run Test Suite, so it sits in the Testing group.
   groupFor('Testing').section.appendChild(todoSection);
 }
 
@@ -28668,6 +28900,2253 @@ export function setupFileControls({ editor, status, label, buttons, openTerminal
 
 ```
 
+## `frontend/static/js/squad_starter/output_formats.js`
+```javascript
+/**
+ * Standard output formats for a prompt's ## Output Format section (Squad Prompt Starter). Pure, no DOM.
+ *
+ * A format is an output type (plain text, Markdown or HTML) and, optionally, a structure: instructions
+ * plus a skeleton written in Markdown (# title, ## parts, - fields). The skeleton is rewritten to match
+ * the output type and goes into the prompt as an indented block, so its # and ## lines never become
+ * prompt sections. The user's own structures are kept in the Prompt Starter choices store.
+ */
+import { promptSections, writeSection } from './squad_starter_model.js';
+
+const lf = text => String(text ?? '').replace(/\r\n/g, '\n');
+const sameHeading = (a, b) => String(a).trim().replace(/\s+/g, ' ').toLowerCase()
+  === String(b).trim().replace(/\s+/g, ' ').toLowerCase();
+
+export const OUTPUT_HEADING = 'Output Format';
+export const OUTPUT_TOKEN = 'OUTPUT FORMAT';
+/** Where a missing ## Output Format section goes: after the first of these the prompt has. */
+export const OUTPUT_PLACEMENT = ['Instructions', 'Purpose', 'Role'];
+// The sub-agent template's own line about the reply; it stays at the end of the section.
+const REPLY_LINE = /^Return your result as your reply\b/;
+
+/** The choices-store key for saved structures; each value is JSON { name, part, text }. */
+export const SAVED_FORMATS_KEY = 'OUTPUT FORMATS';
+/** The choices store keeps values of at most 2000 characters. */
+const VALUE_LIMIT = 2000;
+
+export const OUTPUT_TYPES = [
+  {
+    id: 'markdown', label: 'Markdown',
+    plain: 'Write your output as Markdown: # and ## headings for structure, - bullets for lists, no HTML.',
+    structured: 'Write your output as Markdown: # for the title, ## for each part, and one - bullet per field written as Label: value.',
+  },
+  {
+    id: 'text', label: 'Text',
+    plain: 'Write your output as plain text: no Markdown, no HTML, no code formatting.',
+    structured: 'Write your output as plain text with no Markdown or HTML: put the title and each part name on a line '
+      + 'of their own in capitals, and write each field on its own line as Label: value.',
+  },
+  {
+    id: 'html', label: 'HTML',
+    plain: 'Write your output as an HTML fragment: headings, paragraphs and lists only; no <html>, <head> or <body> '
+      + 'wrapper, no CSS or scripts.',
+    structured: 'Write your output as an HTML fragment: <h1> for the title, <h2> for each part, and a <ul> with one '
+      + '<li> per field written as Label: value. No <html>, <head> or <body> wrapper, no CSS or scripts.',
+  },
+];
+
+export const BUILTIN_FORMATS = [
+  {
+    id: 'builtin:universal-agent-handoff',
+    name: 'Universal Agent Handoff',
+    builtin: true,
+    instructions: [
+      'Use the Universal Agent Handoff Format when transferring work to another agent or the lead agent.',
+      '',
+      'Report only information relevant to the assignment and receiving agent. Preserve important findings, '
+        + 'completed work, decisions, evidence, and unresolved issues.',
+      '',
+      'Clearly distinguish confirmed information from assumptions and recommendations. Never invent missing '
+        + 'information or claim that a task was completed without verification.',
+      '',
+      'Do not repeat completed work unless instructed. Identify remaining tasks and clearly explain what the '
+        + 'receiving agent is expected to do next.',
+      '',
+      'Use concise, specific language. Omit sections that are genuinely not applicable, and explicitly identify '
+        + 'missing or unavailable information when relevant.',
+      '',
+      'The handoff must allow the receiving agent to understand the current state of the work and continue '
+        + 'without unnecessarily repeating previous steps.',
+    ].join('\n'),
+    template: `# UNIVERSAL AGENT HANDOFF
+
+## 1. Handoff Information
+- Sending Agent:
+- Receiving Agent:
+- Task ID:
+- Handoff Purpose:
+
+## 2. Assignment Context
+- Original Objective:
+- Instructions:
+- Relevant Context:
+
+## 3. Work Completed
+- Actions Performed:
+- Tasks Completed:
+
+## 4. Results and Findings
+- Main Results:
+- Key Findings:
+- Deliverables:
+
+## 5. Supporting Evidence
+- Evidence:
+- Sources / References:
+- Verification:
+
+## 6. Decisions Made
+- Decision:
+- Reasoning:
+
+## 7. Issues and Limitations
+- Identified Issues:
+- Uncertainties:
+- Missing Information:
+- Unresolved Problems:
+
+## 8. Remaining Work
+- Pending Tasks:
+- Dependencies:
+- Required Follow-up:
+
+## 9. Recommendations
+- Suggested Actions:
+- Proposed Improvements:
+
+## 10. Receiving Agent Instructions
+- Expected Action:
+- Required Output:
+- Important Considerations:
+
+## 11. Completion Status
+- Status: COMPLETED / PARTIAL / BLOCKED / REVIEW REQUIRED
+- Completion Notes:`,
+  },
+];
+
+const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * A Markdown skeleton (# title, ## parts, ### sub-parts, - fields, other lines as text) in the output
+ * type: Markdown as written, HTML tags, or plain text lines with headings in capitals.
+ */
+export function renderSkeleton(template, type) {
+  const lines = lf(template).trim().split('\n').map(line => line.trimEnd());
+  if (type === 'markdown') return lines.join('\n');
+  const out = [];
+  let list = false;
+  const closeList = () => { if (list) { out.push('</ul>'); list = false; } };
+  for (const line of lines) {
+    const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
+    const item = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (type === 'html') {
+      if (heading) { closeList(); out.push(`<h${heading[1].length}>${escapeHtml(heading[2])}</h${heading[1].length}>`); }
+      else if (item) { if (!list) { out.push('<ul>'); list = true; } out.push(`  <li>${escapeHtml(item[1])}</li>`); }
+      else if (!line.trim()) { closeList(); out.push(''); }
+      else { closeList(); out.push(`<p>${escapeHtml(line.trim())}</p>`); }
+    } else if (heading) out.push(heading[2].toUpperCase());
+    else if (item) out.push(item[1]);
+    else out.push(line.trim());
+  }
+  closeList();
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * The body for ## Output Format: "### Output type" and its line, then (with a structure)
+ * "### Structure: <name>", its instructions and the skeleton as an indented block.
+ */
+export function outputFormatBody({ type = 'markdown', format = null } = {}) {
+  const kind = OUTPUT_TYPES.find(item => item.id === type) || OUTPUT_TYPES[0];
+  const lines = ['### Output type', format ? kind.structured : kind.plain];
+  if (format) {
+    lines.push('', `### Structure: ${format.name}`);
+    if (String(format.instructions || '').trim()) lines.push(lf(format.instructions).trim());
+    if (String(format.template || '').trim()) {
+      const skeleton = renderSkeleton(format.template, kind.id).split('\n').map(line => (line ? `    ${line}` : ''));
+      lines.push('', 'Follow this structure:', '', ...skeleton);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** What ## Output Format holds besides Novous's reply line ('' when only that line or a placeholder). */
+export function outputFormatText(prompt) {
+  const section = promptSections(prompt).find(item => sameHeading(item.heading, OUTPUT_HEADING));
+  if (!section) return '';
+  return section.body.split('\n').filter(line => !REPLY_LINE.test(line.trim())).join('\n')
+    .replace(`[${OUTPUT_TOKEN}]`, '').trim();
+}
+
+/**
+ * Write a format into ## Output Format: in place of its [OUTPUT FORMAT] placeholder, else in place of
+ * what the section says, keeping Novous's reply line at the end. A missing section is added after
+ * Instructions (else Purpose, else Role).
+ */
+export function applyOutputFormat(prompt, body) {
+  const source = String(prompt ?? '');
+  const crlf = source.includes('\r\n');
+  const text = lf(source);
+  const value = lf(body).trim();
+  const section = promptSections(text).find(item => sameHeading(item.heading, OUTPUT_HEADING));
+  let result;
+  if (!section) {
+    result = writeSection(text, OUTPUT_HEADING, value, { after: OUTPUT_PLACEMENT });
+  } else {
+    const region = text.slice(section.bodyStart, section.end);
+    const at = region.indexOf(`[${OUTPUT_TOKEN}]`);
+    if (at >= 0) {
+      const after = region.slice(at + OUTPUT_TOKEN.length + 2);
+      // One blank line between the format and the text the section keeps after the placeholder.
+      const rest = after.trim() && !after.startsWith('\n\n') ? `\n${after}` : after;
+      result = `${text.slice(0, section.bodyStart)}${region.slice(0, at)}${value}${rest}${text.slice(section.end)}`;
+    } else {
+      const reply = section.body.split('\n').filter(line => REPLY_LINE.test(line.trim())).join('\n');
+      result = writeSection(text, section.heading, reply ? `${value}\n\n${reply}` : value);
+    }
+  }
+  return crlf ? result.replace(/\r?\n/g, '\r\n') : result;
+}
+
+// --- The user's own structures (choices store) ----------------------------------------------------
+
+/** Saved structures from the store's values: [{ id, name, instructions, template, builtin: false, values }]. */
+export function parseSavedFormats(values = []) {
+  const byName = new Map();
+  for (const value of values || []) {
+    let item;
+    try { item = JSON.parse(value); } catch { continue; }
+    if (!item || typeof item.name !== 'string' || !item.name.trim() || typeof item.text !== 'string') continue;
+    if (!['instructions', 'template'].includes(item.part)) continue;
+    const name = item.name.trim();
+    const entry = byName.get(name) || { id: `saved:${name}`, name, instructions: '', template: '', builtin: false, values: [] };
+    entry[item.part] = item.text;
+    entry.values.push(value);
+    byName.set(name, entry);
+  }
+  return [...byName.values()].filter(entry => entry.instructions.trim() || entry.template.trim());
+}
+
+/** The built-in structures, then the saved ones. */
+export function allFormats(choices = {}) {
+  return [...BUILTIN_FORMATS, ...parseSavedFormats(choices?.[SAVED_FORMATS_KEY])];
+}
+
+/** The store values for a structure (one per part that has text). Throws a readable error when it cannot be kept. */
+export function savedFormatValues({ name, instructions = '', template = '' }) {
+  const label = String(name || '').trim().replace(/\s+/g, ' ');
+  if (!label) throw new Error('Give the format a name.');
+  if (label.length > 60) throw new Error('Keep the name to 60 characters.');
+  if (BUILTIN_FORMATS.some(format => sameHeading(format.name, label))) {
+    throw new Error(`"${label}" is a built-in format; choose another name.`);
+  }
+  const parts = { instructions: lf(instructions).trim(), template: lf(template).trim() };
+  if (!parts.instructions && !parts.template) throw new Error('Write the instructions, the structure, or both.');
+  return Object.entries(parts).filter(([, text]) => text).map(([part, text]) => {
+    const value = JSON.stringify({ name: label, part, text });
+    if (value.length > VALUE_LIMIT) {
+      throw new Error(`The ${part === 'template' ? 'structure' : 'instructions'} are too long to save (about 1,800 characters at most).`);
+    }
+    return value;
+  });
+}
+
+```
+
+## `frontend/static/js/squad_starter/squad_starter.js`
+```javascript
+/**
+ * Squad Prompt Starter: designs a Lead squad's agents in a pop-up over the Squad folders builder.
+ *
+ * Left: the squad's roster (the Lead, then the sub-agents that report to it). Middle: Setup, the agent
+ * in the squad pattern (name, role, reports to, description, responsibilities, tools), and Build, which
+ * writes the prompt's remaining `## ` sections one at a time, each building on the ones before it and
+ * told not to repeat them. Right: the prompt itself in Monaco, one model per agent.
+ *
+ * Nothing is saved here: every change goes to the builder (hooks.onChange), which keeps it in the
+ * squad's draft. The pure parts live in squad_starter_model.js.
+ */
+import { Api } from '../api.js';
+import { esc } from '../shell.js';
+import { groupTools } from '../tool_categories.js';
+import { loadMonaco } from '../codebuilder/codebuilder_editor.js';
+import { formatPastedMarkdown } from '../studio_paste_markdown.js';
+import { safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
+import {
+  agentDesign, agentStatus, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, fillStep, headingFormat,
+  insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle, repeatedLines,
+  rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt, unfilledVariables,
+  writeSection,
+} from './squad_starter_model.js';
+import {
+  OUTPUT_HEADING, OUTPUT_TYPES, SAVED_FORMATS_KEY, allFormats, applyOutputFormat, outputFormatBody, outputFormatText,
+  savedFormatValues,
+} from './output_formats.js';
+
+const PREFS_KEY = 'novous.squadStarter.prefs';
+const LAST_KEY = 'novous.squadStarter.last';
+const SECTIONS_CHOICE = 'SQUAD SECTIONS';
+const SYNC_DELAY = 300;
+const REFRESH_DELAY = 200;
+const FONT_RANGE = [10, 22];
+
+const ICONS = {
+  maximize: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="12" height="12" rx="1"/></svg>',
+  restore: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="4" width="9" height="9" rx="1"/><path d="M5 4V3a1 1 0 011-1h7a1 1 0 011 1v7a1 1 0 01-1 1h-1"/></svg>',
+  close: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+};
+
+function readJson(key, fallback) {
+  try { return { ...fallback, ...JSON.parse(localStorage.getItem(key) || '{}') }; } catch { return { ...fallback }; }
+}
+
+function writeJson(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
+}
+
+/** The agent the Squad Prompt Starter last had open in this squad (for the builder's toolbar button). */
+export function lastSquadStarterAgent(squadId) {
+  return readJson(LAST_KEY, {})[squadId]?.agentId || '';
+}
+
+const stepKey = step => `${step.heading}\u0000${step.token || ''}`;
+
+/**
+ * hooks: { getDraft, getTools, getModels: () => ({ models, default }), onChange(agentId, fields),
+ * onSquadChange({ objective }), onSave(): Promise<{ ok, message }>, onNewTool(agentId),
+ * templatePrompt(agentId): Promise<string>, onClose() }
+ */
+export function createSquadStarter(host, hooks) {
+  const prefs = readJson(PREFS_KEY, {
+    maximized: false, split: 0, model: '', fontSize: 13, wrap: true, outputType: 'markdown', outputFormat: '',
+  });
+  const dialog = document.createElement('dialog');
+  dialog.className = 'ss-dialog';
+  dialog.setAttribute('aria-labelledby', 'ss-title');
+  dialog.innerHTML = `
+    <header class="ss-head">
+      <div class="ss-title"><h2 id="ss-title">Squad Prompt Starter</h2>
+        <span class="small text-muted" data-ss="squad"></span></div>
+      <span class="ss-spacer"></span>
+      <label class="ss-model small">Model <select class="form-select" data-ss="model" aria-label="Model for AI drafts"></select></label>
+      <button class="btn btn-sm" type="button" data-ss-act="copy-design"
+              title="Copy the whole squad, written out in the squad pattern, as Markdown">Copy design</button>
+      <div class="ss-window">
+        <button type="button" class="sd-wc-btn" data-ss-act="maximize" title="Maximize">${ICONS.maximize}</button>
+        <button type="button" class="sd-wc-btn sd-wc-close" data-ss-act="close" title="Close (Esc)">${ICONS.close}</button>
+      </div>
+    </header>
+    <div class="ss-body" data-ss="body">
+      <nav class="ss-roster" data-ss="roster" aria-label="Squad agents"></nav>
+      <section class="ss-design" aria-label="Agent design">
+        <div class="ss-tabs" role="tablist">
+          <button type="button" role="tab" class="ss-tab" data-ss-tab="setup">Setup</button>
+          <button type="button" role="tab" class="ss-tab" data-ss-tab="build">Build</button>
+        </div>
+        <div class="ss-panel" data-ss="panel" role="tabpanel"></div>
+      </section>
+      <div class="ss-divider" data-ss="divider" role="separator" aria-orientation="vertical" tabindex="0"
+           aria-label="Resize the design panel" title="Drag to resize · double-click to reset"></div>
+      <section class="ss-prompt" aria-label="Prompt">
+        <div class="ss-prompt-bar">
+          <strong class="small" data-ss="prompt-title">Prompt</strong>
+          <span class="ss-spacer"></span>
+          <button class="btn btn-sm" type="button" data-ss-act="load-template" title="Replace the prompt with the Lead or sub-agent template">Load template</button>
+          <button class="btn btn-sm" type="button" data-ss-act="add-section" title="Inject a new ## section into the prompt; it joins the Build steps">+ Section</button>
+          <button class="btn btn-sm" type="button" data-ss-act="output-format" title="Put a standard output format (Text, Markdown or HTML, with an optional structure) into ## Output Format">Output format</button>
+          <button class="btn btn-sm" type="button" data-ss-act="tidy" title="Turn numbered lists, bold, italics and backticks in the written sections into ### sub-headings and plain text (Ctrl+Z undoes it)">Tidy format</button>
+          <button class="btn btn-sm" type="button" data-ss-act="wrap" title="Wrap long lines">Wrap</button>
+          <button class="btn btn-sm" type="button" data-ss-act="font-down" title="Smaller text" aria-label="Smaller text">A−</button>
+          <button class="btn btn-sm" type="button" data-ss-act="font-up" title="Larger text" aria-label="Larger text">A+</button>
+        </div>
+        <div class="ss-editor" data-ss="editor"><p class="small text-muted">Loading the editor…</p></div>
+      </section>
+    </div>
+    <div class="ss-popover" data-ss="popover" hidden></div>
+    <footer class="ss-foot">
+      <span class="small" data-ss="status" role="status" aria-live="polite"></span>
+      <span class="ss-spacer"></span>
+      <button class="btn btn-sm btn-primary" type="button" data-ss-act="save" title="Save the whole squad">Save squad</button>
+      <button class="btn btn-sm" type="button" data-ss-act="close">Close</button>
+    </footer>`;
+  host.append(dialog);
+  const $ = name => dialog.querySelector(`[data-ss="${name}"]`);
+  const body = $('body');
+  const panel = $('panel');
+  const popover = $('popover');
+  const statusLine = $('status');
+  const modelSelect = $('model');
+
+  let squadId = '';
+  let agentId = '';
+  let monaco = null;
+  let editor = null;      // the Monaco editor, or null when the textarea fallback is used
+  let textarea = null;
+  let editorReady = null;
+  let decorations = [];
+  const models = new Map();   // `${squadId}/${agentId}` -> { model, view }
+  const uiState = new Map();  // agentId -> what the Setup/Build tabs remember for that agent
+  let pending = {};
+  let syncTimer = null;
+  let refreshTimer = null;
+  let sayTimer = null;
+  let saying = false;        // a message is showing in the status line
+  let pulling = false;        // the editor is taking the builder's version: not an edit to pass back
+  let choices = null;
+  let choicesLoading = null;
+  let requestSeq = 0;
+  let disposed = false;
+
+  // --- Small helpers -----------------------------------------------------------------------------
+  const draft = () => hooks.getDraft();
+  function agentOf(id = agentId) {
+    const d = draft();
+    if (!d || !id) return null;
+    if (d.lead?.agent_id === id) return d.lead;
+    return d.members.find(member => member.agent_id === id) || null;
+  }
+  const design = () => agentOf() && agentDesign(draft(), agentId);
+
+  function ui(id = agentId) {
+    if (!uiState.has(id)) {
+      const last = readJson(LAST_KEY, {})[squadId] || {};
+      uiState.set(id, {
+        tab: last.tabs?.[id] || 'setup', current: last.steps?.[id] || '', accepted: new Set(), skipped: new Set(),
+        preprompt: {}, addition: {}, response: {}, repeats: {}, busy: '', auto: false, error: '', drafts: {},
+      });
+    }
+    return uiState.get(id);
+  }
+
+  function remember() {
+    const all = readJson(LAST_KEY, {});
+    const entry = all[squadId] || { tabs: {}, steps: {} };
+    entry.agentId = agentId;
+    entry.tabs = { ...entry.tabs, [agentId]: ui().tab };
+    entry.steps = { ...entry.steps, [agentId]: ui().current };
+    all[squadId] = entry;
+    writeJson(LAST_KEY, all);
+  }
+
+  function savePrefs() { writeJson(PREFS_KEY, prefs); }
+
+  function say(message, kind = '', hold = 6000) {
+    clearTimeout(sayTimer);
+    saying = true;
+    statusLine.textContent = message;
+    statusLine.className = `small${kind ? ` text-${kind}` : ''}`;
+    if (hold) sayTimer = setTimeout(showStatus, hold);
+  }
+
+  /** The resting status: what is still unfilled, and that changes reach the draft by themselves. */
+  function showStatus() {
+    clearTimeout(sayTimer);
+    saying = false;
+    const left = unfilledVariables(currentText());
+    statusLine.className = 'small text-muted';
+    statusLine.textContent = `${left.length ? `${left.length} unfilled [VARIABLE${left.length === 1 ? '' : 'S'}]` : 'Every placeholder is filled'}`
+      + ' · Changes go to the squad draft as you type.';
+  }
+
+  async function loadChoices() {
+    if (choices) return choices;
+    choicesLoading ||= Api.getStarterChoices().then(data => { choices = data; return data; })
+      .catch(error => { choicesLoading = null; say(`Saved instructions could not be loaded: ${error.message}`, 'warning'); return {}; });
+    return choicesLoading;
+  }
+
+  function savedSections() {
+    return (choices?.[SECTIONS_CHOICE] || []).map(value => {
+      try { const parsed = JSON.parse(value); return parsed?.heading ? { ...parsed, value } : null; } catch { return null; }
+    }).filter(Boolean);
+  }
+
+  /** Keep a saved value as the newest one for its key (the newest wins as the default). */
+  async function saveChoice(variable, value) {
+    const text = String(value || '').trim();
+    if (!text) return;
+    await loadChoices();
+    const list = choices[variable] || [];
+    if (list[list.length - 1] === text) return;
+    if (list.includes(text)) choices = await Api.removeStarterChoice(variable, text);
+    choices = await Api.addStarterChoice(variable, text);
+  }
+
+  // --- The editor --------------------------------------------------------------------------------
+  function currentText() {
+    if (editor) return editor.getModel()?.getValue() ?? '';
+    if (textarea) return textarea.value;
+    return agentOf()?.prompt || '';
+  }
+
+  /** Change only the part of the text that differs, so the cursor, scroll and undo history survive. */
+  function replaceIn(target, next) {
+    const old = target.getValue();
+    if (old === next) return;
+    let start = 0;
+    while (start < old.length && start < next.length && old[start] === next[start]) start += 1;
+    let endOld = old.length;
+    let endNew = next.length;
+    while (endOld > start && endNew > start && old[endOld - 1] === next[endNew - 1]) { endOld -= 1; endNew -= 1; }
+    const range = monaco.Range.fromPositions(target.getPositionAt(start), target.getPositionAt(endOld));
+    // Its own undo step: Ctrl+Z undoes this change, not the typing just before it as well.
+    target.pushStackElement();
+    target.pushEditOperations([], [{ range, text: next.slice(start, endNew), forceMoveMarkers: true }], () => null);
+    target.pushStackElement();
+  }
+
+  /** Put text in the editor. `sync: false` when it came from the builder (nothing to pass back). */
+  function setText(next, { sync = true } = {}) {
+    pulling = !sync;
+    try {
+      if (editor) replaceIn(editor.getModel(), next);
+      else if (textarea && textarea.value !== next) { textarea.value = next; onEditorChange(); }
+    } finally { pulling = false; }
+  }
+
+  function onEditorChange() {
+    if (!agentId) return;
+    if (!pulling) {
+      pending.prompt = currentText();
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(flush, SYNC_DELAY);
+    }
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refreshInPlace, REFRESH_DELAY);
+  }
+
+  function ensureEditor() {
+    editorReady ||= (async () => {
+      try { monaco = await loadMonaco(); } catch { monaco = null; }
+      if (disposed) return;
+      const element = $('editor');
+      element.replaceChildren();
+      if (monaco) {
+        editor = monaco.editor.create(element, {
+          model: null, theme: 'vs-dark', automaticLayout: true, fontSize: prefs.fontSize,
+          fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", wordWrap: prefs.wrap ? 'on' : 'off',
+          wrappingIndent: 'same', minimap: { enabled: false }, lineNumbers: 'on', scrollBeyondLastLine: false,
+          padding: { top: 10, bottom: 10 }, renderLineHighlight: 'line', folding: true, glyphMargin: false,
+          lineDecorationsWidth: 6, lineNumbersMinChars: 3, contextmenu: false, ariaLabel: 'Agent prompt (Markdown)',
+        });
+        editor.onDidChangeModelContent(onEditorChange);
+        // A pasted one-line agent definition is laid out as Markdown, as in Squad Development.
+        editor.onDidPaste(event => {
+          const model = editor.getModel();
+          if (!model || !event.range) return;
+          const pasted = model.getValueInRange(event.range);
+          const formatted = formatPastedMarkdown(pasted);
+          if (formatted !== pasted) model.pushEditOperations([], [{ range: event.range, text: formatted }], () => null);
+        });
+      } else {
+        textarea = document.createElement('textarea');
+        textarea.className = 'form-input ss-textarea';
+        textarea.spellcheck = false;
+        textarea.setAttribute('aria-label', 'Agent prompt (Markdown)');
+        textarea.style.fontSize = `${prefs.fontSize}px`;
+        textarea.addEventListener('input', onEditorChange);
+        element.append(textarea);
+      }
+      applyEditorPrefs();
+    })();
+    return editorReady;
+  }
+
+  function applyEditorPrefs() {
+    editor?.updateOptions({ fontSize: prefs.fontSize, wordWrap: prefs.wrap ? 'on' : 'off' });
+    if (textarea) {
+      textarea.style.fontSize = `${prefs.fontSize}px`;
+      textarea.wrap = prefs.wrap ? 'soft' : 'off';
+    }
+    dialog.querySelector('[data-ss-act="wrap"]').setAttribute('aria-pressed', String(prefs.wrap));
+  }
+
+  /** Show this agent's prompt: its own Monaco model, brought up to date with the builder's copy. */
+  function showAgentText() {
+    const agent = agentOf();
+    const text = agent?.prompt || '';
+    if (editor) {
+      const key = `${squadId}/${agentId}`;
+      let entry = models.get(key);
+      if (!entry) {
+        entry = { model: monaco.editor.createModel(text, 'markdown'), view: null };
+        models.set(key, entry);
+      }
+      if (editor.getModel() !== entry.model) {
+        editor.setModel(entry.model);
+        if (entry.view) editor.restoreViewState(entry.view);
+      }
+      setText(text, { sync: false });
+      decorations = editor.deltaDecorations(decorations, []);
+    } else if (textarea) {
+      pulling = true;
+      textarea.value = text;
+      pulling = false;
+    }
+  }
+
+  function keepViewState() {
+    if (!editor || !agentId) return;
+    const entry = models.get(`${squadId}/${agentId}`);
+    if (entry && editor.getModel() === entry.model) entry.view = editor.saveViewState();
+  }
+
+  /** Mark the section being written in the editor and bring it into view. */
+  function highlightSection(heading) {
+    if (!editor) return;
+    const model = editor.getModel();
+    const section = heading && promptSections(currentText()).find(item => item.heading === heading);
+    if (!model || !section) { decorations = editor.deltaDecorations(decorations, []); return; }
+    const text = currentText().replace(/\r\n/g, '\n');
+    const lineAt = offset => text.slice(0, offset).split('\n').length;
+    const first = lineAt(section.start);
+    const last = Math.max(first, lineAt(Math.max(section.start, section.end - 1)));
+    decorations = editor.deltaDecorations(decorations, [{
+      range: new monaco.Range(first, 1, last, 1),
+      options: { isWholeLine: true, className: 'ss-writing-line', linesDecorationsClassName: 'ss-writing-gutter' },
+    }]);
+    editor.revealLinesInCenterIfOutsideViewport(first, last);
+  }
+
+  // --- Passing changes back ----------------------------------------------------------------------
+  /** Pass pending changes to the builder now, then take its version back (the Lead's agent list follows the squad). */
+  function flush() {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    if (!agentId || !Object.keys(pending).length) return;
+    const fields = pending;
+    pending = {};
+    hooks.onChange(agentId, fields);
+    const agent = agentOf();
+    if (agent && typeof fields.prompt === 'string' && agent.prompt !== currentText()) setText(agent.prompt, { sync: false });
+  }
+
+  function change(fields, { now = false } = {}) {
+    Object.assign(pending, fields);
+    clearTimeout(syncTimer);
+    if (now) flush();
+    else syncTimer = setTimeout(flush, SYNC_DELAY);
+  }
+
+  // --- Rendering ---------------------------------------------------------------------------------
+  function renderRoster() {
+    const d = draft();
+    const roster = rosterOrder(d);
+    const item = entry => {
+      const agent = agentOf(entry.agentId);
+      const status = agentStatus(agent);
+      const label = { done: 'Prompt complete', partial: 'Sections left to write', empty: 'No prompt yet' }[status];
+      return `<li><button type="button" class="ss-agent${entry.agentId === agentId ? ' is-current' : ''}" data-ss-agent="${esc(entry.agentId)}"
+          aria-current="${entry.agentId === agentId}">
+        <span class="ss-dot is-${status}" title="${label}" aria-label="${label}"></span>
+        <span class="ss-agent-text"><strong>${esc(agent.name || agent.agent_id)}</strong>
+          <span class="small text-muted">${esc(entry.agentId)}${entry.inPipeline ? '' : ' · not in the pipeline'}</span></span>
+      </button></li>`;
+    };
+    const lead = roster.filter(entry => entry.kind === 'lead');
+    const subs = roster.filter(entry => entry.kind === 'subagent');
+    $('roster').innerHTML = `
+      <h3 class="ss-roster-title">Lead</h3>
+      <ul class="ss-roster-list">${lead.map(item).join('') || '<li class="small text-muted">No Lead yet. Add one on the canvas.</li>'}</ul>
+      <h3 class="ss-roster-title">Sub-agents${d?.lead ? ` <span class="small text-muted">report to ${esc(d.lead.name || d.lead.agent_id)}</span>` : ''}</h3>
+      <ul class="ss-roster-list">${subs.map(item).join('') || '<li class="small text-muted">No sub-agents yet.</li>'}</ul>`;
+  }
+
+  function renderHead() {
+    const d = draft();
+    const current = design();
+    $('squad').textContent = d ? `${d.name}${current ? ` · ${current.kind === 'lead' ? 'Lead' : 'Sub-agent'}: ${current.name}` : ''}` : '';
+    $('prompt-title').textContent = current ? `Prompt · ${current.name}` : 'Prompt';
+    dialog.querySelectorAll('[data-ss-tab]').forEach(tab => {
+      const selected = tab.dataset.ssTab === ui().tab;
+      tab.classList.toggle('is-active', selected);
+      tab.setAttribute('aria-selected', String(selected));
+    });
+  }
+
+  function renderModels() {
+    const { models: list = [], default: fallback = '' } = hooks.getModels() || {};
+    const chosen = [prefs.model, fallback, list[0]].find(name => name && list.includes(name)) || '';
+    modelSelect.innerHTML = list.length
+      ? list.map(name => `<option value="${esc(name)}"${name === chosen ? ' selected' : ''}>${esc(name)}</option>`).join('')
+      : '<option value="">No models found</option>';
+  }
+
+  function draftButton(target) {
+    return `<button type="button" class="btn btn-sm ss-ai" data-ss-draft="${esc(target)}"
+      title="Write it with the model, using the setup, the squad and the sections already written">Draft with AI</button>`;
+  }
+
+  function draftCard(target) {
+    const state = ui().drafts[target];
+    if (!state) return '';
+    if (state.busy) return '<div class="ss-card"><p class="small text-muted ss-busy">Writing…</p></div>';
+    if (state.error) {
+      return `<div class="ss-card"><p class="small text-danger">${esc(state.error)}</p>
+        <div class="ss-row"><button class="btn btn-sm" type="button" data-ss-draft="${esc(target)}">Try again</button>
+        <button class="btn btn-sm" type="button" data-ss-draft-discard="${esc(target)}">Discard</button></div></div>`;
+    }
+    return `<div class="ss-card">
+      ${repeatsHtml(state.repeats)}
+      <label class="small">Suggested text (edit before using it)
+        <textarea class="form-input" rows="5" data-ss-draft-text="${esc(target)}">${esc(state.text)}</textarea></label>
+      <div class="ss-row"><button class="btn btn-sm btn-primary" type="button" data-ss-draft-use="${esc(target)}">Use this</button>
+        <button class="btn btn-sm" type="button" data-ss-draft="${esc(target)}">Regenerate</button>
+        <button class="btn btn-sm" type="button" data-ss-draft-discard="${esc(target)}">Discard</button></div></div>`;
+  }
+
+  function repeatsHtml(repeats) {
+    if (!repeats?.length) return '';
+    return `<div class="ss-warn" role="alert"><strong>This repeats what the prompt already says:</strong><ul>
+      ${repeats.slice(0, 5).map(hit => `<li>“${esc(hit.text)}” <span class="text-muted">(like ${esc(hit.heading)}: “${esc(hit.match)}”)</span></li>`).join('')}
+      </ul><span class="small">Regenerate, or edit it before using it.</span></div>`;
+  }
+
+  function sectionField(label, heading, value, rows, placeholder) {
+    const target = `section:${heading}`;
+    return `<div class="ss-field">
+      <div class="ss-field-head"><label class="small" for="ss-f-${esc(placeholderName(heading))}">${esc(label)}</label>
+        <span class="small text-muted">## ${esc(heading)}</span>${draftButton(target)}</div>
+      <textarea class="form-input" id="ss-f-${esc(placeholderName(heading))}" rows="${rows}" data-ss-section="${esc(heading)}"
+        placeholder="${esc(placeholder)}">${esc(value)}</textarea>
+      <div data-ss-card="${esc(target)}">${draftCard(target)}</div></div>`;
+  }
+
+  function renderSetup() {
+    const current = design();
+    const lead = current.kind === 'lead';
+    const chips = current.tools.map(name => `<span class="ss-chip">${esc(name)}<button type="button" data-ss-remove-tool="${esc(name)}"
+      aria-label="Remove ${esc(name)}" title="Remove ${esc(name)}">×</button></span>`).join('')
+      || '<span class="small text-muted">No tools yet.</span>';
+    panel.innerHTML = `
+      <p class="small text-muted ss-hint">${lead
+        ? 'The Lead coordinates the squad: each cycle it reviews the latest result and chooses the next agent the pipeline allows.'
+        : `Reports to ${esc(current.reportsTo || 'the Lead')}. Novous gives it its task and saves its reply for the Lead.`}</p>
+      <div class="ss-field"><label class="small" for="ss-f-name">Agent name</label>
+        <input class="form-input" id="ss-f-name" data-ss-field="name" maxlength="100" value="${esc(current.name)}"></div>
+      ${sectionField('Role', 'Role', current.role, 3, lead ? 'Who the Lead is and what it coordinates' : 'Who this agent is and its primary responsibility')}
+      ${lead ? '' : `<div class="ss-field"><span class="small">Reports to</span>
+        ${current.reportsTo ? `<button type="button" class="ss-link" data-ss-agent="${esc(draft().lead.agent_id)}">${esc(current.reportsTo)}</button>`
+          : '<span class="small text-muted">No Lead yet</span>'}</div>`}
+      <div class="ss-field">
+        <div class="ss-field-head"><label class="small" for="ss-f-description">Description</label>
+          <span class="small text-muted">one line, shown to the Lead</span>${draftButton('field:description')}</div>
+        <textarea class="form-input" id="ss-f-description" rows="2" maxlength="500" data-ss-field="description"
+          placeholder="What this agent does, in one sentence">${esc(current.description)}</textarea>
+        <div data-ss-card="field:description">${draftCard('field:description')}</div></div>
+      ${lead ? `<div class="ss-field">
+        <div class="ss-field-head"><label class="small" for="ss-f-objective">Squad objective</label>
+          <span class="small text-muted">what the whole squad must accomplish</span></div>
+        <textarea class="form-input" id="ss-f-objective" rows="2" maxlength="2000" data-ss-squad="objective"
+          placeholder="e.g. Answer research questions with cited primary sources">${esc(draft().objective || '')}</textarea>
+        ${currentText().includes('[SQUAD OBJECTIVE]') ? '<p class="small text-muted">The prompt’s [SQUAD OBJECTIVE] is filled in when you leave this field.</p>' : ''}</div>` : ''}
+      ${lead ? sectionField('Responsibilities', 'Responsibilities', current.responsibilities, 5, 'The duties of coordinating the squad toward its objective') : ''}
+      <div class="ss-field">
+        <div class="ss-field-head"><span class="small">Tools</span><span class="ss-spacer"></span>
+          <button class="btn btn-sm" type="button" data-ss-act="pick-tools">+ Add tools</button>
+          <button class="btn btn-sm" type="button" data-ss-act="new-tool" title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></div>
+        <div class="ss-chips">${chips}</div>
+        ${lead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}</div>
+      <div class="ss-setup-actions">
+        <button class="btn btn-primary" type="button" data-ss-act="start-build">Start building</button>
+        <span class="small text-muted">Writes the remaining sections one at a time, each building on the ones before it.</span></div>`;
+  }
+
+  /** Every section of the prompt with where it stands in the build. */
+  function outlineHtml(text, steps, step) {
+    const state = ui();
+    const open = new Set(steps.map(item => item.heading));
+    return promptSections(text).map(section => {
+      const mine = steps.filter(item => item.heading === section.heading);
+      let status;
+      if (step && step.heading === section.heading) status = 'current';
+      else if (open.has(section.heading)) status = mine.every(item => state.skipped.has(stepKey(item))) ? 'skipped' : 'todo';
+      else if (/^\[[A-Z][A-Z0-9 _-]{0,63}\]$/.test(section.body)) status = 'auto';
+      else status = state.accepted.has(section.heading) ? 'new' : 'written';
+      const label = { current: 'Writing now', todo: 'To write', skipped: 'Skipped', auto: 'Filled by Novous', new: 'Written in this build', written: 'Written' }[status];
+      const target = mine.find(item => !state.skipped.has(stepKey(item))) || mine[0];
+      return `<li class="ss-step is-${status}"><button type="button" title="${label}"
+        ${target ? `data-ss-step="${esc(stepKey(target))}"` : `data-ss-reveal="${esc(section.heading)}"`}>
+        <span class="ss-step-icon" aria-hidden="true"></span><span>${esc(section.heading)}</span>
+        <span class="small text-muted ss-step-state">${label}</span></button></li>`;
+    }).join('');
+  }
+
+  function currentStep(steps) {
+    const state = ui();
+    const chosen = steps.find(item => stepKey(item) === state.current && !state.skipped.has(stepKey(item)));
+    return chosen || steps.find(item => !state.skipped.has(stepKey(item))) || null;
+  }
+
+  function renderBuild() {
+    if (!choices) {
+      loadChoices().then(() => {
+        if (!disposed && dialog.open && ui().tab === 'build' && !ui().busy) { keepBuildInputs(); renderBuild(); }
+      });
+    }
+    const current = design();
+    const text = currentText();
+    const steps = buildSteps(text);
+    const state = ui();
+    const step = currentStep(steps);
+    state.current = step ? stepKey(step) : '';
+    const open = steps.filter(item => !state.skipped.has(stepKey(item)));
+    const done = state.accepted.size;
+    const total = done + open.length;
+    let card;
+    if (!step) {
+      card = `<div class="ss-card ss-done"><p><strong>${steps.length ? 'The rest was skipped.' : 'Every section of this prompt is written.'}</strong></p>
+        ${done ? `<p class="small">Written in this build: ${esc([...state.accepted].join(', '))}.</p>` : ''}
+        ${state.skipped.size ? `<p class="small">Skipped: ${esc([...new Set([...state.skipped].map(key => key.split('\u0000')[0]))].join(', '))}.
+          <button class="btn btn-sm" type="button" data-ss-act="unskip">Write the skipped ones</button></p>` : ''}
+        <div class="ss-row"><button class="btn btn-sm" type="button" data-ss-act="add-section">+ Section</button>
+          <button class="btn btn-sm btn-primary" type="button" data-ss-act="save">Save squad</button></div></div>`;
+    } else {
+      const key = stepKey(step);
+      const preprompt = state.preprompt[key] ?? defaultPreprompt(step, current.kind, choices || {});
+      const context = sectionContext(text, step);
+      const response = state.response[key];
+      const busy = state.busy === key;
+      const last = open.length === 1;
+      card = `<div class="ss-card">
+        <h4 class="ss-step-title">Writing: ${esc(step.heading)}${step.token && step.token !== placeholderName(step.heading) ? ` <code>[${esc(step.token)}]</code>` : ''}</h4>
+        ${isOutputStep(step) ? `<div class="ss-format-card"><p class="small"><strong>Standard format</strong>: fills this section
+          without the model.</p>${formatPickerHtml('card')}</div>
+          <p class="small text-muted ss-or">Or write it with the model:</p>` : ''}
+        <label class="small">Instructions for the model
+          <textarea class="form-input" rows="4" data-ss-build="preprompt">${esc(preprompt)}</textarea></label>
+        <div class="ss-row"><button class="btn btn-sm" type="button" data-ss-act="save-preprompt"
+          title="Use these instructions for every ${esc(step.heading)} section from now on (shared with the Prompt Starter)">Save as my default</button></div>
+        <label class="small">Extra instructions (optional)
+          <input class="form-input" data-ss-build="addition" value="${esc(state.addition[key] || '')}" placeholder="e.g. keep it to five bullets"></label>
+        <p class="small text-muted ss-context-note">Sent with the setup, the squad's other agents and
+          ${context.earlier.length ? `the ${context.earlier.length} section${context.earlier.length === 1 ? '' : 's'} before it (${esc(context.earlier.map(item => item.heading).join(', '))})` : 'no earlier sections yet'},
+          with the rule not to repeat them.</p>
+        ${state.error ? `<p class="small text-danger" role="alert">${esc(state.error)}</p>` : ''}
+        ${busy ? `<p class="small text-muted ss-busy">Writing ${esc(step.heading)}…</p>` : ''}
+        ${response !== undefined && !busy ? `${repeatsHtml(state.repeats[key])}
+          <label class="small">The model's text (edit before accepting it)
+          <textarea class="form-input" rows="9" data-ss-build="response">${esc(response)}</textarea></label>` : ''}
+        <div class="ss-row">
+          ${response === undefined || busy
+            ? `<button class="btn btn-sm btn-primary" type="button" data-ss-act="generate"${busy ? ' disabled' : ''}>Generate</button>`
+            : `<button class="btn btn-sm btn-primary" type="button" data-ss-act="accept">${last ? 'Accept' : 'Accept &amp; next'}</button>
+               <button class="btn btn-sm" type="button" data-ss-act="generate">Regenerate</button>`}
+          <button class="btn btn-sm" type="button" data-ss-act="skip"${busy ? ' disabled' : ''}>Skip</button>
+          <span class="ss-spacer"></span>
+          ${state.auto
+            ? '<button class="btn btn-sm btn-danger" type="button" data-ss-act="stop">Stop</button>'
+            : `<button class="btn btn-sm" type="button" data-ss-act="fill-all"${open.length ? '' : ' disabled'}
+                title="Write every remaining section without stopping, unless one repeats earlier text">Fill all remaining</button>`}
+        </div></div>`;
+    }
+    panel.innerHTML = `
+      <div class="ss-progress"><span class="small">${total ? `Step ${Math.min(done + 1, total)} of ${total}` : 'Nothing left to write'}</span>
+        <progress max="${Math.max(total, 1)}" value="${done}"></progress></div>
+      <ol class="ss-outline" data-ss="outline" aria-label="Sections">${outlineHtml(text, steps, step)}</ol>
+      <div class="ss-row"><button class="btn btn-sm" type="button" data-ss-act="add-section">+ Section</button>
+        <span class="small text-muted">Inject a section; it joins the steps where you place it.</span></div>
+      ${card}`;
+    highlightSection(step?.heading || '');
+    remember();
+  }
+
+  function renderPanel() {
+    if (!agentOf()) { panel.innerHTML = '<p class="small text-muted">Choose an agent on the left.</p>'; return; }
+    if (ui().tab === 'build') renderBuild();
+    else { renderSetup(); highlightSection(''); }
+  }
+
+  function renderAll() {
+    renderHead();
+    renderRoster();
+    renderPanel();
+    showStatus();
+  }
+
+  /** After an edit: update what shows the prompt without rebuilding fields that are being typed in. */
+  function refreshInPlace() {
+    if (!dialog.open || !agentOf()) return;
+    renderRoster();
+    const text = currentText();
+    panel.querySelectorAll('[data-ss-section]').forEach(area => {
+      if (area !== document.activeElement) area.value = readSection(text, area.dataset.ssSection);
+    });
+    const outline = panel.querySelector('[data-ss="outline"]');
+    if (outline) {
+      const steps = buildSteps(text);
+      outline.innerHTML = outlineHtml(text, steps, currentStep(steps));
+    }
+    if (!saying) showStatus();
+  }
+
+  // --- AI ----------------------------------------------------------------------------------------
+  function aiContext(extra = {}) {
+    const d = draft();
+    const current = design();
+    const tools = hooks.getTools() || [];
+    const describe = name => tools.find(tool => tool.name === name)?.description || '';
+    return {
+      kind: current.kind,
+      squad: { name: d.name, objective: d.objective },
+      agent: { name: current.name, description: current.description, reportsTo: current.reportsTo,
+        tools: current.tools.map(name => ({ name, description: describe(name) })) },
+      agentsText: otherAgentsText(d, current.agentId),
+      leadRole: current.kind === 'subagent' && d.lead ? readSection(d.lead.prompt, 'Role') : '',
+      ...extra,
+    };
+  }
+
+  function chosenModel() {
+    if (!modelSelect.value) throw new Error('No model is available. Install one in Models first.');
+    return modelSelect.value;
+  }
+
+  /** Setup's "Draft with AI": one section (Role, Responsibilities) or the description. */
+  async function draftWithAi(target) {
+    const forAgent = agentId;
+    const state = ui();
+    const [kind, name] = target.split(':');
+    state.drafts[target] = { busy: true };
+    renderDraftCard(target);
+    const ticket = ++requestSeq;
+    try {
+      const model = chosenModel();
+      await loadChoices();
+      const text = currentText();
+      let request;
+      let step = null;
+      if (kind === 'section') {
+        const section = promptSections(text).find(item => item.heading === name);
+        const token = section ? buildSteps(`## ${name}\n${section.body}`).find(item => item.token)?.token || null : null;
+        step = { heading: name, token, name: token || placeholderName(name) };
+        const existing = readSection(text, name);
+        request = sectionPrompt(text, step, aiContext({
+          preprompt: defaultPreprompt(step, design().kind, choices),
+          addition: existing && !token ? `The section currently says this; write an improved version that keeps its intent:\n${existing}` : '',
+        }));
+      } else {
+        request = descriptionPrompt(text, aiContext());
+      }
+      const data = await Api.generateStarterText(model, request);
+      if (ticket !== requestSeq || forAgent !== agentId || disposed) return;
+      // A description is one line the server accepts: no "quotes", backslashes or markup.
+      const reply = kind === 'section' ? sectionResponse(data.text, name)
+        : safeLabel(headingFormat(cleanResponse(data.text, 'Description').split('\n')[0]).replace(/^#+\s*/, '')).trim();
+      let repeats = [];
+      if (step) {
+        const around = sectionContext(text, step);
+        repeats = repeatedLines(reply, [...around.earlier, ...around.laterWritten]);
+      }
+      state.drafts[target] = { text: reply, repeats };
+    } catch (error) {
+      if (forAgent !== agentId) return;
+      state.drafts[target] = { error: error.message };
+    }
+    renderDraftCard(target);
+  }
+
+  function renderDraftCard(target) {
+    const slot = panel.querySelector(`[data-ss-card="${CSS.escape(target)}"]`);
+    if (slot) slot.innerHTML = draftCard(target);
+  }
+
+  function useDraft(target) {
+    const state = ui();
+    const text = panel.querySelector(`[data-ss-draft-text="${CSS.escape(target)}"]`)?.value ?? state.drafts[target]?.text ?? '';
+    const [kind, name] = target.split(':');
+    delete state.drafts[target];
+    if (kind === 'section') {
+      setText(writeSection(currentText(), name, text.trim() || `[${placeholderName(name)}]`));
+      const area = panel.querySelector(`[data-ss-section="${CSS.escape(name)}"]`);
+      if (area) area.value = readSection(currentText(), name);
+    } else {
+      const description = safeLabel(text).trim();
+      const input = panel.querySelector('[data-ss-field="description"]');
+      if (input) input.value = description;
+      change({ description }, { now: true });
+    }
+    renderDraftCard(target);
+  }
+
+  /** Build: write the current step with the model. */
+  async function generate() {
+    const forAgent = agentId;
+    const state = ui();
+    const steps = buildSteps(currentText());
+    const step = currentStep(steps);
+    if (!step) return;
+    const key = stepKey(step);
+    keepBuildInputs();
+    state.error = '';
+    state.busy = key;
+    renderBuild();
+    const ticket = ++requestSeq;
+    try {
+      const model = chosenModel();
+      await loadChoices();
+      const text = currentText();
+      const preprompt = state.preprompt[key] ?? defaultPreprompt(step, design().kind, choices);
+      const request = sectionPrompt(text, step, aiContext({ preprompt, addition: state.addition[key] || '' }));
+      const data = await Api.generateStarterText(model, request);
+      if (ticket !== requestSeq || forAgent !== agentId || disposed) return;
+      const reply = sectionResponse(data.text, step.heading);
+      if (!reply) throw new Error('The model returned an empty reply. Regenerate, or adjust the instructions.');
+      const around = sectionContext(text, step);
+      state.response[key] = reply;
+      state.repeats[key] = repeatedLines(reply, [...around.earlier, ...around.laterWritten,
+        ...(around.own ? [{ heading: `${step.heading} (kept text)`, body: around.own }] : [])]);
+    } catch (error) {
+      if (forAgent !== agentId) return;
+      state.error = error.message;
+      state.auto = false;
+    } finally {
+      if (ticket === requestSeq && forAgent === agentId) state.busy = '';
+    }
+    if (forAgent !== agentId || disposed) return;
+    if (state.auto && state.response[key] !== undefined) {
+      if (state.repeats[key]?.length) {
+        state.auto = false;
+        say(`Fill all remaining stopped at ${step.heading}: it repeats earlier text. Regenerate or edit it.`, 'warning', 10000);
+      } else {
+        accept();
+        return;
+      }
+    }
+    renderBuild();
+  }
+
+  /** Remember what is typed in the Build card, so re-rendering it keeps it. */
+  function keepBuildInputs() {
+    const state = ui();
+    const key = state.current;
+    if (!key) return;
+    const read = name => panel.querySelector(`[data-ss-build="${name}"]`);
+    if (read('preprompt')) state.preprompt[key] = read('preprompt').value;
+    if (read('addition')) state.addition[key] = read('addition').value;
+    if (read('response')) state.response[key] = read('response').value;
+  }
+
+  function accept() {
+    keepBuildInputs();
+    const state = ui();
+    const step = currentStep(buildSteps(currentText()));
+    if (!step) return;
+    const key = stepKey(step);
+    const text = String(state.response[key] || '').trim();
+    if (!text) { say('There is no text to accept yet.', 'warning'); return; }
+    try {
+      setText(fillStep(currentText(), step, text));
+    } catch (error) {
+      say(error.message, 'danger');
+      return;
+    }
+    flush();
+    state.accepted.add(step.heading);
+    delete state.response[key];
+    delete state.repeats[key];
+    state.current = '';
+    const next = currentStep(buildSteps(currentText()));
+    if (next) {
+      state.current = stepKey(next);
+      renderBuild();
+      generate();
+    } else {
+      state.auto = false;
+      renderBuild();
+      say('Every section is written. Save the squad when you are ready.', 'success');
+    }
+  }
+
+  function skip() {
+    keepBuildInputs();
+    const state = ui();
+    const step = currentStep(buildSteps(currentText()));
+    if (!step) return;
+    state.skipped.add(stepKey(step));
+    state.current = '';
+    renderBuild();
+    if (state.auto && currentStep(buildSteps(currentText()))) generate();
+  }
+
+  // --- Popovers: tools and + Section ---------------------------------------------------------------
+  function closePopover() {
+    popover.hidden = true;
+    popover.replaceChildren();
+  }
+
+  function openToolPicker() {
+    const current = design();
+    const chosen = new Set(current.tools);
+    const groups = groupTools((hooks.getTools() || []).filter(tool => tool.name !== 'call_subagent'));
+    popover.innerHTML = `<div class="ss-pop-card" role="dialog" aria-label="Tools for ${esc(current.name)}">
+      <h3>Tools for ${esc(current.name)}</h3>
+      <input class="form-input" type="search" data-ss-tool-filter placeholder="Filter tools…" aria-label="Filter tools">
+      <div class="ss-tool-groups">${groups.map(([label, items]) => `<fieldset><legend class="small">${esc(label)}</legend>
+        ${items.map(tool => `<label class="ss-tool small" data-ss-tool-name="${esc(tool.name.toLowerCase())}" title="${esc(tool.description || '')}">
+          <input type="checkbox" data-ss-tool="${esc(tool.name)}"${chosen.has(tool.name) ? ' checked' : ''}> ${esc(tool.name)}</label>`).join('')}
+        </fieldset>`).join('') || '<p class="small text-muted">No tools are registered.</p>'}</div>
+      <div class="ss-row"><button class="btn btn-sm" type="button" data-ss-act="new-tool">New tool…</button>
+        <span class="ss-spacer"></span><button class="btn btn-sm btn-primary" type="button" data-ss-act="close-popover">Done</button></div></div>`;
+    popover.hidden = false;
+    popover.querySelector('[data-ss-tool-filter]').focus();
+  }
+
+  async function openSectionForm() {
+    await loadChoices();
+    const sections = promptSections(currentText());
+    const step = currentStep(buildSteps(currentText()));
+    const defaultAfter = step ? sections[Math.max(0, sections.findIndex(item => item.heading === step.heading) - 1)]?.heading
+      : sections[sections.length - 1]?.heading;
+    const saved = savedSections();
+    popover.innerHTML = `<div class="ss-pop-card" role="dialog" aria-label="Add a section">
+      <h3>Add a section</h3>
+      <p class="small text-muted">It is added to the prompt with a placeholder and joins the Build steps where you place it.</p>
+      ${saved.length ? `<div class="ss-saved"><span class="small">My sections:</span>${saved.map(item => `<span class="ss-chip">
+        <button type="button" class="ss-chip-pick" data-ss-saved-section="${esc(item.value)}" title="${esc(item.preprompt || '')}">${esc(item.heading)}</button>
+        <button type="button" data-ss-forget-section="${esc(item.value)}" aria-label="Forget ${esc(item.heading)}" title="Forget">×</button></span>`).join('')}</div>` : ''}
+      <label class="small">Heading <input class="form-input" data-ss-sec="heading" maxlength="80" placeholder="e.g. Examples"></label>
+      <label class="small">Place it after
+        <select class="form-select" data-ss-sec="after">
+          <option value="">The title (first section)</option>
+          ${sections.map(item => `<option value="${esc(item.heading)}"${item.heading === defaultAfter ? ' selected' : ''}>${esc(item.heading)}</option>`).join('')}
+        </select></label>
+      <label class="small">Instructions for the model (optional)
+        <textarea class="form-input" rows="3" data-ss-sec="preprompt" placeholder="What the model should write in this section"></textarea></label>
+      <label class="small ss-check"><input type="checkbox" data-ss-sec="save"> Save to my sections</label>
+      <p class="small text-danger" data-ss-sec="error" role="alert"></p>
+      <div class="ss-row"><span class="ss-spacer"></span>
+        <button class="btn btn-sm" type="button" data-ss-act="close-popover">Cancel</button>
+        <button class="btn btn-sm btn-primary" type="button" data-ss-act="insert-section">Add section</button></div></div>`;
+    popover.hidden = false;
+    popover.querySelector('[data-ss-sec="heading"]').focus();
+  }
+
+  async function insertSectionFromForm() {
+    const read = name => popover.querySelector(`[data-ss-sec="${name}"]`);
+    const heading = read('heading').value.trim();
+    const after = read('after').value;
+    const preprompt = read('preprompt').value.trim();
+    let next;
+    try {
+      next = insertSection(currentText(), heading, { after: after ? [after] : [] });
+    } catch (error) {
+      read('error').textContent = error.message;
+      return;
+    }
+    const saveIt = read('save').checked;
+    setText(next);
+    flush();
+    const step = buildSteps(next).find(item => item.heading === heading);
+    const state = ui();
+    if (step) {
+      if (preprompt) state.preprompt[stepKey(step)] = preprompt;
+      state.skipped.delete(stepKey(step));
+      state.current = stepKey(step);
+    }
+    closePopover();
+    state.tab = 'build';
+    renderAll();
+    if (saveIt) {
+      try {
+        await saveChoice(SECTIONS_CHOICE, JSON.stringify({ heading, preprompt }).slice(0, 2000));
+        if (preprompt && step) await saveChoice(prepromptKey(step.name), preprompt);
+        say(`Added "${heading}" and saved it to your sections.`, 'success');
+      } catch (error) {
+        say(`Added "${heading}", but it could not be saved to your sections: ${error.message}`, 'warning');
+      }
+    } else {
+      say(`Added "${heading}". It is the next step to write.`, 'success');
+    }
+  }
+
+  // --- Output format: Text / Markdown / HTML, with an optional structure -------------------------
+  const isOutputStep = step => Boolean(step) && step.heading.trim().toLowerCase() === OUTPUT_HEADING.toLowerCase();
+
+  function chosenFormat() {
+    return allFormats(choices || {}).find(format => format.id === prefs.outputFormat) || null;
+  }
+
+  function chosenOutputBody() {
+    return outputFormatBody({ type: prefs.outputType, format: chosenFormat() });
+  }
+
+  /** The picker, in the Build card of the Output Format step or in the popover. */
+  function formatPickerHtml(where) {
+    const formats = allFormats(choices || {});
+    const format = chosenFormat();
+    const option = item => `<option value="${esc(item.id)}"${item.id === format?.id ? ' selected' : ''}>${esc(item.name)}</option>`;
+    const builtin = formats.filter(item => item.builtin);
+    const mine = formats.filter(item => !item.builtin);
+    return `<div class="ss-format" data-ss-format="${where}">
+      <div class="ss-row" role="radiogroup" aria-label="Output type"><span class="small">Output type</span>
+        ${OUTPUT_TYPES.map(type => `<label class="ss-check small"><input type="radio" name="ss-out-type-${where}" value="${type.id}"
+          data-ss-out="type"${type.id === prefs.outputType ? ' checked' : ''}> ${esc(type.label)}</label>`).join('')}</div>
+      <label class="small">Structure
+        <select class="form-select" data-ss-out="format">
+          <option value="">None (the output type only)</option>
+          ${builtin.length ? `<optgroup label="Built in">${builtin.map(option).join('')}</optgroup>` : ''}
+          ${mine.length ? `<optgroup label="My formats">${mine.map(option).join('')}</optgroup>` : ''}
+        </select></label>
+      <label class="small">What goes into ## ${esc(OUTPUT_HEADING)}
+        <textarea class="form-input ss-format-preview" rows="${where === 'card' ? 7 : 12}" readonly data-ss-out="preview">${esc(chosenOutputBody())}</textarea></label>
+      <div class="ss-row">
+        <button class="btn btn-sm btn-primary" type="button" data-ss-act="use-format" data-ss-where="${where}">Use this format</button>
+        <button class="btn btn-sm" type="button" data-ss-act="new-format" title="Save a structure of your own to this list">Save as my format…</button>
+        ${format && !format.builtin ? '<button class="btn btn-sm" type="button" data-ss-act="delete-format">Delete this format</button>' : ''}
+        ${where === 'popover' ? '<span class="ss-spacer"></span><button class="btn btn-sm" type="button" data-ss-act="close-popover">Cancel</button>' : ''}
+      </div></div>`;
+  }
+
+  async function openFormatPicker() {
+    await loadChoices();
+    popover.innerHTML = `<div class="ss-pop-card ss-pop-wide" role="dialog" aria-label="Output format">
+      <h3>Output format</h3>
+      <p class="small text-muted">Goes into ## ${esc(OUTPUT_HEADING)} (added after Instructions if the prompt has none).
+        Novous’s line about returning the reply stays at the end.</p>
+      ${formatPickerHtml('popover')}</div>`;
+    popover.hidden = false;
+  }
+
+  /** A type or structure was picked: remember it and update that picker's preview in place. */
+  function onFormatPick(target) {
+    if (target.dataset.ssOut === 'type') prefs.outputType = target.value;
+    else prefs.outputFormat = target.value;
+    savePrefs();
+    const root = target.closest('[data-ss-format]');
+    if (target.dataset.ssOut === 'format') {
+      root.outerHTML = formatPickerHtml(root.dataset.ssFormat);
+    } else {
+      root.querySelector('[data-ss-out="preview"]').value = chosenOutputBody();
+    }
+  }
+
+  function useFormat(where) {
+    const text = currentText();
+    const existing = outputFormatText(text);
+    if (existing && !existing.startsWith('### Output type')
+        && !confirm(`Replace what ## ${OUTPUT_HEADING} says now? Ctrl+Z in the editor undoes it.`)) return;
+    const step = currentStep(buildSteps(text));
+    setText(applyOutputFormat(text, chosenOutputBody()));
+    flush();
+    const label = chosenFormat() ? `${OUTPUT_TYPES.find(type => type.id === prefs.outputType)?.label} · ${chosenFormat().name}`
+      : OUTPUT_TYPES.find(type => type.id === prefs.outputType)?.label;
+    const state = ui();
+    if (where === 'card' && isOutputStep(step)) {
+      state.accepted.add(step.heading);
+      delete state.response[stepKey(step)];
+      delete state.repeats[stepKey(step)];
+      state.current = '';
+    }
+    closePopover();
+    if (state.tab === 'build') renderBuild();
+    else refreshInPlace();
+    highlightSection(OUTPUT_HEADING);
+    say(`## ${OUTPUT_HEADING} now uses ${label}.`, 'success');
+  }
+
+  function openFormatForm() {
+    const base = chosenFormat();
+    popover.innerHTML = `<div class="ss-pop-card ss-pop-wide" role="dialog" aria-label="Save as my format">
+      <h3>Save as my format</h3>
+      <p class="small text-muted">Kept with your Prompt Starter choices and listed under My formats. Write the structure in
+        Markdown (# title, ## parts, - fields); it is rewritten to Text or HTML when you pick those.</p>
+      <label class="small">Name <input class="form-input" data-ss-fmt="name" maxlength="60"
+        value="${esc(base && !base.builtin ? base.name : '')}" placeholder="e.g. Research Report"></label>
+      <label class="small">Instructions (how to fill it in)
+        <textarea class="form-input" rows="6" data-ss-fmt="instructions" maxlength="1800">${esc(base?.instructions || '')}</textarea></label>
+      <label class="small">Structure
+        <textarea class="form-input ss-format-preview" rows="12" data-ss-fmt="template" maxlength="1800"
+          placeholder="# REPORT&#10;&#10;## Summary&#10;- Main result:&#10;&#10;## Sources&#10;- Source:">${esc(base?.template || '')}</textarea></label>
+      <p class="small text-danger" data-ss-fmt="error" role="alert"></p>
+      <div class="ss-row"><span class="ss-spacer"></span>
+        <button class="btn btn-sm" type="button" data-ss-act="output-format">Back</button>
+        <button class="btn btn-sm btn-primary" type="button" data-ss-act="save-format">Save format</button></div></div>`;
+    popover.hidden = false;
+    popover.querySelector('[data-ss-fmt="name"]').focus();
+  }
+
+  async function saveFormatFromForm() {
+    const read = name => popover.querySelector(`[data-ss-fmt="${name}"]`);
+    let values;
+    try {
+      values = savedFormatValues({ name: read('name').value, instructions: read('instructions').value, template: read('template').value });
+    } catch (error) {
+      read('error').textContent = error.message;
+      return;
+    }
+    const name = JSON.parse(values[0]).name;
+    try {
+      await loadChoices();
+      // Saving under a name that exists replaces that format.
+      const old = allFormats(choices).find(format => !format.builtin && format.name === name);
+      for (const value of old?.values || []) choices = await Api.removeStarterChoice(SAVED_FORMATS_KEY, value);
+      for (const value of values) choices = await Api.addStarterChoice(SAVED_FORMATS_KEY, value);
+    } catch (error) {
+      read('error').textContent = `Could not save it: ${error.message}`;
+      return;
+    }
+    prefs.outputFormat = `saved:${name}`;
+    savePrefs();
+    await openFormatPicker();
+    if (ui().tab === 'build') { keepBuildInputs(); renderBuild(); }
+    say(`Saved "${name}" to your formats.`, 'success');
+  }
+
+  async function deleteFormat() {
+    const format = chosenFormat();
+    if (!format || format.builtin || !confirm(`Delete your format "${format.name}"?`)) return;
+    try {
+      for (const value of format.values) choices = await Api.removeStarterChoice(SAVED_FORMATS_KEY, value);
+    } catch (error) { say(`Could not delete it: ${error.message}`, 'danger'); return; }
+    prefs.outputFormat = '';
+    savePrefs();
+    if (!popover.hidden) await openFormatPicker();
+    if (ui().tab === 'build') { keepBuildInputs(); renderBuild(); }
+    say(`Deleted "${format.name}".`, 'success');
+  }
+
+  function tidyFormat() {
+    const text = currentText();
+    const next = tidyPrompt(text);
+    if (next === text) { say('Nothing to tidy: no numbered lists, bold, italics or backticks in the written sections.'); return; }
+    setText(next);
+    flush();
+    refreshInPlace();
+    say('Tidied: numbered lists, bold, italics and backticks became ### sub-headings and plain text. Ctrl+Z in the editor undoes it.', 'success', 10000);
+  }
+
+  // --- Switching agents, opening and closing -----------------------------------------------------
+  async function showAgent(id) {
+    if (id !== agentId) {
+      flush();
+      keepBuildInputs();
+      keepViewState();
+      closePopover();
+      agentId = id;
+      remember();
+    }
+    const agent = agentOf();
+    if (!agent) { renderAll(); return; }
+    // A new agent with no prompt starts from the Lead or sub-agent template.
+    if (!String(agent.prompt || '').trim()) {
+      try {
+        const template = await hooks.templatePrompt(id);
+        if (template && id === agentId && !String(agentOf()?.prompt || '').trim()) hooks.onChange(id, { prompt: template });
+      } catch (error) {
+        say(`The template could not be loaded: ${error.message}`, 'warning');
+      }
+    }
+    if (id !== agentId) return;
+    showAgentText();
+    renderAll();
+  }
+
+  function onClosed() {
+    flush();
+    keepBuildInputs();
+    keepViewState();
+    closePopover();
+    clearTimeout(refreshTimer);
+    hooks.onClose?.();
+  }
+
+  // --- Events --------------------------------------------------------------------------------------
+  dialog.addEventListener('close', onClosed);
+  dialog.addEventListener('cancel', event => {
+    if (!popover.hidden) { event.preventDefault(); closePopover(); }
+  });
+  // The description is one line (the server refuses line breaks in it).
+  dialog.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target.dataset?.ssField === 'description') event.preventDefault();
+  });
+
+  dialog.addEventListener('click', async event => {
+    const button = event.target.closest('button');
+    if (!button || !dialog.contains(button)) return;
+    const data = button.dataset;
+    if (data.ssAgent) { await showAgent(data.ssAgent); return; }
+    if (data.ssTab) {
+      keepBuildInputs();
+      ui().tab = data.ssTab;
+      remember();
+      renderAll();
+      return;
+    }
+    if (data.ssDraft) { draftWithAi(data.ssDraft); return; }
+    if (data.ssDraftUse) { useDraft(data.ssDraftUse); return; }
+    if (data.ssDraftDiscard) { delete ui().drafts[data.ssDraftDiscard]; renderDraftCard(data.ssDraftDiscard); return; }
+    if (data.ssRemoveTool) {
+      change({ tools: design().tools.filter(tool => tool !== data.ssRemoveTool) }, { now: true });
+      renderSetup();
+      return;
+    }
+    if (data.ssStep) {
+      keepBuildInputs();
+      ui().current = data.ssStep;
+      ui().skipped.delete(data.ssStep);
+      renderBuild();
+      return;
+    }
+    if (data.ssReveal) { highlightSection(data.ssReveal); return; }
+    if (data.ssSavedSection) {
+      try {
+        const item = JSON.parse(data.ssSavedSection);
+        popover.querySelector('[data-ss-sec="heading"]').value = item.heading || '';
+        popover.querySelector('[data-ss-sec="preprompt"]').value = item.preprompt || '';
+      } catch { /* unreadable saved section */ }
+      return;
+    }
+    if (data.ssForgetSection) {
+      try {
+        choices = await Api.removeStarterChoice(SECTIONS_CHOICE, data.ssForgetSection);
+        openSectionForm();
+      } catch (error) { say(`Could not forget it: ${error.message}`, 'danger'); }
+      return;
+    }
+    const act = data.ssAct;
+    if (!act) return;
+    if (act === 'close') dialog.close();
+    if (act === 'maximize') {
+      prefs.maximized = !prefs.maximized;
+      savePrefs();
+      applyLayout();
+    }
+    if (act === 'copy-design') {
+      flush();
+      try {
+        await navigator.clipboard.writeText(squadDesignMarkdown(draft()));
+        say('Copied the squad design as Markdown.', 'success');
+      } catch (error) { say(`Could not copy: ${error.message}`, 'danger'); }
+    }
+    if (act === 'save') {
+      flush();
+      button.disabled = true;
+      say('Saving…', '', 0);
+      try {
+        const result = await hooks.onSave();
+        say(result?.message || 'Saved.', result?.ok ? 'success' : 'warning', 10000);
+      } finally { button.disabled = false; }
+    }
+    if (act === 'load-template') {
+      if (currentText().trim() && !confirm('Replace this prompt with the template?')) return;
+      try {
+        setText(await hooks.templatePrompt(agentId));
+        flush();
+        uiState.delete(agentId);
+        renderAll();
+        say('Template loaded.', 'success');
+      } catch (error) { say(`The template could not be loaded: ${error.message}`, 'danger'); }
+    }
+    if (act === 'add-section') openSectionForm();
+    if (act === 'insert-section') insertSectionFromForm();
+    if (act === 'output-format') { keepBuildInputs(); openFormatPicker(); }
+    if (act === 'use-format') { keepBuildInputs(); useFormat(data.ssWhere); }
+    if (act === 'new-format') { keepBuildInputs(); openFormatForm(); }
+    if (act === 'save-format') saveFormatFromForm();
+    if (act === 'delete-format') deleteFormat();
+    if (act === 'tidy') tidyFormat();
+    if (act === 'close-popover') closePopover();
+    if (act === 'wrap') { prefs.wrap = !prefs.wrap; savePrefs(); applyEditorPrefs(); }
+    if (act === 'font-down' || act === 'font-up') {
+      prefs.fontSize = Math.min(FONT_RANGE[1], Math.max(FONT_RANGE[0], prefs.fontSize + (act === 'font-up' ? 1 : -1)));
+      savePrefs();
+      applyEditorPrefs();
+    }
+    if (act === 'pick-tools') openToolPicker();
+    if (act === 'new-tool') { flush(); closePopover(); hooks.onNewTool(agentId); }
+    if (act === 'start-build') {
+      const current = design();
+      if (!current.name.trim() || !current.description.trim()) {
+        say('Give the agent a name and a description first: the build uses them as its starting point.', 'warning');
+        panel.querySelector(current.name.trim() ? '[data-ss-field="description"]' : '[data-ss-field="name"]')?.focus();
+        return;
+      }
+      ui().tab = 'build';
+      renderAll();
+    }
+    if (act === 'generate') generate();
+    if (act === 'accept') accept();
+    if (act === 'skip') skip();
+    if (act === 'fill-all') {
+      ui().auto = true;
+      keepBuildInputs();
+      const state = ui();
+      if (state.response[state.current] !== undefined) accept();
+      else generate();
+    }
+    if (act === 'stop') { ui().auto = false; renderBuild(); say('Stopped after this section.'); }
+    if (act === 'unskip') { ui().skipped.clear(); renderBuild(); }
+    if (act === 'save-preprompt') {
+      keepBuildInputs();
+      const step = currentStep(buildSteps(currentText()));
+      if (!step) return;
+      try {
+        await saveChoice(prepromptKey(step.name), ui().preprompt[stepKey(step)] ?? defaultPreprompt(step, design().kind, choices || {}));
+        say(`Saved as your default instructions for ${step.heading}.`, 'success');
+      } catch (error) { say(`Could not save: ${error.message}`, 'danger'); }
+    }
+  });
+
+  dialog.addEventListener('input', event => {
+    const target = event.target;
+    if (target.dataset.ssField === 'name' || target.dataset.ssField === 'description') {
+      // The server refuses "quotes", backslashes and line breaks in these: swap them as they are typed.
+      const edit = safeLabelEdit(target.value, target.selectionStart ?? target.value.length);
+      if (edit) { target.value = edit.value; target.setSelectionRange(edit.caret, edit.caret); }
+    }
+    if (target.dataset.ssField === 'name') {
+      // The title follows what the field showed a keystroke ago (the builder's copy lags behind).
+      const previous = target.dataset.prev ?? agentOf()?.name ?? '';
+      setText(renameTitle(currentText(), previous, target.value));
+      if (target.value.trim()) target.dataset.prev = target.value.trim();
+      change({ name: target.value });
+    } else if (target.dataset.ssField === 'description') {
+      change({ description: target.value });
+    } else if (target.dataset.ssSection) {
+      const heading = target.dataset.ssSection;
+      setText(writeSection(currentText(), heading, target.value.trim() ? target.value : `[${placeholderName(heading)}]`));
+    } else if (target.dataset.ssSquad) {
+      hooks.onSquadChange?.({ [target.dataset.ssSquad]: target.value });
+    } else if (target.dataset.ssBuild) {
+      keepBuildInputs();
+    } else if (target.dataset.ssDraftText) {
+      const state = ui().drafts[target.dataset.ssDraftText];
+      if (state) state.text = target.value;
+    } else if (target.matches('[data-ss-tool-filter]')) {
+      const term = target.value.trim().toLowerCase();
+      popover.querySelectorAll('[data-ss-tool-name]').forEach(label => { label.hidden = Boolean(term) && !label.dataset.ssToolName.includes(term); });
+    }
+  });
+
+  dialog.addEventListener('change', event => {
+    const target = event.target;
+    if (target === modelSelect) { prefs.model = modelSelect.value; savePrefs(); return; }
+    if (target.dataset.ssOut === 'type' || target.dataset.ssOut === 'format') { onFormatPick(target); return; }
+    if (target.dataset.ssTool) {
+      const tools = new Set(design().tools);
+      if (target.checked) tools.add(target.dataset.ssTool);
+      else tools.delete(target.dataset.ssTool);
+      change({ tools: [...tools] }, { now: true });
+      if (ui().tab === 'setup') renderSetup();
+      renderRoster();
+    }
+    if (target.dataset.ssSquad === 'objective' && target.value.trim() && currentText().includes('[SQUAD OBJECTIVE]')) {
+      setText(currentText().split('[SQUAD OBJECTIVE]').join(target.value.trim()));
+      flush();
+      target.closest('.ss-field')?.querySelector('p')?.remove();
+    }
+    // Leaving the name field: pass it on and show it, without rebuilding the panel the user is moving into.
+    if (target.dataset.ssField === 'name') {
+      flush();
+      renderHead();
+      renderRoster();
+    }
+  });
+
+  // --- Layout: maximize and the divider between Design and Prompt ---------------------------------
+  function applyLayout() {
+    dialog.classList.toggle('ss-maximized', prefs.maximized);
+    const button = dialog.querySelector('[data-ss-act="maximize"]');
+    button.innerHTML = prefs.maximized ? ICONS.restore : ICONS.maximize;
+    button.title = prefs.maximized ? 'Restore' : 'Maximize';
+    if (prefs.split) body.style.setProperty('--ss-design', `${prefs.split}px`);
+    else body.style.removeProperty('--ss-design');
+  }
+
+  const divider = $('divider');
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    divider.setPointerCapture(event.pointerId);
+    divider.classList.add('is-dragging');
+    const designPanel = dialog.querySelector('.ss-design');
+    const move = moveEvent => {
+      const left = designPanel.getBoundingClientRect().left;
+      const max = body.getBoundingClientRect().right - left - 340;
+      prefs.split = Math.round(Math.max(280, Math.min(max, moveEvent.clientX - left)));
+      body.style.setProperty('--ss-design', `${prefs.split}px`);
+    };
+    const end = () => {
+      divider.removeEventListener('pointermove', move);
+      divider.classList.remove('is-dragging');
+      savePrefs();
+    };
+    divider.addEventListener('pointermove', move);
+    divider.addEventListener('pointerup', end, { once: true });
+    divider.addEventListener('pointercancel', end, { once: true });
+  });
+  divider.addEventListener('dblclick', () => { prefs.split = 0; savePrefs(); applyLayout(); });
+  divider.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    const width = dialog.querySelector('.ss-design').getBoundingClientRect().width;
+    prefs.split = Math.round(Math.max(280, width + (event.key === 'ArrowRight' ? 32 : -32)));
+    savePrefs();
+    applyLayout();
+  });
+
+  applyLayout();
+
+  return {
+    /** Open the starter on an agent (or switch to it). */
+    async open(id) {
+      const d = draft();
+      if (!d || disposed) return;
+      if (d.id !== squadId) {
+        flush();
+        keepViewState();
+        // Another squad: its agents' editor models go; this squad's are made as they are shown.
+        editor?.setModel(null);
+        for (const [key, entry] of models) if (!key.startsWith(`${d.id}/`)) { entry.model.dispose(); models.delete(key); }
+        uiState.clear();
+        squadId = d.id;
+        agentId = '';
+      }
+      renderModels();
+      if (!dialog.open) dialog.showModal();
+      await ensureEditor();
+      if (disposed) return;
+      await showAgent(id || rosterOrder(d)[0]?.agentId || '');
+    },
+    close() { if (dialog.open) dialog.close(); },
+    isOpen: () => dialog.open,
+    agentId: () => agentId,
+    /** The builder changed the squad (a save, a new tool): show its current state. */
+    refresh() {
+      if (!dialog.open) return;
+      flush();
+      if (!agentOf()) { agentId = rosterOrder(draft())[0]?.agentId || ''; }
+      showAgentText();
+      renderAll();
+    },
+    flush,
+    /** An agent's id changed in the builder: keep its editor model and remembered state. */
+    renameAgent(oldId, newId) {
+      const entry = models.get(`${squadId}/${oldId}`);
+      if (entry) { models.delete(`${squadId}/${oldId}`); models.set(`${squadId}/${newId}`, entry); }
+      if (uiState.has(oldId)) { uiState.set(newId, uiState.get(oldId)); uiState.delete(oldId); }
+      if (agentId === oldId) agentId = newId;
+    },
+    dispose() {
+      if (disposed) return;
+      if (dialog.open) dialog.close();
+      disposed = true;
+      clearTimeout(syncTimer);
+      clearTimeout(refreshTimer);
+      clearTimeout(sayTimer);
+      editor?.dispose();
+      for (const entry of models.values()) entry.model.dispose();
+      models.clear();
+      dialog.remove();
+    },
+  };
+}
+
+```
+
+## `frontend/static/js/squad_starter/squad_starter_model.js`
+````javascript
+/**
+ * Squad Prompt Starter: the pure part (no DOM), so it can be tested on its own.
+ *
+ * The prompt is the one source of truth for its `## ` sections. The starter's Setup fields read and
+ * write the Role and Responsibilities sections; the Build tab writes the remaining sections one at a
+ * time, in document order, each building on the ones before it without repeating them.
+ */
+import { executionOrder, squadAgentsText } from '../squads/pipeline_model.js';
+import { LEAD_VARIABLE_PREPROMPTS, STARTER_VARIABLE_DESCRIPTIONS, STARTER_VARIABLE_PREPROMPTS } from '../starter_prompts.js';
+
+// The Prompt Starter's variable pattern: [ROLE], [OUTPUT FORMAT], ...
+const PLACEHOLDER = /\[([A-Z][A-Z0-9 _-]{0,63})\]/g;
+const ONLY_PLACEHOLDER = /^\[[A-Z][A-Z0-9 _-]{0,63}\]$/;
+const TOOL_VARIABLE = /^TOOL \d+$/;
+// Filled by the squad builder from the squad itself, never written by the model.
+const BUILDER_FILLED = new Set(['SQUAD AGENTS', 'SQUAD OBJECTIVE', 'SQUAD NAME', 'AGENT NAME', 'AGENT ID',
+  'SUB-AGENT NAME', 'SUB-AGENT ID']);
+const NAME_PLACEHOLDERS = new Set(['[AGENT NAME]', '[SUB-AGENT NAME]']);
+
+/** Where a missing Setup section goes: after the first of these headings the prompt has (else after the title). */
+export const SECTION_PLACEMENT = {
+  Role: [],
+  Responsibilities: ['Squad Agents', 'Purpose', 'Role'],
+};
+
+/** Run fn on the text with \n line endings and give the result the text's own line endings back. */
+function withEol(text, fn) {
+  const value = String(text ?? '');
+  const crlf = value.includes('\r\n');
+  const result = fn(value.replace(/\r\n/g, '\n'));
+  return crlf ? result.replace(/\r?\n/g, '\r\n') : result;
+}
+
+const lf = text => String(text ?? '').replace(/\r\n/g, '\n');
+
+const sameHeading = (a, b) => String(a).trim().replace(/\s+/g, ' ').toLowerCase()
+  === String(b).trim().replace(/\s+/g, ' ').toLowerCase();
+
+/** The text's lines with their offsets, and which are headings (outside frontmatter and code fences). */
+function scan(text) {
+  const lines = [];
+  let offset = 0;
+  let fence = null;
+  let frontmatter = text.startsWith('---\n');
+  text.split('\n').forEach((line, index) => {
+    const entry = { line, start: offset, level: 0, heading: '' };
+    offset += line.length + 1;
+    lines.push(entry);
+    if (frontmatter) {
+      if (index > 0 && line.trim() === '---') frontmatter = false;
+      return;
+    }
+    const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1][0];
+      else if (fenceMatch[1][0] === fence) fence = null;
+      return;
+    }
+    if (fence) return;
+    const heading = /^(#{1,2})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading) Object.assign(entry, { level: heading[1].length, heading: heading[2] });
+  });
+  return lines;
+}
+
+/**
+ * The `## ` sections in order: { heading, body, start, bodyStart, end }. `start` is where the heading
+ * line begins, `bodyStart` the line after it, `end` where the next heading begins (or the text ends).
+ * Offsets are in the text with \n line endings.
+ */
+export function promptSections(prompt) {
+  const text = lf(prompt);
+  const lines = scan(text);
+  const sections = [];
+  lines.forEach((entry, index) => {
+    if (entry.level !== 2) return;
+    const next = lines.slice(index + 1).find(item => item.level > 0);
+    const bodyStart = Math.min(text.length, entry.start + entry.line.length + 1);
+    const end = next ? next.start : text.length;
+    sections.push({ heading: entry.heading, body: text.slice(bodyStart, end).trim(), start: entry.start, bodyStart, end });
+  });
+  return sections;
+}
+
+function findSection(text, heading) {
+  return promptSections(text).find(section => sameHeading(section.heading, heading)) || null;
+}
+
+/** A section's body, or '' when it is missing or only holds a placeholder such as [ROLE]. */
+export function readSection(prompt, heading) {
+  const section = findSection(prompt, heading);
+  if (!section || ONLY_PLACEHOLDER.test(section.body)) return '';
+  return section.body;
+}
+
+/** The placeholder name for a heading: "Output Format" -> "OUTPUT FORMAT". */
+export function placeholderName(heading) {
+  let name = String(heading || '').toUpperCase().replace(/[^A-Z0-9 _-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!/^[A-Z]/.test(name)) name = `SECTION ${name}`.trim();
+  return name.slice(0, 64).trimEnd();
+}
+
+/** Add a block at pos with one blank line around it. */
+function insertBlock(text, pos, block) {
+  const before = text.slice(0, pos);
+  const after = text.slice(pos);
+  const lead = !before ? '' : before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+  const tail = !after ? '' : after.startsWith('\n') ? '' : '\n';
+  return `${before}${lead}${block}${tail}${after}`;
+}
+
+/** Where a new section goes: after the first `after` heading that exists, else after the title line. */
+function insertionPoint(text, after = []) {
+  const sections = promptSections(text);
+  for (const heading of [].concat(after)) {
+    const anchor = sections.find(section => sameHeading(section.heading, heading));
+    if (anchor) return { pos: anchor.end, anchor: anchor.heading };
+  }
+  const title = scan(text).find(entry => entry.level === 1);
+  if (title) return { pos: Math.min(text.length, title.start + title.line.length + 1), anchor: null };
+  return { pos: text.length, anchor: null };
+}
+
+/**
+ * Replace a section's body, or add the section when it is missing (see insertionPoint). The rest of the
+ * text stays as it was; the blank lines after the section are kept.
+ */
+export function writeSection(prompt, heading, body, { after = SECTION_PLACEMENT[heading] || [] } = {}) {
+  return withEol(prompt, text => {
+    const value = lf(body).trim();
+    const section = findSection(text, heading);
+    if (!section) {
+      const { pos } = insertionPoint(text, after);
+      return insertBlock(text, pos, `## ${heading}\n${value}\n`);
+    }
+    const region = text.slice(section.bodyStart, section.end);
+    const trailing = /\s*$/.exec(region)[0];
+    let keep = trailing.includes('\n') ? trailing.slice(trailing.indexOf('\n')) : '';
+    // A heading follows: keep one blank line before it.
+    if (section.end < text.length && !keep.startsWith('\n\n')) keep = '\n\n';
+    return `${text.slice(0, section.bodyStart)}${value}${value ? keep : keep.replace(/^\n/, '')}${text.slice(section.end)}`;
+  });
+}
+
+/** Add an empty section (holding its placeholder, so it becomes a build step). Throws if it exists. */
+export function insertSection(prompt, heading, { after = [] } = {}) {
+  const name = String(heading || '').trim();
+  if (!name) throw new Error('Give the section a heading.');
+  if (/[\r\n]/.test(name) || name.startsWith('#')) throw new Error('A heading is one line of text, without #.');
+  if (findSection(prompt, name)) throw new Error(`The prompt already has a "${name}" section.`);
+  return writeSection(prompt, name, `[${placeholderName(name)}]`, { after });
+}
+
+/** Update the `# Title` line when it still shows the old name or a name placeholder. */
+export function renameTitle(prompt, oldName, newName) {
+  const name = String(newName || '').trim();
+  if (!name) return String(prompt ?? '');
+  return withEol(prompt, text => {
+    const title = scan(text).find(entry => entry.level === 1);
+    if (!title) return text;
+    const current = title.heading.trim();
+    if (current !== String(oldName || '').trim() && !NAME_PLACEHOLDERS.has(current)) return text;
+    return `${text.slice(0, title.start)}# ${name}${text.slice(title.start + title.line.length)}`;
+  });
+}
+
+/** The placeholders still in the prompt (in order, once each), apart from [TOOL n]. */
+export function unfilledVariables(prompt) {
+  return [...new Set([...String(prompt ?? '').matchAll(PLACEHOLDER)].map(match => match[1]))]
+    .filter(name => !TOOL_VARIABLE.test(name));
+}
+
+/** The placeholders in a section body the model writes (not the builder's own, not [TOOL n]). */
+function openTokens(body) {
+  return [...new Set([...String(body).matchAll(PLACEHOLDER)].map(match => match[1]))]
+    .filter(name => !BUILDER_FILLED.has(name) && !TOOL_VARIABLE.test(name));
+}
+
+/** A section still to write: empty, or holding a placeholder the model fills. */
+function isOpen(section) {
+  return !section.body || openTokens(section.body).length > 0;
+}
+
+/** A section with text of its own (not only a placeholder). */
+function isWritten(section) {
+  return Boolean(section.body) && !ONLY_PLACEHOLDER.test(section.body);
+}
+
+/**
+ * The sections still to write, in document order: { heading, token, name }. `token` is the placeholder
+ * to replace inside the section (other text in it stays), or null when the section is empty. Sections
+ * with only written text are not steps; the builder's own placeholders ([SQUAD AGENTS], ...) are not either.
+ */
+export function buildSteps(prompt) {
+  const steps = [];
+  for (const section of promptSections(prompt)) {
+    const tokens = openTokens(section.body);
+    if (tokens.length) tokens.forEach(token => steps.push({ heading: section.heading, token, name: token }));
+    else if (!section.body) steps.push({ heading: section.heading, token: null, name: placeholderName(section.heading) });
+  }
+  return steps;
+}
+
+/** Write a step's text: replace its placeholder in the section, or set the section's body. */
+export function fillStep(prompt, step, value) {
+  const text = lf(value).trim();
+  if (!step.token) return writeSection(prompt, step.heading, text, step.after ? { after: step.after } : undefined);
+  return withEol(prompt, source => {
+    const section = findSection(source, step.heading);
+    if (!section) throw new Error(`The prompt no longer has a "${step.heading}" section.`);
+    const region = source.slice(section.bodyStart, section.end);
+    const at = region.indexOf(`[${step.token}]`);
+    if (at < 0) throw new Error(`The "${step.heading}" section no longer holds [${step.token}].`);
+    const filled = `${region.slice(0, at)}${text}${region.slice(at + step.token.length + 2)}`;
+    return `${source.slice(0, section.bodyStart)}${filled}${source.slice(section.end)}`;
+  });
+}
+
+// --- Prompts sent to the model ------------------------------------------------------------------
+
+/** The choices-store key for a saved pre-prompt; the Prompt Starter's wizard uses the same keys. */
+export function prepromptKey(name) {
+  return `AI PRE-PROMPT ${name}`.slice(0, 64).trimEnd();
+}
+
+// The squad starter's own defaults for sections with several steps or duties: ### sub-headings, not
+// numbered lists (see FORMAT_RULE). The Prompt Starter keeps its defaults in starter_prompts.js.
+const SQUAD_PREPROMPTS = {
+  'INSTRUCTIONS': 'Write the Instructions section: the steps this sub-agent follows to complete the task the Lead '
+    + 'assigns, using only its listed tools. Give each step its own ### sub-heading followed by one or two plain sentences; 3-6 steps.',
+  'EXECUTION INSTRUCTIONS': 'Write the Execution Instructions section: the steps the agent follows when performing its task. '
+    + 'Give each step its own ### sub-heading followed by one or two plain sentences; 3-6 steps.',
+  'RESPONSIBILITIES': 'Write the Responsibilities section: 3-6 concrete duties this agent is responsible for. '
+    + 'Give each duty its own ### sub-heading followed by one plain sentence.',
+};
+const SQUAD_LEAD_PREPROMPTS = {
+  'RESPONSIBILITIES': 'Write the Responsibilities section for a squad Lead: 3-6 duties for coordinating the agents below '
+    + 'toward the objective. Give each duty its own ### sub-heading followed by one plain sentence. '
+    + 'Do not mention tools, function calls or how agents are invoked.',
+  'EXECUTION INSTRUCTIONS': "Write the Execution Instructions section for a squad Lead: how the Lead reviews each agent's "
+    + 'result, chooses the next agent the pipeline allows or decides the objective is met, and when to stop because it '
+    + 'cannot be met. Give each step its own ### sub-heading followed by one or two plain sentences. '
+    + 'Do not mention tools, JSON or how agents are invoked.',
+};
+
+/** Sent with every section: structure comes from sub-headings only (no numbers, emphasis or backticks). */
+export const FORMAT_RULE = 'Format: plain markdown. When the section covers several steps or topics, give each its own '
+  + '### sub-heading (#### under it if needed), followed by plain sentences or - bullets. Never use numbered lists, '
+  + 'bold or italics (no ** __ * _ emphasis markers). Never use backticks: write tool names, file names and code as '
+  + 'plain text, and indent any example by four spaces instead of fencing it. Never use # or ## headings; those belong '
+  + 'to the prompt itself. This format overrides any formatting asked for above.';
+
+/** The instructions a step starts with: the user's saved ones, else the Lead's or the general default. */
+export function defaultPreprompt(step, kind, choices = {}) {
+  const saved = (choices[prepromptKey(step.name)] || []).slice(-1)[0];
+  if (saved) return saved;
+  if (kind === 'lead') {
+    const lead = SQUAD_LEAD_PREPROMPTS[step.name] || LEAD_VARIABLE_PREPROMPTS[step.name];
+    if (lead) return lead;
+  }
+  return SQUAD_PREPROMPTS[step.name] || STARTER_VARIABLE_PREPROMPTS[step.name]
+    || `Write the ${step.heading} section of this agent prompt.`;
+}
+
+/**
+ * What the prompt already says around a step: the written sections before it, the text its own section
+ * keeps (around its placeholder), the written sections after it, and the headings still to be written.
+ */
+export function sectionContext(prompt, step) {
+  const text = lf(prompt);
+  const sections = promptSections(text);
+  const found = sections.findIndex(section => sameHeading(section.heading, step.heading));
+  let split = found;
+  if (found < 0) {
+    // Not there yet: it will go after its anchor (or the title), so everything up to there is earlier.
+    const { anchor } = insertionPoint(text, step.after || SECTION_PLACEMENT[step.heading] || []);
+    split = anchor ? sections.findIndex(section => section.heading === anchor) + 1 : 0;
+  }
+  const later = sections.slice(found < 0 ? split : found + 1);
+  const withoutOpenTokens = body => body.replace(PLACEHOLDER, (match, name) => (BUILDER_FILLED.has(name) ? match : '')).trim();
+  return {
+    earlier: sections.slice(0, split).filter(isWritten)
+      .map(section => ({ heading: section.heading, body: withoutOpenTokens(section.body) }))
+      .filter(section => section.body),
+    own: found >= 0 && step.token ? sections[found].body.split(`[${step.token}]`).join('').trim() : '',
+    laterWritten: later.filter(section => isWritten(section) && !isOpen(section))
+      .map(section => ({ heading: section.heading, body: section.body })),
+    laterOpen: later.filter(isOpen).map(section => section.heading),
+  };
+}
+
+function block(title, sections) {
+  if (!sections.length) return '';
+  return `\n\n${title}\n${sections.map(section => `## ${section.heading}\n${section.body}`).join('\n\n')}`;
+}
+
+function setupLines(ctx) {
+  const agent = ctx.agent || {};
+  const lines = [`- Name: ${agent.name || '(unnamed)'}`];
+  // Typographic quotes: a model that echoes them leaves nothing the save check refuses.
+  lines.push(ctx.kind === 'lead'
+    ? `- Kind: the Lead of the “${ctx.squad?.name || 'squad'}” squad`
+    : `- Kind: a sub-agent of the “${ctx.squad?.name || 'squad'}” squad; reports to ${agent.reportsTo || 'the Lead'}`);
+  if (agent.description) lines.push(`- Description: ${agent.description}`);
+  if (ctx.squad?.objective) lines.push(`- Squad objective: ${ctx.squad.objective}`);
+  // The Lead decides without tools, so its prompt never hears about them.
+  if (ctx.kind !== 'lead') {
+    const tools = agent.tools || [];
+    lines.push(tools.length
+      ? `- Tools:\n${tools.map(tool => `  - ${tool.name}${tool.description ? `: ${String(tool.description).split('\n')[0]}` : ''}`).join('\n')}`
+      : '- Tools: none');
+  }
+  return lines.join('\n');
+}
+
+/**
+ * The request for one section. ctx: { kind: 'lead'|'subagent', squad: { name, objective },
+ * agent: { name, description, reportsTo, tools: [{ name, description }] }, agentsText, leadRole,
+ * preprompt, addition }. The earlier sections go in full and in order, with the rule not to repeat them.
+ */
+export function sectionPrompt(prompt, step, ctx) {
+  const { earlier, own, laterWritten, laterOpen } = sectionContext(prompt, step);
+  const lead = ctx.kind === 'lead';
+  const meaning = STARTER_VARIABLE_DESCRIPTIONS[step.name];
+  const rules = [
+    `Output only the body of the "## ${step.heading}" section: no heading, no preamble, no closing remarks.`,
+    'Build on the earlier sections below: stay consistent with them and refer to them where useful.',
+    'Do not repeat, restate or paraphrase anything the earlier sections, the already written later sections '
+      + `or this section's kept text already say. Add only what is new for "${step.heading}".`,
+  ];
+  if (laterOpen.length) rules.push(`Leave the topics of the sections still to be written (${laterOpen.join(', ')}) to those sections.`);
+  rules.push(lead
+    ? 'Never mention tools, function calls, JSON or how agents are invoked: Novous starts the agents.'
+    : 'Never describe calling or delegating to other agents: Novous coordinates the squad.');
+  rules.push(FORMAT_RULE);
+  let text = String(ctx.preprompt || '').trim();
+  if (ctx.addition?.trim()) text += `\n\n${ctx.addition.trim()}`;
+  text += `\n\nYou are writing the "## ${step.heading}" section of the prompt for ${lead ? 'the Lead' : 'a sub-agent'} `
+    + `“${ctx.agent?.name || ''}” in the “${ctx.squad?.name || ''}” squad.${meaning ? ` ${step.heading} means: ${meaning}` : ''}`;
+  text += `\n\nRules:\n${rules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')}`;
+  text += `\n\nAgent setup:\n${setupLines(ctx)}`;
+  if (ctx.agentsText) text += `\n\nThe squad's sub-agents:\n${ctx.agentsText}`;
+  if (!lead && ctx.leadRole) text += `\n\nThe Lead's role:\n${ctx.leadRole}`;
+  text += block('Earlier sections (already written, in order):', earlier);
+  if (own) text += `\n\nThis section already contains (kept as it is; do not repeat it):\n${own}`;
+  text += block('Later sections (already written; do not repeat them):', laterWritten);
+  return text;
+}
+
+/** The request for the agent's one-line description (an agent field, not a prompt section). */
+export function descriptionPrompt(prompt, ctx) {
+  const lead = ctx.kind === 'lead';
+  const sections = promptSections(prompt).filter(isWritten).map(section => ({ heading: section.heading, body: section.body }));
+  let text = `${STARTER_VARIABLE_PREPROMPTS.DESCRIPTION}\n\nOutput only that one sentence on one line: no quotation `
+    + 'marks or double quotes, no line breaks, no markdown, no preamble.';
+  if (lead) text += ' Do not mention tools or how agents are invoked.';
+  text += `\n\nAgent setup:\n${setupLines({ ...ctx, agent: { ...ctx.agent, description: '' } })}`;
+  if (ctx.agentsText) text += `\n\nThe squad's sub-agents:\n${ctx.agentsText}`;
+  text += block('The prompt so far:', sections);
+  return text;
+}
+
+/** The model's reply as a section body: without an echoed heading or a fence around the whole reply. */
+export function cleanResponse(text, heading) {
+  let value = lf(text).trim();
+  const fenced = /^```[a-z]*\n([\s\S]*?)\n```$/i.exec(value);
+  if (fenced) value = fenced[1].trim();
+  const first = value.split('\n', 1)[0];
+  const bare = first.replace(/^#+\s*/, '').replace(/[:*]+$/g, '').replace(/^\*+/, '').trim();
+  if ((/^#+\s/.test(first) || /:\s*$/.test(first) || /^\*\*.+\*\*:?$/.test(first)) && sameHeading(bare, heading)) {
+    value = value.slice(first.length).trim();
+  }
+  return value;
+}
+
+// --- Heading format: structure from ### sub-headings; no numbers, emphasis or backticks ----------
+
+const FENCE_LINE = /^\s*(```+|~~~+)/;
+const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
+const CODE_INDENT = /^(?: {4}|\t)/;
+// The builder rewrites these from the squad itself; Tidy format leaves them alone.
+const BUILDER_SECTIONS = new Set(['squad agents']);
+
+/** Bold and italic markers go (their text stays), `code` spans become plain text, stray backticks go. */
+function plainInline(text) {
+  const spans = [];
+  const value = String(text)
+    .replace(/(`+)(.+?)\1/g, (match, ticks, code) => { spans.push(code); return `${spans.length - 1}`; })
+    .replace(/(\*\*\*|___)(?=\S)(.+?)(?<=\S)\1/g, '$2')
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1')
+    // __bold__, but not a name such as __init__ (so tidying twice changes nothing more).
+    .replace(/(?<![A-Za-z0-9_])__(?=\S)(.+?)(?<=\S)__(?![A-Za-z0-9_])/g, (match, inner) => (/^\w+$/.test(inner) ? match : inner))
+    .replace(/(?<![*\w])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![*\w])/g, '$1')
+    .replace(/(?<![A-Za-z0-9_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![A-Za-z0-9_])/g, '$1')
+    .replace(/\*\*+/g, '')
+    .replace(/`/g, '');
+  return value.replace(/(\d+)/g, (match, index) => spans[Number(index)]);
+}
+
+/**
+ * A section body in the squad starter's format: steps and topics as ### sub-headings (#### under
+ * them), plain sentences and - bullets, no numbered lists, no bold or italics, no backticks.
+ * "1. **Label**: text" becomes "### Label" then "text"; a code fence becomes an indented block (an
+ * indented "# comment" is no heading, so it cannot split the prompt); an indented block stays as it is.
+ */
+export function headingFormat(text) {
+  const out = [];
+  let fence = null;
+  let inCode = false;
+  let previous = '';  // the last non-blank line of the source
+  const blankBefore = () => { if (out.length && out[out.length - 1].trim()) out.push(''); };
+  const heading = (level, label, rest = '') => {
+    blankBefore();
+    out.push(`${'#'.repeat(level)} ${plainInline(label).replace(/\s*[:：]\s*$/, '').trim()}`);
+    if (rest.trim()) out.push(plainInline(rest.trim()));
+  };
+  for (const line of lf(text).split('\n')) {
+    const before = previous;
+    if (line.trim()) previous = line;
+    const fenceMatch = FENCE_LINE.exec(line);
+    if (fence) {
+      if (fenceMatch && fenceMatch[1][0] === fence[0] && fenceMatch[1].length >= fence.length) { fence = null; out.push(''); }
+      else out.push(line.trim() ? `    ${line}` : '');
+      continue;
+    }
+    if (fenceMatch) { fence = fenceMatch[1]; blankBefore(); continue; }
+    if (inCode) {
+      if (!line.trim() || CODE_INDENT.test(line)) { out.push(line); continue; }
+      inCode = false;
+    }
+    // An indented code block starts after a blank line that does not follow a list item.
+    if (line.trim() && CODE_INDENT.test(line) && !(out[out.length - 1] || '').trim() && !LIST_LINE.test(before)) {
+      inCode = true;
+      out.push(line);
+      continue;
+    }
+    let match = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (match) { heading(Math.max(3, match[1].length), match[2]); continue; }
+    match = /^(\s*)([-*+]|\d+[.)])\s+(\*\*|__)(.+?)\3(.*)$/.exec(line);
+    if (match) {
+      const [, indent, marker, , label, after] = match;
+      const separated = /^\s*[:：—–-]/.test(after);
+      if (/[:：]\s*$/.test(label) || separated || !after.trim() || /\d/.test(marker)) {
+        heading(indent.length ? 4 : 3, label, separated ? after.replace(/^\s*[:：—–-]\s*/, '') : after);
+        continue;
+      }
+    }
+    match = /^\s*(\*\*|__)(.+?)\1\s*[:：]?\s*$/.exec(line);
+    if (match) { heading(3, match[2]); continue; }
+    match = /^(\s*)(?:\d+[.)]|[*+])\s+(.*)$/.exec(line);
+    if (match) { out.push(`${match[1]}- ${plainInline(match[2])}`); continue; }
+    out.push(plainInline(line));
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+}
+
+/** A model's reply for a section, in the squad starter's format. */
+export function sectionResponse(text, heading) {
+  return headingFormat(cleanResponse(text, heading));
+}
+
+/** Every written section in the heading format (Tidy format), apart from the builder's own sections. */
+export function tidyPrompt(prompt) {
+  return withEol(prompt, text => {
+    let result = text;
+    for (const section of promptSections(text).reverse()) {
+      if (BUILDER_SECTIONS.has(section.heading.trim().toLowerCase()) || !isWritten(section)) continue;
+      const region = result.slice(section.bodyStart, section.end);
+      const lead = /^(?:[ \t]*\n)*/.exec(region)[0];
+      const trail = /\s*$/.exec(region.slice(lead.length))[0];
+      const core = region.slice(lead.length, region.length - trail.length);
+      const tidy = headingFormat(core);
+      if (tidy !== core) result = `${result.slice(0, section.bodyStart)}${lead}${tidy}${trail}${result.slice(section.end)}`;
+    }
+    return result;
+  });
+}
+
+// --- Repetition guard ---------------------------------------------------------------------------
+
+function units(text) {
+  return lf(text).split('\n')
+    .flatMap(line => line.split(/(?<=[.!?])\s+/))
+    .map(raw => {
+      const words = raw.toLowerCase().replace(/^\s*(?:[-*+>]|\d+[.)])\s+/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+      return { raw: raw.trim(), key: words, words: words ? words.split(' ') : [] };
+    })
+    .filter(unit => unit.words.length >= 5);
+}
+
+/**
+ * Lines of a generated section that repeat an earlier section: the same sentence, or one that shares
+ * most of its words with an earlier one. Returns [{ text, heading, match }].
+ */
+export function repeatedLines(text, earlierSections, threshold = 0.8) {
+  const earlier = earlierSections.flatMap(section => units(section.body).map(unit => ({ ...unit, heading: section.heading })));
+  const found = [];
+  for (const unit of units(text)) {
+    const mine = new Set(unit.words);
+    const hit = earlier.find(other => {
+      if (other.key === unit.key) return true;
+      const theirs = new Set(other.words);
+      let shared = 0;
+      mine.forEach(word => { if (theirs.has(word)) shared += 1; });
+      return shared / Math.max(mine.size, theirs.size) >= threshold;
+    });
+    if (hit) found.push({ text: unit.raw, heading: hit.heading, match: hit.raw });
+  }
+  return found;
+}
+
+// --- The squad, as the starter shows it ---------------------------------------------------------
+
+function agentEntry(draft, agentId) {
+  if (draft?.lead && draft.lead.agent_id === agentId) return { agent: draft.lead, kind: 'lead' };
+  const member = draft?.members?.find(item => item.agent_id === agentId);
+  return member ? { agent: member, kind: 'subagent' } : null;
+}
+
+/** 'empty' (no prompt), 'partial' (placeholders left) or 'done'. */
+export function agentStatus(agent) {
+  if (!String(agent?.prompt || '').trim()) return 'empty';
+  return unfilledVariables(agent.prompt).length ? 'partial' : 'done';
+}
+
+/** One agent as the Setup tab shows it, following the squad pattern. */
+export function agentDesign(draft, agentId) {
+  const entry = agentEntry(draft, agentId);
+  if (!entry) return null;
+  const { agent, kind } = entry;
+  return {
+    agentId, kind,
+    name: agent.name || agent.agent_id,
+    role: readSection(agent.prompt, 'Role'),
+    description: agent.description || '',
+    responsibilities: kind === 'lead' ? readSection(agent.prompt, 'Responsibilities') : undefined,
+    reportsTo: kind === 'subagent' ? (draft.lead ? draft.lead.name || draft.lead.agent_id : '') : undefined,
+    tools: [...(agent.tools || [])],
+    unfilled: unfilledVariables(agent.prompt),
+    status: agentStatus(agent),
+  };
+}
+
+/** The Lead, then the sub-agents in order of execution, then the ones not in the pipeline yet. */
+export function rosterOrder(draft) {
+  if (!draft) return [];
+  const { order, loose } = executionOrder(draft);
+  const byId = new Map(draft.members.map(member => [member.agent_id, member]));
+  const usable = id => byId.get(id) && !byId.get(id).programmatic;
+  const roster = [];
+  if (draft.lead && !draft.lead.programmatic) roster.push({ agentId: draft.lead.agent_id, kind: 'lead', inPipeline: true });
+  order.filter(usable).forEach(id => roster.push({ agentId: id, kind: 'subagent', inPipeline: true }));
+  loose.filter(usable).forEach(id => roster.push({ agentId: id, kind: 'subagent', inPipeline: false }));
+  return roster;
+}
+
+/** The squad's sub-agents other than this one, for the model's context (all of them for the Lead). */
+export function otherAgentsText(draft, agentId) {
+  const members = (draft?.members || []).filter(member => member.agent_id !== agentId && !member.programmatic);
+  return members.length ? squadAgentsText({ ...draft, members }) : '';
+}
+
+function field(label, value) {
+  const text = String(value ?? '').trim();
+  if (!text) return `- **${label}:** _(not written yet)_`;
+  const lines = lf(text).split('\n');
+  return lines.length === 1 ? `- **${label}:** ${text}` : `- **${label}:**\n${lines.map(line => `  ${line}`).join('\n')}`;
+}
+
+/** The whole squad written out in the squad pattern: the Lead, then the sub-agents connected to it. */
+export function squadDesignMarkdown(draft) {
+  const lines = [`# ${draft?.name || 'Squad'}: squad design`, ''];
+  if (draft?.objective) lines.push(`Objective: ${draft.objective}`, '');
+  lines.push('## 1. Lead Agent', '');
+  const lead = draft?.lead ? agentDesign(draft, draft.lead.agent_id) : null;
+  if (!lead) {
+    lines.push('_This squad has no Lead yet._', '');
+  } else {
+    lines.push(field('Agent name', lead.name), field('Role', lead.role), field('Description', lead.description),
+      field('Responsibilities', lead.responsibilities), field('Tools', lead.tools.join(', ') || 'none'), '');
+  }
+  lines.push('## 2. Subagents — Connected Directly to the Lead', '');
+  const subagents = rosterOrder(draft).filter(item => item.kind === 'subagent');
+  if (!subagents.length) lines.push('_No sub-agents yet._', '');
+  subagents.forEach(item => {
+    const design = agentDesign(draft, item.agentId);
+    lines.push(`### ${design.name}${item.inPipeline ? '' : ' (not in the pipeline yet)'}`, '',
+      field('Agent name', design.name), field('Role', design.role), field('Reports to', design.reportsTo || 'No Lead yet'),
+      field('Description', design.description), field('Tools', design.tools.join(', ') || 'none'), '');
+  });
+  return lines.join('\n');
+}
+
+````
+
 ## `frontend/static/js/squads/agents_view.js`
 ```javascript
 /**
@@ -29482,6 +31961,26 @@ export function toId(name) {
   return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
 }
 
+/**
+ * A name or description the server accepts (no straight double quotes, backslashes or line breaks),
+ * looking the same: "x" becomes “x”, a line break a space, a backslash a slash. Each character is
+ * decided from the text before it, so cleaning the text up to the caret gives the caret's new place.
+ */
+export function safeLabel(value) {
+  return String(value ?? '')
+    .replace(/[ \t]*(?:\r\n|\r|\n)+[ \t]*/g, ' ')
+    .replace(/\\/g, '/')
+    .replace(/"/g, (quote, at, text) => (at === 0 || /[\s([{‘“]/.test(text[at - 1]) ? '“' : '”'));
+}
+
+/** safeLabel for a field being typed in: the cleaned value and where the caret goes, or null if nothing changes. */
+export function safeLabelEdit(value, caret = String(value ?? '').length) {
+  const text = String(value ?? '');
+  const clean = safeLabel(text);
+  if (clean === text) return null;
+  return { value: clean, caret: safeLabel(text.slice(0, caret)).length };
+}
+
 function agentFromNode(agentId, node, fallbackName) {
   const missing = !node || node.missing;
   return {
@@ -29561,6 +32060,9 @@ export function draftFromStored(detail, stored) {
     return {
       ...newAgent(item.agent_id, item.name || item.agent_id),
       ...item,
+      // A draft kept before labels were cleaned on the way in may still hold "quotes" or line breaks.
+      ...(typeof item.name === 'string' ? { name: safeLabel(item.name) } : {}),
+      ...(typeof item.description === 'string' ? { description: safeLabel(item.description) } : {}),
       tools: Array.isArray(item.tools) ? item.tools.filter(tool => tool !== 'call_subagent') : [],
       exists: Boolean(node) && !node.missing,
       inFolder: Boolean(node?.in_folder),
@@ -29891,7 +32393,7 @@ export function checkDraft(draft) {
     if (!ID_PATTERN.test(agent.agent_id)) errors.push(`${role}: ids use lowercase letters, digits, '-' or '_'.`);
     if (!String(agent.name || '').trim()) errors.push(`${role}: a name is required.`);
     if (UNSAFE_LABEL.test(agent.name || '') || UNSAFE_LABEL.test(agent.description || '')) {
-      errors.push(`${role}: names and roles cannot contain double quotes, backslashes or line breaks.`);
+      errors.push(`${role}: names and descriptions cannot contain double quotes, backslashes or line breaks.`);
     }
     if (agent.programmatic) continue;
     if (!agent.exists && !String(agent.prompt || '').trim()) errors.push(`${role}: a new agent needs a prompt.`);
@@ -33493,12 +35995,16 @@ import { Api } from '../api.js';
 import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
+import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
+import { createAgentScratchpad } from '../agent_scratchpad.js';
+import { buildTestPanel } from '../test_panel.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
   autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored, edgeShape, executionOrder,
   fillTemplate, insertIntoEdge, isConnected, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
-  refreshSquadAgents, removeAgent, removeEdge, renameAgent, savePayload, squadAgentsText, storedDraftData, takeOut,
+  refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
+  storedDraftData, takeOut,
 } from '../squads/pipeline_model.js';
 
 const NODE = { w: 150, h: 50 };
@@ -33549,6 +36055,8 @@ export function renderWorkspaceView(container, payload = null) {
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
   };
   let starter = null;
+  // The Squad Prompt Starter (squad_starter/): the pop-up that designs the Lead and its sub-agents.
+  let squadStarter = null;
   // The agent the Prompt Starter is editing: { squadId, agentId, name, last } (last: the fields as the
   // builder and the starter last agreed on them, so only what changed in the starter is applied).
   let starterSession = null;
@@ -33579,6 +36087,7 @@ export function renderWorkspaceView(container, payload = null) {
               <button class="btn btn-sm" type="button" data-act="cancel-new">Cancel</button></div>
           </form>
           <ul class="sf-folder-list" data-role="folders"><li class="text-muted small">Loading…</li></ul>
+          <div class="sf-scratchpad test-grid" data-role="scratchpad"></div>
         </aside>
         <div class="sf-splitter" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"
              aria-label="Resize the squad list" title="Drag to resize · arrow keys · double-click to reset"></div>
@@ -33592,8 +36101,10 @@ export function renderWorkspaceView(container, payload = null) {
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
             <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
             <button class="btn btn-sm" type="button" data-act="layout" title="Rearrange the nodes">Tidy layout</button>
-            <label class="sf-toggle small" title="Clicking the Lead or a sub-agent opens its prompt in the pop-out Prompt Starter window">
-              <input type="checkbox" data-role="starter-on-click"> Prompt Starter on click</label>
+            <button class="btn btn-sm" type="button" data-act="squad-starter"
+                    title="Design the Lead and its sub-agents in the Squad Prompt Starter (opens where you left off)">Squad Starter</button>
+            <label class="sf-toggle small" title="Clicking the Lead or a sub-agent opens it in the Squad Prompt Starter">
+              <input type="checkbox" data-role="starter-on-click"> Squad Starter on click</label>
             <button class="btn btn-sm btn-primary" type="button" data-act="save">Save squad</button>
             <button class="btn btn-sm" type="button" data-act="test-run" title="Run the saved squad and watch its context live">Test run</button>
           </div>
@@ -33622,13 +36133,21 @@ export function renderWorkspaceView(container, payload = null) {
   starterToggle.addEventListener('change', () => {
     state.starterOnClick = starterToggle.checked;
     try { localStorage.setItem(STARTER_ON_CLICK_KEY, state.starterOnClick ? '1' : '0'); } catch { /* storage unavailable */ }
-    say(state.starterOnClick ? 'Clicking an agent opens its prompt in the Prompt Starter window.' : 'Clicking an agent only selects it.');
+    say(state.starterOnClick ? 'Clicking an agent opens it in the Squad Prompt Starter.' : 'Clicking an agent only selects it.');
   });
 
   function say(message, kind = '') {
     statusLine.textContent = message;
     statusLine.className = `small sf-status${kind ? ` text-${kind}` : ''}`;
   }
+
+  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad.
+  const scratchpad = createAgentScratchpad({ host: container, notify: say });
+  buildTestPanel($('scratchpad'), {
+    viewScratchpad: scratchpad.open,
+    saveScratchpad: scratchpad.save,
+    clearScratchpad: scratchpad.clear,
+  }, { groups: ['Scratchpad'] });
 
   // --- Resizable panels: drag the bars between the squad list, the canvas and the inspector ---------
   const builder = container.querySelector('.sf-builder');
@@ -33759,6 +36278,7 @@ export function renderWorkspaceView(container, payload = null) {
   /** Before switching squads or saving: finish keeping the draft (the Prompt Starter's last edits too). */
   async function settleDraft() {
     if (starterShowing()) starter.flush();
+    squadStarter?.flush();
     if (draftTimer) await saveDraftNow();
     else if (draftInFlight) await draftInFlight;
     return !draftSaveFailed || !state.dirty;
@@ -33782,6 +36302,7 @@ export function renderWorkspaceView(container, payload = null) {
     // Reloading or closing the browser: keep the latest work as a draft. The browser asks first only
     // while that is still on its way or failed.
     if (starterShowing()) starter.flush();
+    squadStarter?.flush();
     const pending = Boolean(draftTimer || draftInFlight);
     if (draftTimer) saveDraftNow({ keepalive: true });
     if (state.dirty && (pending || draftSaveFailed)) { event.preventDefault(); event.returnValue = ''; }
@@ -33816,6 +36337,7 @@ export function renderWorkspaceView(container, payload = null) {
     if (state.draft && !(await settleDraft())
         && !confirm('Your latest changes could not be kept as a draft. Open the other squad anyway?')) return;
     if (starterShowing() && starterSession.squadId !== squadId) closeStarter();
+    squadStarter?.close();
     await loadSquad(squadId);
   }
 
@@ -33844,6 +36366,7 @@ export function renderWorkspaceView(container, payload = null) {
     const draft = state.draft;
     if (!draft || !confirm('Discard the unsaved changes and go back to the saved squad?')) return;
     if (starterShowing()) { starter.closeDraft(); starterSession = null; }
+    squadStarter?.close();
     clearTimeout(draftTimer);
     draftTimer = null;
     if (draftInFlight) await draftInFlight;
@@ -34005,7 +36528,7 @@ export function renderWorkspaceView(container, payload = null) {
     renderCanvas();
     renderInspector();
     const found = agentById(id);
-    if (found && !found.agent.programmatic && state.starterOnClick && editable()) openStarter(found.agent, found.isLead);
+    if (found && !found.agent.programmatic && state.starterOnClick && editable()) openSquadStarter(found.agent.agent_id);
   }
 
   // Drag from a step's ● handle to the step that may follow it.
@@ -34269,6 +36792,7 @@ export function renderWorkspaceView(container, payload = null) {
       container.querySelector(`[data-act="${act}"]`).disabled = !canEdit;
     }
     container.querySelector('[data-act="save"]').disabled = !canEdit || !state.dirty;
+    container.querySelector('[data-act="squad-starter"]').disabled = !canEdit;
     container.querySelector('[data-act="test-run"]').disabled = !draft || state.busy || draft.readOnly
       || (!draft.hasDefinition && !state.dirty);
     const connect = container.querySelector('[data-act="connect"]');
@@ -34414,7 +36938,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Name <input class="form-input" data-agent-field="name" data-agent="${tag}" maxlength="100" value="${esc(agent.name)}"></label>
       <label class="small">ID <input class="form-input" data-agent-field="agent_id" data-agent="${tag}" maxlength="64" value="${esc(agent.agent_id)}"
         ${agent.exists ? 'readonly title="Saved agents keep their id"' : ''}></label>
-      <label class="small">Role <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
+      <label class="small">Description <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
         value="${esc(agent.description)}" placeholder="${isLead ? 'Coordinates the squad' : 'One line: what this agent does'}"></label>
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
       ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
@@ -34506,6 +37030,11 @@ export function renderWorkspaceView(container, payload = null) {
       markDirty();
     } else if (target.dataset.agentField && target.dataset.agentField !== 'agent_id') {
       if (target.dataset.agentField === 'prompt' && inStarter(agent)) return;  // edited in the window
+      if (['name', 'description'].includes(target.dataset.agentField)) {
+        // The server refuses "quotes", backslashes and line breaks here: swap them as they are typed.
+        const edit = safeLabelEdit(target.value, target.selectionStart ?? target.value.length);
+        if (edit) { target.value = edit.value; target.setSelectionRange(edit.caret, edit.caret); }
+      }
       agent[target.dataset.agentField] = target.value;
       if (!isLead && ['name', 'description'].includes(target.dataset.agentField)) syncAgentList();
       if (['name', 'description'].includes(target.dataset.agentField)) pushMetaToStarter(agent, 400);
@@ -34548,6 +37077,7 @@ export function renderWorkspaceView(container, payload = null) {
         return;
       }
       if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = value;
+      squadStarter?.renameAgent(agent.agent_id, value);
       renameAgent(state.draft, agent.agent_id, value);
       state.selection = { type: 'node', id: value };
       if (!isLead) syncAgentList();
@@ -34584,14 +37114,19 @@ export function renderWorkspaceView(container, payload = null) {
     }
   });
 
+  /** The Lead or sub-agent template, filled with the squad's own values (the rest stays as [VARIABLES]). */
+  async function templatePrompt(agent, isLead) {
+    state.defaults ||= await Api.getStarterDefaults();
+    const template = state.defaults[isLead ? 'lead' : 'lead_subagent']?.prompt;
+    if (!template) throw new Error('This server does not offer the Lead templates yet.');
+    return fillTemplate(stripFrontmatter(template), state.draft, agent);
+  }
+
   async function loadTemplate(agent, isLead) {
     try {
-      state.defaults ||= await Api.getStarterDefaults();
-      const key = isLead ? 'lead' : 'lead_subagent';
-      const template = state.defaults[key]?.prompt;
-      if (!template) throw new Error('This server does not offer the Lead templates yet.');
+      const filled = await templatePrompt(agent, isLead);
       if (agent.prompt.trim() && !confirm('Replace the current prompt with the template?')) return;
-      agent.prompt = fillTemplate(stripFrontmatter(template), state.draft, agent);
+      agent.prompt = filled;
       renderInspector();
       markDirty();
       say('Template loaded. Fill the remaining [VARIABLES] here or in the Prompt Starter.');
@@ -34667,42 +37202,34 @@ export function renderWorkspaceView(container, payload = null) {
   }
 
   /**
-   * Edits passed back from the Prompt Starter: apply only the fields that changed there since the last
-   * hand-back, to whichever agent has that id now (it still works after a save rebuilt the draft).
+   * Fields edited in a starter (prompt, name, description, tools), applied to an agent. The Lead's agent
+   * list always follows the current members, and a sub-agent's name, role or tools update that list.
+   * Returns the fields that changed.
    */
-  function fromStarter(result) {
-    const session = starterSession;
-    if (disposed || !session || state.draft?.id !== session.squadId) return;
-    const found = agentById(session.agentId);
-    if (!found) return;
-    const { agent, isLead } = found;
-    const last = session.last;
+  function applyAgentFields(agent, isLead, fields) {
     const changed = [];
-    if (typeof result.prompt === 'string' && result.prompt !== last.prompt) {
-      // The Lead's agent list always follows the current members, whatever the window still shows.
-      agent.prompt = isLead ? refreshSquadAgents(result.prompt, state.draft) : result.prompt;
+    if (typeof fields.prompt === 'string' && fields.prompt !== agent.prompt) {
+      agent.prompt = isLead ? refreshSquadAgents(fields.prompt, state.draft) : fields.prompt;
       changed.push('prompt');
     }
-    if (typeof result.name === 'string' && result.name.trim() && result.name !== last.name) {
-      agent.name = result.name.trim();
+    const name = typeof fields.name === 'string' ? safeLabel(fields.name).trim() : '';
+    if (name && name !== agent.name) {
+      agent.name = name;
       changed.push('name');
     }
-    if (typeof result.description === 'string' && result.description !== last.description) {
-      agent.description = result.description;
+    const description = typeof fields.description === 'string' ? safeLabel(fields.description) : null;
+    if (description !== null && description !== agent.description) {
+      agent.description = description;
       changed.push('description');
     }
-    if (Array.isArray(result.tools) && !sameList(result.tools, last.tools)) {
-      agent.tools = result.tools.filter(tool => tool !== 'call_subagent');
-      changed.push('tools');
+    if (Array.isArray(fields.tools)) {
+      const tools = fields.tools.filter(tool => tool !== 'call_subagent');
+      if (!sameList(tools, agent.tools)) {
+        agent.tools = tools;
+        changed.push('tools');
+      }
     }
-    session.last = {
-      prompt: typeof result.prompt === 'string' ? result.prompt : last.prompt,
-      name: typeof result.name === 'string' ? result.name : last.name,
-      description: typeof result.description === 'string' ? result.description : last.description,
-      tools: Array.isArray(result.tools) ? [...result.tools] : last.tools,
-    };
-    if (!changed.length) return;
-    session.name = agent.name || agent.agent_id;
+    if (!changed.length) return changed;
     if (!isLead && changed.some(field => field !== 'prompt')) syncAgentList();
     renderCanvas();
     const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
@@ -34712,6 +37239,67 @@ export function renderWorkspaceView(container, payload = null) {
       if (area) area.value = agent.prompt;
     }
     markDirty();
+    return changed;
+  }
+
+  /**
+   * Edits passed back from the Prompt Starter: apply only the fields that changed there since the last
+   * hand-back, to whichever agent has that id now (it still works after a save rebuilt the draft).
+   */
+  function fromStarter(result) {
+    const session = starterSession;
+    if (disposed || !session || state.draft?.id !== session.squadId) return;
+    const found = agentById(session.agentId);
+    if (!found) return;
+    const last = session.last;
+    const fields = {};
+    if (typeof result.prompt === 'string' && result.prompt !== last.prompt) fields.prompt = result.prompt;
+    if (typeof result.name === 'string' && result.name !== last.name) fields.name = result.name;
+    if (typeof result.description === 'string' && result.description !== last.description) fields.description = result.description;
+    if (Array.isArray(result.tools) && !sameList(result.tools, last.tools)) fields.tools = result.tools;
+    session.last = {
+      prompt: typeof result.prompt === 'string' ? result.prompt : last.prompt,
+      name: typeof result.name === 'string' ? result.name : last.name,
+      description: typeof result.description === 'string' ? result.description : last.description,
+      tools: Array.isArray(result.tools) ? [...result.tools] : last.tools,
+    };
+    if (applyAgentFields(found.agent, found.isLead, fields).length) session.name = found.agent.name || found.agent.agent_id;
+  }
+
+  /**
+   * Open the Squad Prompt Starter on an agent (or switch it to that agent). The pop-out Prompt Starter
+   * lets go first, so one prompt is never edited in two places.
+   */
+  function openSquadStarter(agentId) {
+    if (!state.draft || !editable()) return;
+    if (starterShowing()) closeStarter();
+    squadStarter ||= createSquadStarter(container, {
+      getDraft: () => state.draft,
+      getTools: () => state.tools,
+      getModels: () => ({ models: state.models, default: state.defaultModel }),
+      onChange: (id, fields) => {
+        const found = agentById(id);
+        if (found && editable()) applyAgentFields(found.agent, found.isLead, fields);
+      },
+      onSquadChange: fields => {
+        if (!editable()) return;
+        if (typeof fields.objective === 'string') state.draft.objective = fields.objective;
+        markDirty();
+      },
+      onSave: saveFromStarter,
+      onNewTool: id => openToolWizard(id),
+      templatePrompt: async id => {
+        const found = agentById(id);
+        if (!found) throw new Error('That agent is no longer in the squad.');
+        return templatePrompt(found.agent, found.isLead);
+      },
+      onClose: () => {
+        if (disposed || !state.draft) return;
+        renderCanvas();
+        renderInspector();
+      },
+    });
+    squadStarter.open(agentId).catch(error => say(`Could not open the Squad Prompt Starter: ${error.message}`, 'danger'));
   }
 
   /** The inspector changed the agent's name, role or tools: show it in the window too. */
@@ -34794,6 +37382,7 @@ export function renderWorkspaceView(container, payload = null) {
     renderCanvas();
     renderInspector();
     markDirty();
+    squadStarter?.refresh();
     say(`Made ${toolName} and gave it to ${agent.name || agentId}. Save the squad to keep it.`, 'success');
   }
 
@@ -34861,6 +37450,7 @@ export function renderWorkspaceView(container, payload = null) {
 
   async function save() {
     if (starterShowing()) starter.flush();  // the window's last edits are part of the squad
+    squadStarter?.flush();
     const draft = state.draft;
     const { errors } = checkDraft(draft);
     if (errors.length) { say('Fix the problems listed under the canvas first.', 'danger'); return false; }
@@ -34879,6 +37469,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.selection = keep?.type === 'node' && agentById(keep.id) ? keep : null;
       await loadFolders();
       renderAll();
+      squadStarter?.refresh();
       say(savedMessage(detail.removed_files || []), 'success');
       return true;
     } catch (error) {
@@ -34919,6 +37510,7 @@ export function renderWorkspaceView(container, payload = null) {
       try {
         if (state.selectedId === button.dataset.delete) {
           closeStarter();
+          squadStarter?.close();
           clearTimeout(draftTimer);
           draftTimer = null;
           if (draftInFlight) await draftInFlight;
@@ -34970,6 +37562,11 @@ export function renderWorkspaceView(container, payload = null) {
     }
     if (act === 'save' && editable()) await save();
     if (act === 'test-run') await testRun();
+    if (act === 'squad-starter' && editable()) {
+      const remembered = lastSquadStarterAgent(state.draft.id);
+      const selected = state.selection?.type === 'node' && agentById(state.selection.id) ? state.selection.id : '';
+      openSquadStarter(agentById(remembered) ? remembered : selected || state.draft.lead?.agent_id || '');
+    }
   });
 
   newForm.addEventListener('submit', async event => {
@@ -34993,12 +37590,14 @@ export function renderWorkspaceView(container, payload = null) {
     atRisk: () => state.dirty && draftSaveFailed,
     dispose() {
       if (starterShowing()) starter.flush();  // the window's last edits go into the draft
+      squadStarter?.flush();
       if (draftTimer) saveDraftNow({ keepalive: true });
       clearTimeout(metaTimer);
       disposed = true;
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', onPageHide);
       starter?.dispose();
+      squadStarter?.dispose();
     },
   };
 
@@ -37906,7 +40505,8 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
 
 **Inspector (right):** for the selected node:
 
-- **Every node:** name, id (generated from the name) and a one-line role, plus a **Delete** button.
+- **Every node:** name, id (generated from the name) and a one-line description, plus a **Delete** button.
+  The description is what the Lead's agent list shows; the prompt's `## Role` section is separate.
   Deleting a saved agent asks first, and says what happens to its file (see step 5 of the save).
 - **Sub-agents:** an **Order of execution** choice, "Step n of m", moves the agent in the order.
   "Not in the pipeline" takes it out and joins its neighbours, while keeping it in the squad.
@@ -37925,8 +40525,7 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
   - **Open in Prompt Starter** opens the full Prompt Starter in **draft mode**, described below.
   - **Update agent list** (Lead only) rewrites the "## Squad Agents" section.
 
-  **Clicking the Lead or a sub-agent on the canvas** also opens the Prompt Starter. It opens in its
-  own browser window, the pop-out:
+  **Open in Prompt Starter** opens the Prompt Starter in its own browser window, the pop-out:
   `starter.open({ popout: true, draft: { template, text, values, meta, onChange, onSave, onNewTool, onClose } })`.
   - **What it loads:** the agent's current prompt, or the template filled with the agent's name when
     the agent has no prompt yet.
@@ -37945,12 +40544,82 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
     that section does not stay: the starter and the save both rewrite it.
   - **Save squad** (in the window, where Use in squad was) saves the whole squad. When the squad is not
     complete yet, it says "Kept as a draft; the squad can't be saved yet: <first problem>".
-  - **One window:** clicking another agent switches the same window to it.
+  - **One window:** opening another agent switches the same window to it.
   - **Closing:** closing the window just closes it. Reloading or leaving the page closes it too.
   - **Blocked pop-ups:** when the browser blocks pop-ups, the dialog opens over the builder instead,
     and the status line says so.
-  - **Switching it off:** the toolbar's **Prompt Starter on click** box turns this off, so a click only
-    selects. The setting is remembered in the browser.
+
+  **Clicking the Lead or a sub-agent on the canvas** opens the **Squad Prompt Starter**, a pop-up over
+  the builder made for designing a Lead squad
+  ([../frontend/static/js/squad_starter/](../frontend/static/js/squad_starter/)). The toolbar's
+  **Squad Starter** button opens it too, on the agent last worked on in that squad.
+  - **Layout:** the roster on the left (the Lead, then the sub-agents that report to it, in order of
+    execution, each with a dot for complete, sections left, or no prompt), Setup and Build in the
+    middle, and the prompt in Monaco on the right. Clicking an agent in the roster switches to it.
+  - **Setup** follows the squad pattern. The Lead has name, role, description, the squad objective,
+    responsibilities and tools; a sub-agent has name, role, reports to (the Lead, read-only),
+    description and tools. Setting the objective fills the Lead prompt's `[SQUAD OBJECTIVE]`.
+    - Role and Responsibilities are the prompt's `## Role` and `## Responsibilities` sections, edited
+      in both directions.
+    - Name, description and tools are the agent's fields, as in the inspector. Renaming also updates
+      the prompt's `# Title`.
+    - **Draft with AI** writes Role, Responsibilities or the description with the model chosen in
+      the header. The text is shown for review before **Use this**.
+  - **Build** writes the prompt's remaining `## ` sections one at a time, in document order, like the
+    Prompt Starter's chain-fill.
+    - **The steps:** sections that are empty or hold a `[PLACEHOLDER]`. Fixed text, such as
+      Boundaries, is not a step, and in a mixed section only the placeholder is replaced.
+      `[SQUAD AGENTS]` stays the builder's.
+    - **What each step sends** (`sectionPrompt`):
+      - the step's instructions, which can be edited and saved as a default; saved instructions share
+        the Prompt Starter's `AI PRE-PROMPT <NAME>` keys;
+      - the setup (no tools for the Lead);
+      - the other agents, and for a sub-agent the Lead's role;
+      - every section written before it, in full and in order, plus the written sections after it.
+    - **The rules sent with it:** build on the earlier sections; do not repeat, restate or paraphrase
+      them; leave the topics of later sections to them.
+    - **Repetition check:** a reply that still repeats earlier lines is flagged (`repeatedLines`).
+      **Fill all remaining** stops there.
+    - **Accepting:** **Accept & next** writes the text into the prompt, where Ctrl+Z undoes it, and
+      writes the next section with it as context. **Skip** and **Stop** are there too.
+    - **Format:** every step also sends a format rule: steps and topics as `###` sub-headings
+      (`####` under them), plain sentences and `-` bullets, and no numbered lists, bold, italics or
+      backticks. The rule overrides saved instructions that ask for a numbered list. Replies are
+      cleaned to that format before they are shown (`headingFormat`), so a fenced example becomes
+      an indented block and never adds a `## ` section.
+  - **+ Section** injects a new `## ` section after any section. It holds a placeholder, so it joins
+    the steps where it was placed. With **Save to my sections** it is kept, with its instructions,
+    in the choices store under `SQUAD SECTIONS`.
+  - **Output format** (on the prompt bar, and on Build's Output Format step) fills `## Output Format`
+    without the model
+    ([../frontend/static/js/squad_starter/output_formats.js](../frontend/static/js/squad_starter/output_formats.js)):
+    - an output type, Text, Markdown or HTML, written under `### Output type`;
+    - optionally a structure: the built-in **Universal Agent Handoff**, or one of your own. Its
+      instructions and its skeleton, rewritten to match the output type, go under
+      `### Structure: <name>`, with the skeleton indented so its headings stay inside the section;
+    - Novous's "Return your result as your reply" line stays at the end;
+    - **Save as my format** keeps a name, instructions and a Markdown skeleton in the choices store
+      under `OUTPUT FORMATS`.
+  - **Tidy format** turns numbered lists, bold, italics and backticks in the written sections into
+    `###` sub-headings and plain text, as one undoable edit. The builder's `## Squad Agents` is left
+    alone.
+  - **Names and descriptions** are cleaned as they are typed or drafted: straight quotes become
+    “ ”, a line break becomes a space and a backslash a slash, because the save refuses those
+    (below). A draft kept before this is cleaned when it is restored.
+  - **What it remembers:**
+    - every edit reaches the builder about 0.3 s after typing stops, so it is in the squad's draft
+      (below);
+    - the last agent per squad, and each agent's tab and build step, are kept in the browser;
+    - each agent keeps its own Monaco model (undo, cursor, scroll) while the page is open.
+  - **A new agent with no prompt** gets the Lead or sub-agent template when it opens.
+  - **Copy design** copies the whole squad in the squad pattern as Markdown.
+  - **Switching it off:** the toolbar's **Squad Starter on click** box turns clicks off, so a click
+    only selects. The setting is remembered in the browser. Opening the Squad Prompt Starter closes
+    the pop-out Prompt Starter, so one prompt is never edited in two places.
+  - The pure logic, with its tests in
+    [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs), is in
+    `squad_starter_model.js`. The default section instructions are shared with the Prompt Starter in
+    [../frontend/static/js/starter_prompts.js](../frontend/static/js/starter_prompts.js).
 
   **Unsaved work is kept as a draft.** A moment after each change, the builder writes the whole draft
   to `library/squads/<id>/.builder-draft.json`, which is gitignored.
@@ -38166,13 +40835,19 @@ field of `RUN_STARTED` also accepts `lead`.
    with the draft logic in
    [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js).
    The Squads page's "+ New squad" routes here.
-8. **Tests:**
+8. **The Squad Prompt Starter (built).** It lives in
+   [../frontend/static/js/squad_starter/](../frontend/static/js/squad_starter/). It covers Setup in
+   the squad pattern, the section-by-section Build with the no-repeat rules and the repetition check,
+   **+ Section**, **Output format**, **Tidy format** and Draft with AI.
+9. **Tests:**
    - Python: [../tests/test_squad_folders.py](../tests/test_squad_folders.py),
      [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py),
      [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
      [../tests/test_live_scratchpad.py](../tests/test_live_scratchpad.py).
-   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs) and
-     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs). Run them with
+   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs),
+     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs) and
+     [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs) and
+     [../tests/test_output_formats.mjs](../tests/test_output_formats.mjs). Run them with
      `node --test tests/<file>.mjs`.
 
 ````
