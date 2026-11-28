@@ -1,7 +1,7 @@
-Date: 2026-11-27
+Date: 2026-11-28
 Name: Novous Application Snapshot
-Filename: NOVOUS_APP_SNAPSHOT_20261127_new.md
-Commit: 1e979aa
+Filename: NOVOUS_APP_SNAPSHOT_20261128_new.md
+Commit: b42d0a2
 Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.
 
 # NOVOUS APPLICATION SNAPSHOT
@@ -144,6 +144,7 @@ process-local inference lock.
 - frontend/static/js/squads/architect_canvas.js
 - frontend/static/js/squads/builder_steps.js
 - frontend/static/js/squads/pipeline_model.js
+- frontend/static/js/squads/readiness_model.js
 - frontend/static/js/squads/run_client.js
 - frontend/static/js/squads/runs_view.js
 - frontend/static/js/squads/squad_map.js
@@ -294,6 +295,7 @@ process-local inference lock.
 - tests/test_output_formats.mjs
 - tests/test_pipeline_model.mjs
 - tests/test_prompt_starter.mjs
+- tests/test_readiness_model.mjs
 - tests/test_squad_context_model.mjs
 - tests/test_squad_development.py
 - tests/test_squad_folders.py
@@ -302,6 +304,7 @@ process-local inference lock.
 - tests/test_studio_paste_markdown.mjs
 - tests/test_tool_categories.mjs
 - tests/test_tool_drafts.py
+- tests/test_tool_reliability.py
 - tests/test_tools_and_components.py
 - tools/
 - tools/__init__.py
@@ -2963,7 +2966,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
 
 ### core_engine/logic_core_engine.py
 
-```python
+````python
 """Core-engine domain logic: the agent library, the Think-Act-Observe runtime, the tool
 catalog with its built-in tools, the human-in-the-loop questionnaire registry and
 chat-session management.
@@ -3928,6 +3931,10 @@ class Agent:
         self.should_stop: Callable[[], bool] | None = None
         self.deadline: float | None = None
         self.on_round: Callable[[dict], None] | None = None
+        # Squad runs turn this on: a reply that is nothing but a call to a tool the agent does not
+        # have (small models reply {"name": "report_success", ...} after writing their work into a
+        # note) gets one correction asking for the result itself, instead of becoming the result.
+        self.correct_fake_calls = False
 
     def _partial_reply(self) -> str:
         return next((str(m.get("content") or "") for m in reversed(self.messages)
@@ -4050,6 +4057,45 @@ class Agent:
         else:
             args = source.get("parameters") or source.get("arguments") or source.get("args") or {}
         return {"function": {"name": tool_name, "arguments": args}}
+
+    def _fake_calls(self, content: str) -> List[str]:
+        """The tool names when ``content`` is nothing but call-shaped JSON (one object, several or a
+        list, optionally fenced) for tools this agent does not have; [] for anything else."""
+        text = (content or "").strip()
+        fenced = re.fullmatch(r"```[a-zA-Z]*\s*\n?([\s\S]*?)\n?```", text)
+        if fenced:
+            text = fenced.group(1).strip()
+        if not text or text[0] not in "[{":
+            return []
+        decoder = json.JSONDecoder()
+        names: List[str] = []
+        index = 0
+        while index < len(text):
+            if text[index].isspace() or text[index] == ",":
+                index += 1
+                continue
+            try:
+                parsed, index = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                return []
+            for item in parsed if isinstance(parsed, list) else [parsed]:
+                if not isinstance(item, dict):
+                    return []
+                function = item.get("function")
+                source = function if isinstance(function, dict) else item
+                name = source.get("name")
+                if not isinstance(name, str) or name in self.tools or not (
+                        "arguments" in source or "parameters" in source):
+                    return []
+                names.append(name)
+        return names
+
+    def _fake_call_correction(self, names: List[str]) -> str:
+        """The one message a squad member gets when it replied with a call to a tool it lacks."""
+        missing = ", ".join(dict.fromkeys(names))
+        tools = ", ".join(sorted(self.tools)) or "none"
+        return (f"There is no tool named {missing}. Your tools are: {tools}. If your work is done, reply "
+                "with the result itself, the full content, as plain text. Do not write a function call.")
 
     def _extract_text_tool_calls(self, content: str) -> List[dict]:
         text = (content or "").strip()
@@ -4291,14 +4337,21 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
 
         if self.profile.mode == "chat" or not self.tools:
-            estimate = context_window.estimate_request(self.messages, "")
-            res = self._guarded_chat(
-                1, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
-            )
-            reply = self._format_rag_presenter_reply(res["message"]["content"])
-            self.messages.append({"role": "assistant", "content": reply})
+            for round_index in (1, 2):
+                estimate = context_window.estimate_request(self.messages, "")
+                res = self._guarded_chat(
+                    round_index, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
+                )
+                reply = self._format_rag_presenter_reply(res["message"]["content"])
+                self.messages.append({"role": "assistant", "content": reply})
+                fake = self._fake_calls(reply) if self.correct_fake_calls and round_index == 1 else []
+                if not fake:
+                    return reply
+                self.note_failure("unknown_tool", fake[0][:60], f"Text call to unavailable tool '{fake[0][:60]}'.")
+                self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
             return reply
 
+        corrected = False
         for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
             res = self._guarded_chat(
@@ -4317,7 +4370,14 @@ class Agent:
             tool_calls = native_calls or text_calls
 
             if not tool_calls:
-                return self._format_rag_presenter_reply(msg.get("content", ""))
+                content = msg.get("content", "")
+                fake = self._fake_calls(content) if self.correct_fake_calls and not corrected else []
+                if fake and round_index < self.max_tool_rounds:
+                    # Once per turn: ask for the result itself instead of a call to a missing tool.
+                    corrected = True
+                    self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
+                    continue
+                return self._format_rag_presenter_reply(content)
 
             origin = "native" if native_calls else "text_json"
             for call in tool_calls:
@@ -4745,6 +4805,9 @@ class ToolCatalog:
                 "name": meta["name"],
                 "provider": meta["provider"],
                 "description": meta["description"],
+                # The one-line wording a model is given for the tool (tools/data/tool_prompts.json),
+                # or '' when it gets the docstring.
+                "prompt_description": self.prompt_text(meta["name"]) or "",
                 "signature": meta["signature"],
                 "custom": meta.get("custom", False),
             }
@@ -5548,7 +5611,7 @@ def preview_code_change(path: str, proposed_content: str) -> str:
 
     return json.dumps(code_change_preview.preview(path, proposed_content), ensure_ascii=False)
 
-```
+````
 
 ### core_engine/logic_library_catalog.py
 
@@ -8984,6 +9047,8 @@ body.codebuilder-modal-open {
 .ss-field-head label, .ss-field > .small:first-child { font-weight: 600; }
 .ss-field-head .ss-ai { margin-left: auto; }
 .ss-field textarea { resize: vertical; }
+.ss-id { font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: .85rem; }
+.ss-id[readonly] { color: var(--text-muted); }
 .ss-link { justify-self: start; padding: 0; color: var(--primary); background: none; border: none; cursor: pointer; font: inherit; text-decoration: underline; }
 .ss-chips, .ss-saved { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .ss-chip { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .25rem .15rem .55rem; font-size: .8rem;
@@ -9069,6 +9134,18 @@ body.codebuilder-modal-open {
   .ss-body { grid-template-columns: 11rem minmax(260px, var(--ss-design, 24rem)) 10px minmax(280px, 1fr); }
   .ss-model .form-select { min-width: 8rem; }
 }
+
+/* Readiness checks (Setup) and the flagged prompt lines */
+.ss-checks { display: grid; gap: .35rem; padding: .6rem; background: var(--bg-dark); border: 1px solid rgba(245, 158, 11, .45); border-radius: 8px; }
+.ss-checks.is-ok { display: flex; gap: .5rem; align-items: baseline; border-color: var(--border-color); }
+.ss-checks ul { margin: 0; padding-left: 1.1rem; display: grid; gap: .4rem; }
+.ss-check { font-size: .85rem; }
+.ss-check.is-info { color: var(--text-muted); }
+.ss-check .btn { margin-left: .35rem; }
+.ss-warn-badge { margin-left: auto; min-width: 1.2rem; padding: 0 .3rem; font-size: .7rem; font-weight: 700; text-align: center;
+  color: #1a1206; background: var(--warning); border-radius: 999px; }
+.ss-flag-line { background: rgba(245, 158, 11, .14); }
+.ss-flag-gutter { background: var(--warning); width: 3px !important; margin-left: 3px; }
 
 ```
 
@@ -10725,6 +10802,11 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 @media (max-width: 760px) {
   .sf-builder { grid-template-columns: 1fr; }
 }
+
+.sf-novous-step { width: auto; max-width: 11rem; padding: .2rem .4rem; font-size: .85rem; }
+.sf-field-hint { margin: -.2rem 0 .4rem; }
+.sf-check.is-info { color: var(--text-muted); }
+.sf-check .sf-fix { margin-left: .4rem; padding: 0 .4rem; }
 
 ```
 
@@ -13903,6 +13985,10 @@ export const Api = {
   },
   async getStarterTemplates() {
     return get('/api/squad-development/prompt-starter/templates');
+  },
+  /** The "## Available Tools" section a save writes into a prompt for these tools ('' for none). */
+  async getToolsSection(names) {
+    return (await get(`/api/squad-development/tools-section?names=${encodeURIComponent(names.join(','))}`)).content || '';
   },
   async getStarterToolInstructions(tool) {
     return get(`/api/squad-development/tools/${encodeURIComponent(tool)}/instructions`);
@@ -23092,8 +23178,9 @@ function renderContextView(target, { entries, selected, usage, onSelect }) {
 /**
  * Open a recoverable, run-scoped squad scratchpad. While the chosen run is running, it follows
  * the run live; `view: 'context'` opens on the Context window (what each model call was given).
+ * Without a preferred run, `squadId` opens on that squad's newest run.
  */
-export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries' } = {}) {
+export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries', squadId = '' } = {}) {
   openDialog?.close();
   const dialog = document.createElement('dialog');
   openDialog = dialog;
@@ -23117,6 +23204,8 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
       <button type="button" class="cb-btn" data-action="refresh">Refresh</button>
       <button type="button" class="cb-btn" data-action="print">Print / Save PDF</button>
       <button type="button" class="cb-btn cb-btn-danger" data-action="clear">Clear notepad</button>
+      <button type="button" class="cb-btn cb-btn-danger" data-action="clear-squad"
+              title="Delete every saved notepad of the selected run's squad; other squads keep theirs">Clear all squad notepads</button>
     </div>
     <div data-role="reader"></div>
     <p data-role="status" role="status" aria-live="polite"></p>
@@ -23155,7 +23244,11 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     nativeControls: squadControls ? [squadControls] : [],
     currentStore: 'squad',
     onRestore: () => loadRuns().catch(err => { status.textContent = err.message; }),
+    // The header's Clear clears the selected run's notepad, like "Clear notepad".
+    onNativeClear: () => clearNotepad().catch(err => { status.textContent = `Could not clear: ${err.message}`; }),
   });
+  const clearSquadButton = dialog.querySelector('[data-action="clear-squad"]');
+  let runList = [];
 
   dialog.addEventListener('close', () => {
     stopLive();
@@ -23222,18 +23315,30 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
   // --- Loading and rendering ---------------------------------------------------------------
   async function loadRuns() {
     const data = await request('');
+    runList = data.runs;
     select.replaceChildren();
     for (const item of data.runs) {
       select.add(new Option(`${item.squad_id} · ${item.status} · ${item.run_id}`, item.run_id));
     }
-    if ([...select.options].some(option => option.value === preferredRun)) select.value = preferredRun;
+    let notice = '';
+    if ([...select.options].some(option => option.value === preferredRun)) {
+      select.value = preferredRun;
+    } else if (squadId) {
+      // Runs are listed newest first.
+      const own = data.runs.find(item => item.squad_id === squadId);
+      if (own) select.value = own.run_id;
+      else notice = `${squadId} has no runs yet (Test run starts one)${select.value ? '; showing the newest run' : ''}.`;
+      squadId = '';  // only on opening: Refresh keeps the run chosen in the list
+    }
     if (!select.value) {
       run = null;
       content.textContent = 'No squad scratchpads are available.';
-      status.textContent = '';
+      status.textContent = notice;
+      showSquadButton();
       return;
     }
     await loadRun();
+    if (notice) status.textContent += ` · ${notice}`;
   }
   function refreshAuthors() {
     const previous = author.value;
@@ -23243,8 +23348,14 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     }
     author.value = [...author.options].some(option => option.value === previous) ? previous : '';
   }
+  /** "Clear all <squad> notepads" names the selected run's squad. */
+  function showSquadButton() {
+    clearSquadButton.disabled = !run;
+    clearSquadButton.textContent = run ? `Clear all ${run.squad_id} notepads` : 'Clear all squad notepads';
+  }
   async function loadRun() {
     run = await request(`/${encodeURIComponent(select.value)}`);
+    showSquadButton();
     refreshAuthors();
     render();
     if (run.status === 'running') startLive();
@@ -23287,8 +23398,22 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     if (!run) throw new Error('Select a run first.');
     if (!confirm('Clear this notepad? The entries will be permanently removed.')) return;
     await request(`/${encodeURIComponent(run.run_id)}?expected_version=${run.version || 0}`, { method: 'DELETE' });
-    status.textContent = 'Notepad cleared.';
+    const cleared = run.squad_id;
     await loadRuns();
+    status.textContent = `Notepad cleared (${cleared} · ${run ? 'now showing the newest run' : 'no runs left'}).`;
+  }
+  /** Delete every saved notepad of the selected run's squad (runs still running are kept). */
+  async function clearSquadNotepads() {
+    if (!run) throw new Error('Select a run first.');
+    const squad = run.squad_id;
+    const count = runList.filter(item => item.squad_id === squad).length;
+    if (!confirm(`Delete all ${count} saved notepad${count === 1 ? '' : 's'} of ${squad}? Other squads keep theirs, `
+      + 'and runs still running are kept. This cannot be undone.')) return;
+    const result = await request(`?squad_id=${encodeURIComponent(squad)}`, { method: 'DELETE' });
+    preferredRun = '';
+    await loadRuns();
+    status.textContent = `Deleted ${result.cleared} notepad${result.cleared === 1 ? '' : 's'} of ${squad}`
+      + `${result.running ? `; ${result.running} still running ${result.running === 1 ? 'was' : 'were'} kept` : ''}.`;
   }
   dialog.addEventListener('cancel', () => { dialog.close(); });
   dialog.addEventListener('click', async event => {
@@ -23304,7 +23429,8 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
       if (action === 'close') { dialog.close(); return; }
       if (action === 'refresh') { preferredRun = select.value; await loadRuns(); }
       if (action === 'clear') await clearNotepad();
-      if (!run && !['close', 'refresh', 'clear'].includes(action)) throw new Error('Select a run first.');
+      if (action === 'clear-squad') await clearSquadNotepads();
+      if (!run && !['close', 'refresh', 'clear', 'clear-squad'].includes(action)) throw new Error('Select a run first.');
       if (action === 'print') {
         const popup = window.open('', '_blank');
         if (!popup) throw new Error('The browser blocked the print window. Allow pop-ups and try again.');
@@ -23897,6 +24023,9 @@ const TEST_FUNCTIONS = [
   { id: 'viewScratchpad', label: 'View Scratchpad', icon: 'file-code', group: 'Scratchpad', action: null },
   { id: 'saveScratchpad', label: 'Save Scratchpad', icon: 'save', group: 'Scratchpad', action: null },
   { id: 'clearScratchpad', label: 'Clear Scratchpad', icon: 'trash-2', group: 'Scratchpad', action: null },
+  // Shown only where the page supplies them (Squad folders): the squad scratchpad's two views.
+  { id: 'squadEntries', label: 'Squad Entries', icon: 'clipboard', group: 'Scratchpad', action: null, optional: true },
+  { id: 'squadContext', label: 'Context Window', icon: 'activity', group: 'Scratchpad', action: null, optional: true },
   { id: 'viewKnowledgeCatalog', label: 'Knowledge TOC', icon: 'database', group: 'Knowledge', action: null },
   { id: 'viewRag', label: 'Knowledge Sources', icon: 'database', group: 'Knowledge', action: null }
 ];
@@ -23935,6 +24064,7 @@ export function buildTestPanel(containerId, actions = {}, { groups: only = null 
 
   TEST_FUNCTIONS.filter(test => !only || only.includes(test.group)).forEach((test) => {
     const action = actions[test.id] || test.action;
+    if (test.optional && typeof action !== 'function') return;
     const button = document.createElement('button');
     const label = document.createElement('span');
 
@@ -29572,12 +29702,13 @@ import { esc } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { loadMonaco } from '../codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from '../studio_paste_markdown.js';
-import { safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
+import { executionOrder, idLockReason, NOVOUS_STEPS, safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
+import { agentReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import {
-  agentDesign, agentStatus, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, fillStep, headingFormat,
-  insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle, repeatedLines,
-  rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt, unfilledVariables,
-  writeSection,
+  agentDesign, agentStatus, applyToolsSection, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, fillStep,
+  headingFormat, insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle,
+  repeatedLines, rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt,
+  toolsSectionText, unfilledVariables, writeSection,
 } from './squad_starter_model.js';
 import {
   OUTPUT_HEADING, OUTPUT_TYPES, SAVED_FORMATS_KEY, allFormats, applyOutputFormat, outputFormatBody, outputFormatText,
@@ -29614,7 +29745,8 @@ const stepKey = step => `${step.heading}\u0000${step.token || ''}`;
 
 /**
  * hooks: { getDraft, getTools, getModels: () => ({ models, default }), onChange(agentId, fields),
- * onSquadChange({ objective }), onSave(): Promise<{ ok, message }>, onNewTool(agentId),
+ * onSquadChange({ objective }), onSave(): Promise<{ ok, message }>, onRenameAgent(oldId, newId): '' or
+ * why not (renames the agent in the draft and calls renameAgent here), onNewTool(agentId),
  * templatePrompt(agentId): Promise<string>, onClose() }
  */
 export function createSquadStarter(host, hooks) {
@@ -29696,6 +29828,8 @@ export function createSquadStarter(host, hooks) {
   let choices = null;
   let choicesLoading = null;
   let requestSeq = 0;
+  let toolsSeq = 0;
+  const toolsSections = new Map();  // "tool,tool" -> the "## Available Tools" section a save writes
   let disposed = false;
 
   // --- Small helpers -----------------------------------------------------------------------------
@@ -29909,6 +30043,62 @@ export function createSquadStarter(host, hooks) {
     editor.revealLinesInCenterIfOutsideViewport(first, last);
   }
 
+  /** Mark prompt lines a check found (amber in the gutter and the line), and show the first of them. */
+  let flagDecorations = [];
+  function flagLines(numbers = []) {
+    if (!editor) return;
+    const model = editor.getModel();
+    const valid = numbers.filter(number => model && number >= 1 && number <= model.getLineCount());
+    flagDecorations = editor.deltaDecorations(flagDecorations, valid.map(number => ({
+      range: new monaco.Range(number, 1, number, 1),
+      options: { isWholeLine: true, className: 'ss-flag-line', linesDecorationsClassName: 'ss-flag-gutter' },
+    })));
+    if (valid.length) editor.revealLineInCenter(valid[0]);
+  }
+
+  // --- Readiness: what would stop this agent using its tools ---------------------------------------
+  const toolNames = () => (hooks.getTools() || []).map(tool => tool.name);
+  const issuesOf = (id = agentId) => agentReadiness(draft(), id, { toolNames: toolNames() });
+
+  function checksHtml() {
+    const issues = issuesOf();
+    if (!issues.length) {
+      return `<div class="ss-checks is-ok" data-ss="checks"><span class="small">Checks</span>
+        <span class="small text-muted">Nothing found that would stop this agent using its tools.</span></div>`;
+    }
+    return `<div class="ss-checks" data-ss="checks">
+      <div class="ss-field-head"><span class="small">Checks</span>
+        <span class="small text-muted">what would stop this agent using its tools</span></div>
+      <ul>${issues.map(issue => `<li class="ss-check is-${issue.level}">${esc(issue.text)}
+        ${issue.fix ? `<button class="btn btn-sm" type="button" data-ss-fix="${esc(JSON.stringify(issue.fix))}">${esc(issue.fix.label)}</button>` : ''}
+        ${issue.lines?.length ? `<button class="btn btn-sm" type="button" data-ss-flag="${issue.lines.join(',')}"
+          title="Mark these lines in the prompt">Show line${issue.lines.length === 1 ? '' : 's'} ${esc(issue.lines.slice(0, 4).join(', '))}${issue.lines.length > 4 ? '…' : ''}</button>` : ''}
+      </li>`).join('')}</ul></div>`;
+  }
+
+  function refreshChecks() {
+    const box = panel.querySelector('[data-ss="checks"]');
+    if (box) box.outerHTML = checksHtml();
+  }
+
+  /** A check's one-click fix: tools are changed here, a Novous step is added by the builder. */
+  function applyFix(fix) {
+    if (fix.kind === 'add-step') {
+      flush();
+      hooks.onAddNovousStep?.(fix.id);
+      renderRoster();
+      refreshChecks();
+      return;
+    }
+    const tools = toolsAfterFix(design()?.tools, fix);
+    if (!tools) return;
+    change({ tools }, { now: true });
+    if (ui().tab === 'setup') renderSetup();
+    renderRoster();
+    syncToolsSection();
+    say(`${fix.label}: done.`, 'success');
+  }
+
   // --- Passing changes back ----------------------------------------------------------------------
   /** Pass pending changes to the builder now, then take its version back (the Lead's agent list follows the squad). */
   function flush() {
@@ -29937,11 +30127,14 @@ export function createSquadStarter(host, hooks) {
       const agent = agentOf(entry.agentId);
       const status = agentStatus(agent);
       const label = { done: 'Prompt complete', partial: 'Sections left to write', empty: 'No prompt yet' }[status];
+      const warnings = issuesOf(entry.agentId).filter(issue => issue.level === 'warning').length;
       return `<li><button type="button" class="ss-agent${entry.agentId === agentId ? ' is-current' : ''}" data-ss-agent="${esc(entry.agentId)}"
           aria-current="${entry.agentId === agentId}">
         <span class="ss-dot is-${status}" title="${label}" aria-label="${label}"></span>
         <span class="ss-agent-text"><strong>${esc(agent.name || agent.agent_id)}</strong>
           <span class="small text-muted">${esc(entry.agentId)}${entry.inPipeline ? '' : ' · not in the pipeline'}</span></span>
+        ${warnings ? `<span class="ss-warn-badge" title="${warnings} check${warnings === 1 ? '' : 's'} to look at in Setup"
+          aria-label="${warnings} check${warnings === 1 ? '' : 's'}">${warnings}</span>` : ''}
       </button></li>`;
     };
     const lead = roster.filter(entry => entry.kind === 'lead');
@@ -30013,6 +30206,41 @@ export function createSquadStarter(host, hooks) {
       <div data-ss-card="${esc(target)}">${draftCard(target)}</div></div>`;
   }
 
+  /** The agent's id: a saved agent's file is renamed when the squad is saved. */
+  function idField() {
+    const agent = agentOf();
+    const locked = idLockReason(draft(), agent);
+    const note = agent.renamedFrom
+      ? `Renamed from ${agent.renamedFrom}: its file is renamed when the squad is saved.`
+      : locked || 'Lowercase letters, digits, - or _. Press Enter or leave the field to apply.';
+    return `<div class="ss-field" data-ss-id-field>
+      <div class="ss-field-head"><label class="small" for="ss-f-id">Agent ID</label>
+        <span class="small text-muted">${esc(note)}</span></div>
+      <input class="form-input ss-id" id="ss-f-id" data-ss-id maxlength="64" spellcheck="false" autocomplete="off"
+        value="${esc(agent.agent_id)}"${locked ? ` readonly title="${esc(locked)}"` : ''}></div>`;
+  }
+
+  /** The ID field was changed: the builder renames the agent everywhere (and the starter's state with it). */
+  function renameFromSetup(input) {
+    const oldId = agentId;
+    const value = input.value.trim();
+    if (!oldId || value === oldId) return;
+    flush();
+    const problem = hooks.onRenameAgent ? hooks.onRenameAgent(oldId, value) : 'Renaming is not available here.';
+    if (problem) {
+      input.value = oldId;
+      say(problem, 'warning', 10000);
+      return;
+    }
+    remember();
+    renderHead();
+    renderRoster();
+    // Only the ID field is rebuilt: the field the user is moving into stays as it is.
+    input.closest('[data-ss-id-field]').outerHTML = idField();
+    const agent = agentOf();
+    say(agent?.renamedFrom ? `Renamed to "${agentId}". Its file is renamed when you save the squad.` : `The id is "${agentId}".`, 'success');
+  }
+
   function renderSetup() {
     const current = design();
     const lead = current.kind === 'lead';
@@ -30025,6 +30253,7 @@ export function createSquadStarter(host, hooks) {
         : `Reports to ${esc(current.reportsTo || 'the Lead')}. Novous gives it its task and saves its reply for the Lead.`}</p>
       <div class="ss-field"><label class="small" for="ss-f-name">Agent name</label>
         <input class="form-input" id="ss-f-name" data-ss-field="name" maxlength="100" value="${esc(current.name)}"></div>
+      ${idField()}
       ${sectionField('Role', 'Role', current.role, 3, lead ? 'Who the Lead is and what it coordinates' : 'Who this agent is and its primary responsibility')}
       ${lead ? '' : `<div class="ss-field"><span class="small">Reports to</span>
         ${current.reportsTo ? `<button type="button" class="ss-link" data-ss-agent="${esc(draft().lead.agent_id)}">${esc(current.reportsTo)}</button>`
@@ -30048,6 +30277,7 @@ export function createSquadStarter(host, hooks) {
           <button class="btn btn-sm" type="button" data-ss-act="new-tool" title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></div>
         <div class="ss-chips">${chips}</div>
         ${lead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}</div>
+      ${checksHtml()}
       <div class="ss-setup-actions">
         <button class="btn btn-primary" type="button" data-ss-act="start-build">Start building</button>
         <span class="small text-muted">Writes the remaining sections one at a time, each building on the ones before it.</span></div>`;
@@ -30178,6 +30408,7 @@ export function createSquadStarter(host, hooks) {
       const steps = buildSteps(text);
       outline.innerHTML = outlineHtml(text, steps, currentStep(steps));
     }
+    refreshChecks();
     if (!saying) showStatus();
   }
 
@@ -30186,7 +30417,11 @@ export function createSquadStarter(host, hooks) {
     const d = draft();
     const current = design();
     const tools = hooks.getTools() || [];
-    const describe = name => tools.find(tool => tool.name === name)?.description || '';
+    // The wording the model is given for each tool (Tools → prompt description), else its docstring.
+    const describe = name => {
+      const tool = tools.find(item => item.name === name);
+      return tool?.prompt_description || tool?.description || '';
+    };
     return {
       kind: current.kind,
       squad: { name: d.name, objective: d.objective },
@@ -30194,8 +30429,21 @@ export function createSquadStarter(host, hooks) {
         tools: current.tools.map(name => ({ name, description: describe(name) })) },
       agentsText: otherAgentsText(d, current.agentId),
       leadRole: current.kind === 'subagent' && d.lead ? readSection(d.lead.prompt, 'Role') : '',
+      pipeline: current.kind === 'lead' ? pipelineText(d) : '',
+      askStep: d.members.some(member => member.agent_id === 'questionnaire'),
       ...extra,
     };
+  }
+
+  /** The order the pipeline runs the steps in, by name, for the Lead's requests. */
+  function pipelineText(d) {
+    const { order, loose } = executionOrder(d);
+    const label = id => {
+      const member = d.members.find(item => item.agent_id === id);
+      return NOVOUS_STEPS[id] ? `${NOVOUS_STEPS[id].name} (${id})` : (member?.name && member.name !== id ? `${member.name} (${id})` : id);
+    };
+    const line = ['START', ...order.map(label), 'FINISH'].join(' → ');
+    return loose.length ? `${line}\nNot in the pipeline yet: ${loose.map(label).join(', ')}` : line;
   }
 
   function chosenModel() {
@@ -30461,6 +30709,38 @@ export function createSquadStarter(host, hooks) {
     }
   }
 
+  // --- Tools section: the prompt lists the chosen tools the way a save writes them ----------------
+  /**
+   * Keep the prompt's "## Available Tools" section in step with the agent's tools. The text comes from
+   * the server's own renderer, so the save leaves it as it is. When opening an agent, an agent without
+   * tools is left alone (the save would drop a ## Tools section; choosing tools here shows that).
+   */
+  async function syncToolsSection({ opening = false } = {}) {
+    const forAgent = agentId;
+    const tools = (design()?.tools || []).filter(name => name !== 'call_subagent');
+    if (!forAgent || !currentText().trim() || (opening && !tools.length)) return;
+    const key = tools.join(',');
+    const ticket = ++toolsSeq;
+    let section = toolsSections.get(key);
+    if (section === undefined) {
+      try {
+        section = await Api.getToolsSection(tools);
+      } catch (error) {
+        if (forAgent === agentId && !disposed) say(`The tools section could not be loaded: ${error.message}`, 'warning');
+        return;
+      }
+      toolsSections.set(key, section);
+    }
+    if (ticket !== toolsSeq || forAgent !== agentId || disposed) return;
+    const text = currentText();
+    if (toolsSectionText(text) === section.trim()) return;
+    setText(applyToolsSection(text, section));
+    flush();
+    say(tools.length
+      ? `## Available Tools lists ${tools.length} tool${tools.length === 1 ? '' : 's'}, as saving writes it (Ctrl+Z undoes it).`
+      : 'No tools are chosen, so the prompt has no tools section (saving drops it too).', 'success');
+  }
+
   // --- Output format: Text / Markdown / HTML, with an optional structure -------------------------
   const isOutputStep = step => Boolean(step) && step.heading.trim().toLowerCase() === OUTPUT_HEADING.toLowerCase();
 
@@ -30641,6 +30921,7 @@ export function createSquadStarter(host, hooks) {
     if (id !== agentId) return;
     showAgentText();
     renderAll();
+    syncToolsSection({ opening: true });
   }
 
   function onClosed() {
@@ -30680,6 +30961,7 @@ export function createSquadStarter(host, hooks) {
     if (data.ssRemoveTool) {
       change({ tools: design().tools.filter(tool => tool !== data.ssRemoveTool) }, { now: true });
       renderSetup();
+      syncToolsSection();
       return;
     }
     if (data.ssStep) {
@@ -30690,6 +30972,11 @@ export function createSquadStarter(host, hooks) {
       return;
     }
     if (data.ssReveal) { highlightSection(data.ssReveal); return; }
+    if (data.ssFix) {
+      try { applyFix(JSON.parse(data.ssFix)); } catch (error) { say(`Could not apply it: ${error.message}`, 'danger'); }
+      return;
+    }
+    if (data.ssFlag) { flagLines(data.ssFlag.split(',').map(Number)); return; }
     if (data.ssSavedSection) {
       try {
         const item = JSON.parse(data.ssSavedSection);
@@ -30824,6 +31111,7 @@ export function createSquadStarter(host, hooks) {
     const target = event.target;
     if (target === modelSelect) { prefs.model = modelSelect.value; savePrefs(); return; }
     if (target.dataset.ssOut === 'type' || target.dataset.ssOut === 'format') { onFormatPick(target); return; }
+    if (target.matches('[data-ss-id]')) { renameFromSetup(target); return; }
     if (target.dataset.ssTool) {
       const tools = new Set(design().tools);
       if (target.checked) tools.add(target.dataset.ssTool);
@@ -30831,6 +31119,7 @@ export function createSquadStarter(host, hooks) {
       change({ tools: [...tools] }, { now: true });
       if (ui().tab === 'setup') renderSetup();
       renderRoster();
+      syncToolsSection();
     }
     if (target.dataset.ssSquad === 'objective' && target.value.trim() && currentText().includes('[SQUAD OBJECTIVE]')) {
       setText(currentText().split('[SQUAD OBJECTIVE]').join(target.value.trim()));
@@ -30920,6 +31209,7 @@ export function createSquadStarter(host, hooks) {
       if (!agentOf()) { agentId = rosterOrder(draft())[0]?.agentId || ''; }
       showAgentText();
       renderAll();
+      syncToolsSection({ opening: true });  // a tool made with New tool… joins the section
     },
     flush,
     /** An agent's id changed in the builder: keep its editor model and remembered state. */
@@ -31264,14 +31554,66 @@ function setupLines(ctx) {
   return lines.join('\n');
 }
 
+// Sections that are a sub-agent's working steps: they must say how and when each tool is used.
+const STEP_SECTIONS = new Set(['INSTRUCTIONS', 'EXECUTION INSTRUCTIONS']);
+const KNOWLEDGE_TOOL_NAMES = ['search_knowledge_branch', 'list_knowledge_branch_documents', 'read_knowledge_branch_document',
+  'get_knowledge_catalog'];
+
+/**
+ * A sub-agent's rules for using its tools reliably: every section says its reply is its result (small
+ * models otherwise reply with a made-up "report success" call); its working steps name each tool,
+ * search first when it can, and end with what the reply must contain.
+ */
+function toolRules(step, ctx) {
+  const tools = (ctx.agent?.tools || []).map(tool => (typeof tool === 'string' ? tool : tool.name));
+  const rules = ['Never tell the agent to report, confirm or verify success, or to reply with a function call: '
+    + 'its reply is its result, and Novous saves it for the Lead.'];
+  if (!STEP_SECTIONS.has(step.name)) return rules;
+  if (!tools.length) {
+    rules.push('This agent has no tools: do not describe searching, reading files or calling any tool; it works '
+      + 'from its task and the input it is given.');
+    return rules;
+  }
+  rules.push('Every tool listed under Agent setup gets a step that names it exactly, says when to call it and what to pass.');
+  if (tools.some(tool => KNOWLEDGE_TOOL_NAMES.includes(tool))) {
+    rules.push('Start with a step that searches the knowledge base (search_knowledge_branch) for what the task needs, '
+      + 'leaving knowledge_branch_id empty unless a specific branch is required, and uses the passages it finds.');
+  }
+  if (tools.includes('ask_user_window')) {
+    rules.push('Include a step that calls ask_user_window with a JSON object of two to four short questions, for example '
+      + '{"q1": "...", "q2": "..."}, and uses the answers.');
+  }
+  rules.push('Do not add steps that save the result to the scratchpad or read it back: Novous saves the reply. '
+    + 'End with a step that says what the reply must contain: the full result itself.');
+  return rules;
+}
+
+/** The Lead's rules: it only delegates or finishes, in the pipeline's order. */
+function leadRules(ctx) {
+  const rules = ['The Lead only gives one agent its next task, or finishes. It cannot ask the user, search, read or '
+    + 'write anything itself: describe which agent does what, and when to finish.'];
+  if (ctx.pipeline) rules.push('Follow the order of execution given below: name the agents in that order.');
+  if (ctx.askStep) {
+    rules.push('To ask the user something, the Lead delegates to the Ask the user step and writes the questions in its '
+      + 'task, one per line.');
+  }
+  return rules;
+}
+
 /**
  * The request for one section. ctx: { kind: 'lead'|'subagent', squad: { name, objective },
  * agent: { name, description, reportsTo, tools: [{ name, description }] }, agentsText, leadRole,
  * preprompt, addition }. The earlier sections go in full and in order, with the rule not to repeat them.
  */
 export function sectionPrompt(prompt, step, ctx) {
-  const { earlier, own, laterWritten, laterOpen } = sectionContext(prompt, step);
   const lead = ctx.kind === 'lead';
+  const context = sectionContext(prompt, step);
+  // The Lead decides without tools: its request never carries the tools section either.
+  const keep = section => !(lead && isToolsHeading(section.heading));
+  const earlier = context.earlier.filter(keep);
+  const laterWritten = context.laterWritten.filter(keep);
+  const laterOpen = context.laterOpen.filter(heading => keep({ heading }));
+  const { own } = context;
   const meaning = STARTER_VARIABLE_DESCRIPTIONS[step.name];
   const rules = [
     `Output only the body of the "## ${step.heading}" section: no heading, no preamble, no closing remarks.`,
@@ -31283,6 +31625,7 @@ export function sectionPrompt(prompt, step, ctx) {
   rules.push(lead
     ? 'Never mention tools, function calls, JSON or how agents are invoked: Novous starts the agents.'
     : 'Never describe calling or delegating to other agents: Novous coordinates the squad.');
+  rules.push(...(lead ? leadRules(ctx) : toolRules(step, ctx)));
   rules.push(FORMAT_RULE);
   let text = String(ctx.preprompt || '').trim();
   if (ctx.addition?.trim()) text += `\n\n${ctx.addition.trim()}`;
@@ -31291,6 +31634,7 @@ export function sectionPrompt(prompt, step, ctx) {
   text += `\n\nRules:\n${rules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')}`;
   text += `\n\nAgent setup:\n${setupLines(ctx)}`;
   if (ctx.agentsText) text += `\n\nThe squad's sub-agents:\n${ctx.agentsText}`;
+  if (lead && ctx.pipeline) text += `\n\nOrder of execution (the pipeline the Lead must follow):\n${ctx.pipeline}`;
   if (!lead && ctx.leadRole) text += `\n\nThe Lead's role:\n${ctx.leadRole}`;
   text += block('Earlier sections (already written, in order):', earlier);
   if (own) text += `\n\nThis section already contains (kept as it is; do not repeat it):\n${own}`;
@@ -31329,8 +31673,41 @@ export function cleanResponse(text, heading) {
 const FENCE_LINE = /^\s*(```+|~~~+)/;
 const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const CODE_INDENT = /^(?: {4}|\t)/;
-// The builder rewrites these from the squad itself; Tidy format leaves them alone.
-const BUILDER_SECTIONS = new Set(['squad agents']);
+// Written by Novous, not the model: the Lead's agent list, and the tools section a save generates.
+// Tidy format leaves them alone.
+const BUILDER_SECTIONS = new Set(['squad agents', 'available tools', 'tools']);
+// The heading the save treats as the tools section (agent_library.TOOLS_HEADING_PATTERN).
+const TOOLS_HEADING = /^(available\s+)?tools$/i;
+
+/** Whether a heading is the tools section the save regenerates (## Tools or ## Available Tools). */
+export function isToolsHeading(heading) {
+  return TOOLS_HEADING.test(String(heading || '').trim());
+}
+
+/**
+ * Put the "## Available Tools" section a save would write into the prompt now, the way the save does
+ * (agent_library._apply_section): it replaces a ## Tools / ## Available Tools section in place, is
+ * added at the end when there is none, and is removed when `section` is empty (no tools).
+ */
+export function applyToolsSection(prompt, section) {
+  return withEol(prompt, text => {
+    const value = lf(section).trim();
+    const found = promptSections(text).find(item => isToolsHeading(item.heading));
+    const before = (found ? text.slice(0, found.start) : text).replace(/\s+$/, '');
+    const after = found ? text.slice(found.end).trim() : '';
+    let result = before;
+    if (value) result += `${before ? '\n\n' : ''}${value}`;
+    if (after) result += `${result ? '\n\n' : ''}${after}`;
+    return `${result}\n`;
+  });
+}
+
+/** The tools section the prompt has now ('' when none), to compare with what a save would write. */
+export function toolsSectionText(prompt) {
+  const text = lf(prompt);
+  const found = promptSections(text).find(item => isToolsHeading(item.heading));
+  return found ? text.slice(found.start, found.end).trim() : '';
+}
 
 /** Bold and italic markers go (their text stays), `code` spans become plain text, stray backticks go. */
 function plainInline(text) {
@@ -32433,6 +32810,8 @@ export function draftFromDetail(detail) {
     convertible: !detail.has_definition && Boolean(squad.pattern) && squad.pattern !== 'lead' && !detail.dedicated_pipeline,
     hasDefinition: Boolean(detail.has_definition),
     builtin: Boolean(detail.builtin),
+    // The knowledge branch the members search when they name none ('' = the branch selected in Knowledge).
+    knowledgeBranch: String(squad.knowledge_branch || ''),
     // Saved agents deleted in this draft: new agents do not reuse their ids before the save.
     removed: [],
     leadSpot: null,
@@ -32457,8 +32836,12 @@ export function draftFromStored(detail, stored) {
   const nodes = detail.nodes || {};
   const restore = item => {
     if (!item || typeof item !== 'object' || !item.agent_id) return null;
-    const node = nodes[item.agent_id];
-    return {
+    // A saved agent renamed in the draft: its file still has the old id. If that file is gone, the
+    // agent is new under its new id.
+    const renamedNode = item.renamedFrom ? nodes[item.renamedFrom] : null;
+    const renamed = Boolean(renamedNode) && !renamedNode.missing;
+    const node = renamed ? renamedNode : nodes[item.agent_id];
+    const agent = {
       ...newAgent(item.agent_id, item.name || item.agent_id),
       ...item,
       // A draft kept before labels were cleaned on the way in may still hold "quotes" or line breaks.
@@ -32469,6 +32852,8 @@ export function draftFromStored(detail, stored) {
       inFolder: Boolean(node?.in_folder),
       programmatic: node?.kind === 'programmatic' || Boolean(item.programmatic),
     };
+    if (!renamed) delete agent.renamedFrom;
+    return agent;
   };
   const members = Array.isArray(data.members) ? data.members.map(restore).filter(Boolean) : base.members;
   return {
@@ -32476,6 +32861,7 @@ export function draftFromStored(detail, stored) {
     name: typeof data.name === 'string' ? data.name : base.name,
     description: typeof data.description === 'string' ? data.description : base.description,
     objective: typeof data.objective === 'string' ? data.objective : base.objective,
+    knowledgeBranch: typeof data.knowledgeBranch === 'string' ? data.knowledgeBranch : base.knowledgeBranch,
     pattern: data.pattern || base.pattern,
     lead: data.lead === null ? null : (restore(data.lead) || base.lead),
     members,
@@ -32502,8 +32888,33 @@ export function allIds(draft) {
   return [draft.lead?.agent_id, ...draft.members.map(member => member.agent_id)].filter(Boolean);
 }
 
+/** Ids a saved agent renamed in this draft still has a file under (renamed when the squad is saved). */
+function renamedFromIds(draft) {
+  return [draft.lead, ...draft.members].map(agent => agent?.renamedFrom).filter(Boolean);
+}
+
+/**
+ * Whether an id is not free for `agent` (null for a new agent): another agent has it, or a file in the
+ * folder still has it until the save (a deleted agent, or the old id of a renamed one). An agent may
+ * always take back the id it was saved with.
+ */
+export function idTaken(draft, id, agent = null) {
+  if (agent && (id === agent.agent_id || id === agent.renamedFrom)) return false;
+  const others = [draft.lead, ...draft.members].filter(item => item && item !== agent);
+  return others.some(item => item.agent_id === id || item.renamedFrom === id) || (draft.removed || []).includes(id);
+}
+
+/** Why an agent's id cannot be changed here ('' when it can). Saved agents are renamed when the squad is saved. */
+export function idLockReason(draft, agent) {
+  if (!agent || agent.programmatic) return 'Programmatic steps keep their id.';
+  if (!agent.exists) return '';
+  if (draft.builtin) return 'Built-in squads keep their agent ids.';
+  if (!agent.inFolder) return 'Its file is outside this squad’s folder, so it keeps its id.';
+  return '';
+}
+
 export function uniqueId(draft, base) {
-  const taken = new Set([...allIds(draft), ...(draft.removed || [])]);
+  const taken = new Set([...allIds(draft), ...(draft.removed || []), ...renamedFromIds(draft)]);
   const root = toId(base) || 'agent';
   if (!taken.has(root)) return root;
   let index = 2;
@@ -32518,6 +32929,34 @@ export function addMember(draft, name = 'New agent') {
   const row = draft.members.length;
   draft.layout[member.agent_id] = { x: Math.min(CANVAS.width - 100, 160 + (row % 4) * 170), y: CANVAS.height - 70 };
   return member;
+}
+
+/**
+ * Steps Novous runs itself in a Lead squad: no prompt and no tools, the Lead delegates to them like
+ * agents (orchestration LEAD_NOVOUS_STEPS). `role` is what the inspector and the Lead see.
+ */
+export const NOVOUS_STEPS = {
+  questionnaire: {
+    name: 'Ask the user',
+    role: 'Novous step: asks the user the questions the Lead writes in its task (one per line) in a pop-up and passes the answers on.',
+  },
+  'rag-retriever': {
+    name: 'Knowledge search',
+    role: 'Novous step: searches the knowledge base with the Lead’s task text as the query and passes the matching passages on.',
+  },
+};
+
+/** Add a Novous step (not connected yet) and return it. Throws when the squad already has it. */
+export function addNovousStep(draft, id) {
+  const kind = NOVOUS_STEPS[id];
+  if (!kind) throw new Error(`Unknown Novous step: ${id}`);
+  if (allIds(draft).includes(id)) throw new Error(`The squad already has the ${kind.name} step.`);
+  const step = { ...newAgent(id, kind.name), description: kind.role, programmatic: true, exists: true };
+  draft.members.push(step);
+  draft.removed = (draft.removed || []).filter(removed => removed !== id);
+  const row = draft.members.length;
+  draft.layout[id] = { x: Math.min(CANVAS.width - 100, 160 + (row % 4) * 170), y: CANVAS.height - 70 };
+  return step;
 }
 
 /** Give a squad whose Lead was deleted a new, empty Lead. */
@@ -32538,7 +32977,9 @@ export function removeAgent(draft, agentId) {
   const isLead = Boolean(draft.lead) && draft.lead.agent_id === agentId;
   const agent = isLead ? draft.lead : draft.members.find(member => member.agent_id === agentId);
   if (!agent) return null;
-  if (agent.exists && !draft.removed?.includes(agentId)) draft.removed = [...(draft.removed || []), agentId];
+  // The id its file has: a renamed agent's file still has the old one until the save.
+  const fileId = agent.renamedFrom || agentId;
+  if (agent.exists && !draft.removed?.includes(fileId)) draft.removed = [...(draft.removed || []), fileId];
   if (isLead) {
     draft.leadSpot = draft.layout[agentId] || draft.leadSpot;
     draft.lead = null;
@@ -32554,10 +32995,17 @@ export function removeMember(draft, agentId) {
   if (draft.members.some(member => member.agent_id === agentId)) removeAgent(draft, agentId);
 }
 
-/** Rename an agent id everywhere it appears (only new agents may be renamed). */
+/**
+ * Rename an agent id everywhere it appears. A saved agent remembers the id its file has (renamedFrom);
+ * the save renames the file. Taking the saved id back forgets the rename.
+ */
 export function renameAgent(draft, oldId, newId) {
   const agent = oldId === draft.lead?.agent_id ? draft.lead : draft.members.find(member => member.agent_id === oldId);
   if (!agent || oldId === newId) return;
+  if (agent.exists) {
+    agent.renamedFrom ||= oldId;
+    if (agent.renamedFrom === newId) delete agent.renamedFrom;
+  }
   agent.agent_id = newId;
   draft.edges = draft.edges.map(([from, to]) => [from === oldId ? newId : from, to === oldId ? newId : to]);
   if (draft.layout[oldId]) {
@@ -32864,6 +33312,7 @@ export function savePayload(draft) {
     model: item.model || '',
     tools: item.programmatic ? [] : [...(item.tools || [])],
     prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
+    ...(item.exists && item.renamedFrom && item.renamedFrom !== item.agent_id ? { renamed_from: item.renamedFrom } : {}),
   });
   const limits = Object.fromEntries(Object.entries(draft.limits || {})
     .filter(([, value]) => Number.isInteger(value)));
@@ -32875,6 +33324,7 @@ export function savePayload(draft) {
     name: String(draft.name || '').trim(),
     description: String(draft.description || '').trim(),
     objective: String(draft.objective || '').trim(),
+    knowledge_branch: String(draft.knowledgeBranch || '').trim(),
     lead: draft.lead ? agent(draft.lead) : null,
     members: draft.members.map(agent),
     pipeline: {
@@ -32924,6 +33374,238 @@ export function autoLayout(draft, force = false) {
 }
 
 ```
+
+### frontend/static/js/squads/readiness_model.js
+
+````javascript
+/**
+ * Squad readiness: what in an agent's setup will stop it from using its tools, found before a run.
+ * Pure, no DOM; the Squad folders builder lists the issues under the canvas and the Squad Prompt
+ * Starter shows them, with one-click fixes, in Setup.
+ *
+ * Each issue: { agentId, level: 'warning' | 'info', code, text, lines?: [1-based prompt lines], fix? }
+ * fix: { kind: 'add-tools', tools, label } | { kind: 'remove-tools', label }
+ *    | { kind: 'swap-tool', from, to, label } | { kind: 'add-step', id, label }
+ */
+import { NOVOUS_STEPS, executionOrder } from './pipeline_model.js';
+
+export const KNOWLEDGE_TOOLS = ['search_knowledge_branch', 'list_knowledge_branch_documents',
+  'read_knowledge_branch_document', 'get_knowledge_catalog'];
+/** What "Add knowledge tools" gives: search, list and read (the catalog only matters for other branches). */
+export const KNOWLEDGE_PACK = ['search_knowledge_branch', 'list_knowledge_branch_documents', 'read_knowledge_branch_document'];
+export const ASK_TOOL = 'ask_user_window';
+
+// Sections Novous writes itself: the Lead's agent list and the generated tools section.
+const GENERATED_SECTION = /^(squad agents|(available\s+)?tools)$/i;
+const KNOWLEDGE_TALK = /\b(knowledge[ -](base|branch)|indexed (knowledge|documents?)|table of contents|\bTOC\b|\bRAG\b|retriev(e|es|ing|al)\b|search(es|ing)? (the |its )?(knowledge|documents?|indexed))/i;
+const ASK_TALK = /\b(ask(s|ing)? (the )?user|questionnaire|ask_user_\w+|clarification (loop|questions?) (with|from|to) the user)/i;
+const REPORT_TALK = /\b(report(s|ing)?\s+(back\s+)?success|confirm(s|ing)?\s+success|confirm success|success(fully)?\s+(saved|logged|written|stored)|verify\b[^.]*\b(saved|before|success)|read (it|them) back\b)/i;
+const SAVE_TALK = /\b(save|write|store|log)s?\b[^.]*\b(squad )?(scratchpad|notepad)\b/i;
+const LEAD_TOOL_TALK = /\b(call_subagent|ask_user_\w+|(read|write|clear)_\w*scratchpad)\b/i;
+
+/** The prompt's lines with their numbers, without frontmatter, code fences and Novous's own sections. */
+export function authoredLines(prompt) {
+  const lines = String(prompt ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let frontmatter = lines[0]?.trim() === '---';
+  let fence = false;
+  let generated = false;
+  lines.forEach((line, index) => {
+    if (frontmatter) {
+      if (index > 0 && line.trim() === '---') frontmatter = false;
+      return;
+    }
+    if (/^\s*(```|~~~)/.test(line)) { fence = !fence; return; }
+    if (fence) return;
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) generated = GENERATED_SECTION.test(heading[1].trim());
+    if (!generated) out.push({ number: index + 1, text: line });
+  });
+  return out;
+}
+
+/** The text of one ## section (by heading), or '' when the prompt has none. */
+function sectionText(prompt, pattern) {
+  const lines = String(prompt ?? '').replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex(line => /^##\s+/.test(line) && pattern.test(line.replace(/^##\s+/, '').trim()));
+  if (start < 0) return '';
+  const end = lines.findIndex((line, index) => index > start && /^#{1,2}\s+/.test(line));
+  return lines.slice(start + 1, end < 0 ? lines.length : end).join('\n');
+}
+
+const toolPattern = names => names.length
+  ? new RegExp(`\\b(${[...names].sort((a, b) => b.length - a.length).map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\b`, 'g')
+  : null;
+
+function mentions(lines, pattern) {
+  const found = new Set();
+  const numbers = [];
+  for (const line of lines) {
+    const hits = line.text.match(pattern);
+    if (hits) {
+      hits.forEach(hit => found.add(hit));
+      numbers.push(line.number);
+    }
+  }
+  return { names: [...found], lines: numbers };
+}
+
+const linesMatching = (lines, pattern) => lines.filter(line => pattern.test(line.text)).map(line => line.number);
+const listed = names => names.map(name => `${name}`).join(', ');
+
+function leadIssues(draft, lead, toolNames) {
+  const issues = [];
+  const lines = authoredLines(lead.prompt);
+  const known = toolPattern([...toolNames]);
+  const toolTalk = known ? mentions(lines, known) : { names: [], lines: [] };
+  const syntax = mentions(lines, new RegExp(LEAD_TOOL_TALK.source, 'gi'));
+  const names = [...new Set([...toolTalk.names, ...syntax.names])];
+  if (names.length) {
+    issues.push({
+      level: 'warning', code: 'lead-tool-talk',
+      text: `The Lead has no tools in a Lead squad: it can only give an agent its next task or finish. Its prompt still names ${listed(names)}; describe who does what instead.`,
+      lines: [...new Set([...toolTalk.lines, ...syntax.lines])].sort((a, b) => a - b),
+    });
+  }
+  if (lead.tools?.length) {
+    issues.push({
+      level: 'info', code: 'lead-has-tools',
+      text: `The Lead's tools (${listed(lead.tools)}) are never used in a Lead squad.`,
+      fix: { kind: 'remove-tools', label: 'Remove them' },
+    });
+  }
+  const asks = linesMatching(lines, ASK_TALK);
+  const canAsk = draft.members.some(member => member.agent_id === 'questionnaire' || (member.tools || []).includes(ASK_TOOL));
+  if (asks.length && !canAsk) {
+    issues.push({
+      level: 'warning', code: 'lead-asks-user',
+      text: 'The Lead is told to ask the user, but nothing in the squad can: add the Ask the user step, and the Lead writes the questions in its task to it.',
+      lines: asks, fix: { kind: 'add-step', id: 'questionnaire', label: 'Add Ask the user' },
+    });
+  }
+  // The order the Lead's instructions name the agents in, against the pipeline.
+  const { order } = executionOrder(draft);
+  const instructions = sectionText(lead.prompt, /instructions/i) || lines.map(line => line.text).join('\n');
+  const position = member => {
+    const words = [member.agent_id, member.name].filter(Boolean).map(word => word.toLowerCase());
+    const lower = instructions.toLowerCase();
+    const found = words.map(word => lower.indexOf(word)).filter(index => index >= 0);
+    return found.length ? Math.min(...found) : -1;
+  };
+  const named = order.map(id => draft.members.find(member => member.agent_id === id)).filter(Boolean)
+    .map(member => ({ member, at: position(member) })).filter(item => item.at >= 0);
+  const written = [...named].sort((a, b) => a.at - b.at).map(item => item.member.agent_id);
+  if (named.length >= 2 && written.join() !== named.map(item => item.member.agent_id).join()) {
+    const labels = ids => ids.map(id => draft.members.find(member => member.agent_id === id)?.name || id).join(' → ');
+    issues.push({
+      level: 'info', code: 'lead-order',
+      text: `The Lead's instructions name the agents as ${labels(written)}, but the pipeline runs ${labels(named.map(item => item.member.agent_id))}. The Lead can only choose the step the pipeline allows next.`,
+    });
+  }
+  return issues;
+}
+
+function memberIssues(member, toolNames) {
+  const issues = [];
+  const tools = new Set(member.tools || []);
+  const lines = authoredLines(member.prompt);
+  const prose = [member.description || '', ...lines.map(line => line.text)].join('\n');
+  const label = member.name || member.agent_id;
+  const hasKnowledge = KNOWLEDGE_TOOLS.some(tool => tools.has(tool));
+
+  if (KNOWLEDGE_TALK.test(prose) && !hasKnowledge) {
+    issues.push({
+      level: 'warning', code: 'needs-knowledge-tools',
+      text: `${label} is meant to search the knowledge base but has no knowledge tools, so it will make its findings up.`,
+      lines: linesMatching(lines, KNOWLEDGE_TALK),
+      fix: { kind: 'add-tools', tools: KNOWLEDGE_PACK, label: 'Add knowledge tools' },
+    });
+  }
+  if (ASK_TALK.test(prose) && !tools.has(ASK_TOOL)) {
+    issues.push({
+      level: 'warning', code: 'needs-ask-tool',
+      text: `${label} is meant to ask the user but cannot: give it ask_user_window (a pop-up questionnaire), or use the Ask the user step.`,
+      lines: linesMatching(lines, ASK_TALK),
+      fix: { kind: 'add-tools', tools: [ASK_TOOL], label: 'Add ask_user_window' },
+    });
+  }
+  if (tools.has('ask_user_questions') || /\bask_user_questions\b/.test(prose)) {
+    issues.push({
+      level: 'warning', code: 'ask-user-questions',
+      text: 'ask_user_questions is the Code Builder\'s file-based tool; in a squad, ask_user_window asks the user in a pop-up.',
+      lines: linesMatching(lines, /\bask_user_questions\b/),
+      fix: tools.has('ask_user_questions') ? { kind: 'swap-tool', from: 'ask_user_questions', to: ASK_TOOL, label: 'Use ask_user_window' } : undefined,
+    });
+  }
+  const known = toolPattern([...toolNames].filter(name => !tools.has(name) && name !== 'ask_user_questions'));
+  const missing = known ? mentions(lines, known) : { names: [] };
+  const missingTools = missing.names.filter(name => name !== 'call_subagent');
+  if (missingTools.length) {
+    issues.push({
+      level: 'warning', code: 'missing-tools',
+      text: `${label}'s prompt names ${listed(missingTools)}, which it does not have.`,
+      lines: missing.lines,
+      fix: { kind: 'add-tools', tools: missingTools, label: missingTools.length === 1 ? `Add ${missingTools[0]}` : 'Add them' },
+    });
+  }
+  const reports = linesMatching(lines, REPORT_TALK);
+  if (reports.length) {
+    issues.push({
+      level: 'warning', code: 'report-success',
+      text: 'Steps that verify, confirm or "report success" make small models reply with a fake report_success call instead of the result. Say what the reply must contain instead.',
+      lines: reports,
+    });
+  }
+  // Lines that say Novous saves the reply (the template's own line) are not the agent saving it.
+  const novousSaves = new Set(linesMatching(lines, /^\s*Return your result as your reply|\bNovous saves\b/i));
+  const saves = linesMatching(lines, SAVE_TALK).filter(number => !reports.includes(number) && !novousSaves.has(number));
+  if (saves.length) {
+    issues.push({
+      level: 'info', code: 'saves-result',
+      text: 'Novous already saves the reply for the Lead. Saving the result to the scratchpad as well is a step the model can get wrong; keep write_squad_scratchpad for extra notes.',
+      lines: saves,
+    });
+  }
+  if (tools.has('search_knowledge_branch') && !/\bsearch|knowledge\b/i.test(lines.map(line => line.text).join('\n'))) {
+    issues.push({
+      level: 'info', code: 'unused-search',
+      text: `${label} has search_knowledge_branch but its prompt never says when to search. Add a step such as "Search the knowledge base for …".`,
+    });
+  }
+  if (!tools.size && /\b(use|call)s?\b[^.]*\btools?\b/i.test(prose)) {
+    issues.push({ level: 'info', code: 'no-tools', text: `${label} has no tools, but its prompt talks about using tools.` });
+  }
+  return issues;
+}
+
+/** The issues of one agent (the Lead or a sub-agent). `toolNames`: the registered tool names. */
+export function agentReadiness(draft, agentId, { toolNames = [] } = {}) {
+  if (!draft) return [];
+  const names = new Set(toolNames);
+  const isLead = draft.lead?.agent_id === agentId;
+  const agent = isLead ? draft.lead : draft.members.find(member => member.agent_id === agentId);
+  if (!agent || agent.programmatic || NOVOUS_STEPS[agentId]) return [];
+  const issues = isLead ? leadIssues(draft, agent, names) : memberIssues(agent, names);
+  return issues.map(issue => ({ agentId, ...issue, ...(issue.fix ? {} : { fix: undefined }) }));
+}
+
+/** Every agent's issues, the Lead first. */
+export function squadReadiness(draft, options = {}) {
+  if (!draft) return [];
+  const ids = [draft.lead?.agent_id, ...draft.members.map(member => member.agent_id)].filter(Boolean);
+  return ids.flatMap(id => agentReadiness(draft, id, options));
+}
+
+/** The agent's tools after a fix (add-tools, remove-tools, swap-tool); null for other fixes. */
+export function toolsAfterFix(tools, fix) {
+  const current = [...(tools || [])];
+  if (fix?.kind === 'add-tools') return [...new Set([...current, ...fix.tools])].filter(tool => tool !== 'call_subagent');
+  if (fix?.kind === 'remove-tools') return [];
+  if (fix?.kind === 'swap-tool') return [...new Set(current.map(tool => (tool === fix.from ? fix.to : tool)))];
+  return null;
+}
+
+````
 
 ### frontend/static/js/squads/run_client.js
 
@@ -36409,13 +37091,16 @@ import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
 import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
+import { applyToolsSection, toolsSectionText } from '../squad_starter/squad_starter_model.js';
+import { squadReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
 import { createAgentScratchpad } from '../agent_scratchpad.js';
 import { buildTestPanel } from '../test_panel.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
-  autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored, edgeShape, executionOrder,
-  fillTemplate, insertIntoEdge, isConnected, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
+  NOVOUS_STEPS, addNovousStep, autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
+  edgeShape, executionOrder, fillTemplate, idLockReason, idTaken, insertIntoEdge, isConnected, layoutOrder, nearestEdge,
+  pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
   storedDraftData, takeOut,
 } from '../squads/pipeline_model.js';
@@ -36464,6 +37149,7 @@ export function renderWorkspaceView(container, payload = null) {
     folders: [], selectedId: null, detail: null, draft: null, dirty: false, selection: null,
     connectMode: false, connectFrom: null, drag: null, link: null, orderDrag: null, suppressClick: false,
     tools: [], models: [], defaultModel: DEFAULT_MODEL_LABEL, defaults: null, busy: false,
+    knowledgeBases: [],  // the RAG branches (GET /api/rag/bases), for the squad's Knowledge branch
     starterOnClick: readStarterOnClick(),
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
   };
@@ -36510,6 +37196,11 @@ export function renderWorkspaceView(container, payload = null) {
             <span class="small text-muted" data-role="draft-note" aria-live="polite"></span>
             <span class="sf-spacer"></span>
             <button class="btn btn-sm" type="button" data-act="add-member" title="Add a sub-agent to the squad">+ Sub-agent</button>
+            <select class="form-select sf-novous-step" data-role="novous-step" aria-label="Add a Novous step"
+                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, or search the knowledge base">
+              <option value="">+ Novous step…</option>
+              ${Object.entries(NOVOUS_STEPS).map(([id, step]) => `<option value="${id}">${esc(step.name)}</option>`).join('')}
+            </select>
             <button class="btn btn-sm" type="button" data-act="connect" aria-pressed="false"
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
             <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
@@ -36548,18 +37239,34 @@ export function renderWorkspaceView(container, payload = null) {
     try { localStorage.setItem(STARTER_ON_CLICK_KEY, state.starterOnClick ? '1' : '0'); } catch { /* storage unavailable */ }
     say(state.starterOnClick ? 'Clicking an agent opens it in the Squad Prompt Starter.' : 'Clicking an agent only selects it.');
   });
+  // "+ Novous step": a step Novous runs itself (Ask the user, Knowledge search), added unconnected.
+  $('novous-step').addEventListener('change', event => {
+    const id = event.target.value;
+    event.target.value = '';
+    if (id && state.draft && editable()) addNovousStepNow(id);
+  });
+  $('checks').addEventListener('click', event => {
+    const button = event.target.closest('[data-fix]');
+    if (!button) return;
+    try { applyReadinessFix(JSON.parse(button.dataset.fix)); } catch { /* an unreadable fix */ }
+  });
 
   function say(message, kind = '') {
     statusLine.textContent = message;
     statusLine.className = `small sf-status${kind ? ` text-${kind}` : ''}`;
   }
 
-  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad.
+  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad, plus
+  // the squad scratchpad's Entries and Context window views, on the open squad's newest run.
   const scratchpad = createAgentScratchpad({ host: container, notify: say });
+  const openRunScratchpad = view => openSquadScratchpad('', { view, squadId: state.draft?.id || '' })
+    .catch(error => say(`The squad scratchpad could not be opened: ${error.message}`, 'danger'));
   buildTestPanel($('scratchpad'), {
     viewScratchpad: scratchpad.open,
     saveScratchpad: scratchpad.save,
     clearScratchpad: scratchpad.clear,
+    squadEntries: () => openRunScratchpad('entries'),
+    squadContext: () => openRunScratchpad('context'),
   }, { groups: ['Scratchpad'] });
 
   // --- Resizable panels: drag the bars between the squad list, the canvas and the inspector ---------
@@ -36906,9 +37613,9 @@ export function renderWorkspaceView(container, payload = null) {
       ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
       ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
       ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
-        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${member.exists ? '' : ' · new'}`,
+        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${newOrRenamed(member)}`,
         member.programmatic ? 'programmatic' : 'member', { step: steps.get(member.agent_id) || 0, port: canEdit })).join('')}
-      ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${lead.exists ? '' : ' · new'}`, 'lead') : addLeadSvg()}
+      ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${newOrRenamed(lead)}`, 'lead') : addLeadSvg()}
       ${canEdit && selectedAgent ? deleteHandleSvg(selectedAgent) : ''}
       <path class="sf-link-preview" data-role="link-preview" d=""></path>`;
   }
@@ -37204,6 +37911,11 @@ export function renderWorkspaceView(container, payload = null) {
     for (const act of ['add-member', 'connect', 'delete-selected', 'layout']) {
       container.querySelector(`[data-act="${act}"]`).disabled = !canEdit;
     }
+    const novous = $('novous-step');
+    novous.disabled = !canEdit;
+    for (const option of novous.options) {
+      if (option.value) option.disabled = Boolean(draft && allIds(draft).includes(option.value));
+    }
     container.querySelector('[data-act="save"]').disabled = !canEdit || !state.dirty;
     container.querySelector('[data-act="squad-starter"]').disabled = !canEdit;
     container.querySelector('[data-act="test-run"]').disabled = !draft || state.busy || draft.readOnly
@@ -37241,9 +37953,44 @@ export function renderWorkspaceView(container, payload = null) {
     const box = $('checks');
     if (!state.draft || state.draft.readOnly) { box.innerHTML = ''; return; }
     const { errors, warnings } = checkDraft(state.draft);
+    // Readiness: what would stop an agent using its tools (never blocks saving).
+    const ready = squadReadiness(state.draft, { toolNames: state.tools.map(tool => tool.name) });
+    const who = id => esc(agentById(id)?.agent.name || id);
     box.innerHTML = errors.map(text => `<p class="sf-check is-error">${esc(text)}</p>`).join('')
       + warnings.map(text => `<p class="sf-check is-warning">${esc(text)}</p>`).join('')
+      + ready.map(issue => `<p class="sf-check is-${issue.level === 'warning' ? 'warning' : 'info'}">${who(issue.agentId)}: ${esc(issue.text)}${issue.fix
+        ? ` <button class="btn btn-sm sf-fix" type="button" data-fix="${esc(JSON.stringify({ agent: issue.agentId, ...issue.fix }))}">${esc(issue.fix.label)}</button>`
+        : ''}</p>`).join('')
       || '<p class="sf-check is-ok">The squad is ready to save.</p>';
+  }
+
+  /** A readiness fix from the checks or the Squad Prompt Starter: add or swap tools, or add a Novous step. */
+  function applyReadinessFix(fix) {
+    if (!state.draft || !editable() || !fix) return;
+    if (fix.kind === 'add-step') { addNovousStepNow(fix.id); return; }
+    const found = agentById(fix.agent);
+    const tools = found ? toolsAfterFix(found.agent.tools, fix) : null;
+    if (!tools) return;
+    applyAgentFields(found.agent, found.isLead, { tools });
+    pushMetaToStarter(found.agent);
+    syncToolsSection(found.agent);
+    say(`${found.agent.name || found.agent.agent_id}: ${fix.label}.`, 'success');
+  }
+
+  function addNovousStepNow(id) {
+    try {
+      const step = addNovousStep(state.draft, id);
+      state.selection = { type: 'node', id: step.agent_id };
+      syncAgentList();
+      renderCanvas();
+      renderInspector();
+      renderToolbar();
+      markDirty();
+      say(`Added the ${step.name} step. Connect it into the pipeline where it should run.`);
+      squadStarter?.refresh();
+    } catch (error) {
+      say(error.message, 'warning');
+    }
   }
 
   function renderAll() {
@@ -37279,6 +38026,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Description <input class="form-input" data-squad-field="description" maxlength="500" value="${esc(draft.description)}"></label>
       <label class="small">Objective <textarea class="form-input" data-squad-field="objective" rows="3" maxlength="2000"
         placeholder="What the squad as a whole must accomplish">${esc(draft.objective)}</textarea></label>
+      ${knowledgeField(draft)}
       <h4>Run limits</h4>
       <p class="small text-muted">Leave blank for the default.</p>
       <div class="sf-grid">
@@ -37288,6 +38036,21 @@ export function renderWorkspaceView(container, payload = null) {
         ${numberField('Run timeout (s)', 'run_timeout_s', limit('run_timeout_s'), LIMIT_RANGES.run_timeout_s, 'default 1800', 'data-limit')}
       </div>
       <p class="small text-muted">Select the Lead or a sub-agent on the canvas to edit it.</p>`;
+  }
+
+  /** The knowledge branch the squad's members (and its Knowledge search step) use when they name none. */
+  function knowledgeField(draft) {
+    const bases = state.knowledgeBases.filter(base => base.active !== false);
+    const selected = bases.find(base => base.selected);
+    const known = !draft.knowledgeBranch || bases.some(base => String(base.id) === draft.knowledgeBranch);
+    const options = [`<option value="">The branch selected in Knowledge${selected ? ` (${esc(selected.name)})` : ''}</option>`,
+      ...bases.map(base => `<option value="${esc(base.id)}"${String(base.id) === draft.knowledgeBranch ? ' selected' : ''}>${esc(base.name)}
+        (${Number(base.documents || 0)} documents)</option>`),
+      ...(known ? [] : [`<option value="${esc(draft.knowledgeBranch)}" selected>Missing branch ${esc(draft.knowledgeBranch)}</option>`])];
+    return `<label class="small">Knowledge branch
+        <select class="form-select" data-squad-field="knowledgeBranch">${options.join('')}</select></label>
+      <p class="small text-muted sf-field-hint">What the members with knowledge tools, and the Knowledge search step, search
+        when they name no branch. They are told the branches at the start of each task.</p>`;
   }
 
   function toolsField(agent) {
@@ -37305,10 +38068,81 @@ export function renderWorkspaceView(container, payload = null) {
     </details>`;
   }
 
+  /**
+   * Show the "## Available Tools" section a save writes, as soon as the tools change in the inspector
+   * (the Squad Prompt Starter does the same for its own tool picker). A prompt still empty is left for
+   * its template, and a prompt open in the pop-out Prompt Starter is that window's to change.
+   */
+  const toolsSections = new Map();
+  const toolsTickets = new Map();
+  async function syncToolsSection(agent) {
+    if (!String(agent.prompt || '').trim() || inStarter(agent)) return;
+    const tools = agent.tools.filter(tool => tool !== 'call_subagent');
+    const key = tools.join(',');
+    const ticket = (toolsTickets.get(agent) || 0) + 1;
+    toolsTickets.set(agent, ticket);
+    let section = toolsSections.get(key);
+    if (section === undefined) {
+      try {
+        section = await Api.getToolsSection(tools);
+      } catch (error) {
+        say(`The tools section could not be updated: ${error.message}`, 'warning');
+        return;
+      }
+      toolsSections.set(key, section);
+    }
+    if (disposed || toolsTickets.get(agent) !== ticket || agentById(agent.agent_id)?.agent !== agent) return;
+    if (toolsSectionText(agent.prompt) === section.trim()) return;
+    agent.prompt = applyToolsSection(agent.prompt, section);
+    const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
+    const area = showing ? inspector.querySelector('[data-agent-field="prompt"]') : null;
+    if (area) area.value = agent.prompt;
+    markDirty();
+  }
+
+  /** The canvas tag for an agent that is not saved yet, or whose id changes when the squad is saved. */
+  function newOrRenamed(agent) {
+    if (!agent.exists) return ' · new';
+    return agent.renamedFrom ? ' · renamed' : '';
+  }
+
+  /** The agent's file name: a renamed agent's file keeps its old id until the save. */
+  function agentFile(agent, isLead) {
+    return `${agent.renamedFrom || agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+  }
+
+  /**
+   * Change an agent's id in the draft. A saved agent's file is renamed when the squad is saved.
+   * Returns '' when done, else why not (the inspector and the Squad Prompt Starter both use this).
+   */
+  function changeAgentId(oldId, value) {
+    const found = editable() ? agentById(oldId) : null;
+    if (!found) return 'That agent is not in the squad any more.';
+    const { agent, isLead } = found;
+    const id = String(value || '').trim();
+    if (id === agent.agent_id) return '';
+    const locked = idLockReason(state.draft, agent);
+    if (locked) return locked;
+    if (!ID_PATTERN.test(id) || id === START || id === FINISH) return 'Ids use lowercase letters, digits, "-" or "_" (up to 64).';
+    if (idTaken(state.draft, id, agent)) return `The id "${id}" is already used in this squad (or by a file it still has until the save).`;
+    if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = id;
+    squadStarter?.renameAgent(agent.agent_id, id);
+    renameAgent(state.draft, agent.agent_id, id);
+    if (state.selection?.type === 'node' && state.selection.id === oldId) state.selection = { type: 'node', id };
+    if (!isLead) syncAgentList();
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say(agent.renamedFrom
+      ? `Renamed to "${id}". When you save, ${agentFile(agent, isLead)} becomes ${id}.${isLead ? 'md' : 'yaml'}.`
+      : `The id is "${id}".`);
+    return '';
+  }
+
   /** What deleting an agent does to its file, in the words of the confirmation. */
   function deleteNote(agent, isLead) {
     if (agent.programmatic || !agent.exists) return '';
-    const file = `${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    const file = agentFile(agent, isLead);
     return agent.inFolder && !state.draft.builtin
       ? `When you save, ${file} moves to library/.trash.`
       : 'Its file is kept: it is not stored in this squad folder, or the squad is built in.';
@@ -37334,11 +38168,25 @@ export function renderWorkspaceView(container, payload = null) {
 
   function agentForm(agent, isLead) {
     if (agent.programmatic) {
-      return `${inspectorHead(agent.agent_id, agent, false)}
-        <p class="small text-muted">A programmatic step: Novous runs it itself, so it has no prompt or tools.</p>
+      const step = NOVOUS_STEPS[agent.agent_id];
+      const how = {
+        questionnaire: 'The Lead writes the questions in its task to this step, one per line. You answer them in a pop-up '
+          + '(it waits up to 5 minutes) and the next step gets your answers. Put it early in the pipeline.',
+        'rag-retriever': 'The Lead’s task text is the search query. It searches the squad’s knowledge branch (in the squad '
+          + 'settings), else the branch selected in Knowledge, and passes the matching passages to the next step.',
+      }[agent.agent_id];
+      return `${inspectorHead(step ? step.name : agent.agent_id, agent, false)}
+        <p class="small text-muted">${step ? esc(step.role) : 'A programmatic step: Novous runs it itself, so it has no prompt or tools.'}</p>
+        ${how ? `<p class="small sf-field-hint">${esc(how)}</p>` : ''}
         ${stepField(agent)}`;
     }
-    const where = `library/squads/${state.draft.id}/${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    const where = `library/squads/${state.draft.id}/${agentFile(agent, isLead)}`;
+    const locked = idLockReason(state.draft, agent);
+    const renameNote = agent.renamedFrom
+      ? `<p class="small text-muted sf-id-note">Renamed from <code>${esc(agent.renamedFrom)}</code>: when you save, its file becomes
+          <code>${esc(agent.agent_id)}.${isLead ? 'md' : 'yaml'}</code>, keeping every setting, and the old file moves to library/.trash.
+          Type <code>${esc(agent.renamedFrom)}</code> again to undo.</p>`
+      : '';
     const models = [`<option value="">Default (${esc(state.defaultModel)})</option>`]
       .concat(state.models.map(model => `<option value="${esc(model)}"${model === agent.model ? ' selected' : ''}>${esc(model)}</option>`));
     if (agent.model && !state.models.includes(agent.model)) {
@@ -37350,7 +38198,8 @@ export function renderWorkspaceView(container, payload = null) {
       ${isLead ? '' : stepField(agent)}
       <label class="small">Name <input class="form-input" data-agent-field="name" data-agent="${tag}" maxlength="100" value="${esc(agent.name)}"></label>
       <label class="small">ID <input class="form-input" data-agent-field="agent_id" data-agent="${tag}" maxlength="64" value="${esc(agent.agent_id)}"
-        ${agent.exists ? 'readonly title="Saved agents keep their id"' : ''}></label>
+        ${locked ? `readonly title="${esc(locked)}"` : 'title="Lowercase letters, digits, - or _. A saved agent’s file is renamed when you save."'}></label>
+      ${renameNote}
       <label class="small">Description <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
         value="${esc(agent.description)}" placeholder="${isLead ? 'Coordinates the squad' : 'One line: what this agent does'}"></label>
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
@@ -37481,22 +38330,13 @@ export function renderWorkspaceView(container, payload = null) {
       inspector.querySelector('.sf-tools-count').textContent = `Tools (${agent.tools.length})`;
       renderCanvas();
       markDirty();
-    } else if (target.dataset.agentField === 'agent_id' && !agent.exists) {
-      const value = target.value.trim();
-      const taken = value !== agent.agent_id && allIds(state.draft).includes(value);
-      if (!ID_PATTERN.test(value) || taken || value === START || value === FINISH) {
-        say(taken ? `The id "${value}" is already used in this squad.` : 'Ids use lowercase letters, digits, "-" or "_".', 'warning');
+      syncToolsSection(agent);
+    } else if (target.dataset.agentField === 'agent_id' && !idLockReason(state.draft, agent)) {
+      const problem = changeAgentId(agent.agent_id, target.value);
+      if (problem) {
+        say(problem, 'warning');
         target.value = agent.agent_id;
-        return;
       }
-      if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = value;
-      squadStarter?.renameAgent(agent.agent_id, value);
-      renameAgent(state.draft, agent.agent_id, value);
-      state.selection = { type: 'node', id: value };
-      if (!isLead) syncAgentList();
-      renderCanvas();
-      renderInspector();
-      markDirty();
     }
   });
 
@@ -37700,6 +38540,8 @@ export function renderWorkspaceView(container, payload = null) {
         markDirty();
       },
       onSave: saveFromStarter,
+      onRenameAgent: (oldId, newId) => changeAgentId(oldId, newId),
+      onAddNovousStep: id => addNovousStepNow(id),
       onNewTool: id => openToolWizard(id),
       templatePrompt: async id => {
         const found = agentById(id);
@@ -38022,6 +38864,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.models = (data.models || []).filter(model => !/embed/i.test(model));
       state.defaultModel = data.default || DEFAULT_MODEL_LABEL;
     }).catch(() => {}),
+    Api.getRagBases().then(data => { state.knowledgeBases = data.bases || []; }).catch(() => {}),
   ]).then(() => {
     if (disposed) return;
     if (payload?.create) { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }
@@ -41002,6 +41845,15 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
       in both directions.
     - Name, description and tools are the agent's fields, as in the inspector. Renaming also updates
       the prompt's `# Title`.
+    - **Tools in the prompt:** choosing tools there, or in the inspector, updates the prompt's
+      `## Available Tools` section at once.
+      - The text comes from `GET /api/squad-development/tools-section?names=...`, which renders it
+        with `agent_library._render_tools_section`. That is what `set_agent_tools` writes on save, so
+        saving leaves it as it is.
+      - Like the save, it replaces a `## Tools` or `## Available Tools` section, or is added at the end.
+      - It is not a build step, Tidy format leaves it alone, and it never goes into the Lead's requests.
+    - **Agent ID** changes the agent's id, the same way as the inspector (see the save's renames
+      below).
     - **Draft with AI** writes Role, Responsibilities or the description with the model chosen in
       the header. The text is shown for review before **Use this**.
   - **Build** writes the prompt's remaining `## ` sections one at a time, in document order, like the
@@ -41100,12 +41952,19 @@ moves its root from `workspace/squads` to `library/squads`.
    - names and descriptions cannot contain double quotes, backslashes or line breaks, because
      Markdown frontmatter is read by a line parser that does not unescape;
    - the pipeline must follow the rules;
-   - `code-squad` cannot be redefined.
+   - `code-squad` cannot be redefined;
+   - **a rename (`renamed_from`)** needs a file with the old id in this squad's folder. The old id must
+     not be another agent in the save or renamed twice, and no other squad may use it. Built-in
+     squads keep their ids.
 2. Create new agent files and update existing ones:
    - name, description and model are updated;
    - the prompt is replaced only when one is sent;
    - tools go through `agent_library.set_agent_tools`, which also regenerates the
-     "Available Tools" section.
+     "Available Tools" section;
+   - **a renamed agent's file** is copied to the new id with every setting it has, and its `id` is
+     updated. The old id is no longer in the definition, so step 5 moves the old file to the trash.
+     The builder records a saved agent's original id as `renamedFrom` until the save. Typing that id
+     back undoes the rename.
 
    Each file is read back the way a run loads it, and then the registry catalog check runs.
 3. **Write `squad.json` last.** Its `pattern: "lead"` is what makes the squad appear in squad lists,
@@ -41288,6 +42147,25 @@ field of `RUN_STARTED` also accepts `lead`.
      [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs) and
      [../tests/test_output_formats.mjs](../tests/test_output_formats.mjs). Run them with
      `node --test tests/<file>.mjs`.
+
+## Tool reliability (added after the Planner run)
+
+- **Novous steps:** in a Lead squad, `questionnaire` (Ask the user) and `rag-retriever` (Knowledge search) need
+  no agent file (`LEAD_NOVOUS_STEPS`).
+  - Ask the user reads the questions from the Lead's task (`LeadPattern.parse_questions`), shows
+    `ask_user_window`, and returns Q/A text.
+  - Knowledge search uses the task text as the query and returns readable passages.
+- **Knowledge:** members with knowledge tools get a *Knowledge you can search* section (`knowledge_section`):
+  the branches, and which one an empty branch id uses. `squad.json` `knowledge_branch` sets the squad's
+  default (`rag.default_branch`).
+- **Run engine:**
+  - a squad member's reply that is only a call to a missing tool gets one correction
+    (`Agent.correct_fake_calls`);
+  - notes a member writes during its task are appended to its result (`_task_notes`);
+  - `remind_every_turn` / `tool_reminder` apply in squad runs.
+- **Builder:** readiness checks (`squads/readiness_model.js`) in the checks list and the Squad Starter
+  Setup; tool-aware Build rules; the Lead's Build gets the pipeline order.
+- See [../app_documentation/AGENT_TOOLS_GUIDE.md](../app_documentation/AGENT_TOOLS_GUIDE.md).
 
 ````
 
@@ -42572,6 +43450,8 @@ class SquadRegistry:
             "max_parallel": 1,
             "pipeline": normalize_pipeline(pipeline) if isinstance(pipeline, dict) else None,
             "definition": "folder",
+            # The squad's own knowledge branch: its members search it when they name none.
+            "knowledge_branch": str(data.get("knowledge_branch") or ""),
         }
 
     def _read_definitions(self) -> dict[str, dict[str, Any]]:
@@ -42778,6 +43658,7 @@ class SquadRegistry:
         unknown = [
             agent_id for agent_id in subagents
             if agent_id not in subagent_ids and agent_id not in PROGRAMMATIC_SQUAD_STEPS
+            and agent_id not in LEAD_NOVOUS_STEPS  # steps Novous runs itself need no agent file
         ]
         if unknown:
             raise ValueError(
@@ -43289,6 +44170,8 @@ class SubAgentRunner:
                 "purpose": profile.purpose,
                 "boundaries": profile.boundaries,
                 "max_tool_rounds": profile.extras.get("max_tool_rounds"),
+                "remind_every_turn": profile.extras.get("remind_every_turn", False),
+                "tool_reminder": profile.extras.get("tool_reminder", ""),
             }
             return meta, profile.system_prompt
 
@@ -43329,7 +44212,12 @@ class SubAgentRunner:
             boundaries=str(meta.get("boundaries") or ""),
             model=str(meta.get("model") or ""),
             tools=[str(tool) for tool in tools],
-            extras={"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {},
+            extras={
+                **({"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {}),
+                # The agent's reminder, appended to its message every turn (see run_agent_turn).
+                **({"remind_every_turn": True, "tool_reminder": str(meta.get("tool_reminder") or "").strip()}
+                   if meta.get("remind_every_turn") and str(meta.get("tool_reminder") or "").strip() else {}),
+            },
         )
 
     def run_agent_turn_stream(
@@ -43505,6 +44393,11 @@ class SubAgentRunner:
             else:
                 agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
             agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
+            # A squad member's reply is its result: a fake call such as report_success gets one correction.
+            agent_instance.correct_fake_calls = bool(squad_run)
+            reminder = profile.extras.get("tool_reminder") if profile.extras.get("remind_every_turn") else ""
+            if reminder:
+                prompt_input = f"{prompt_input}\n\n[Reminder] {reminder}"
             try:
                 reply = str(agent_instance.think(prompt_input))
             except AgentTurnStopped:
@@ -43548,6 +44441,7 @@ class RagRetriever:
                 raise ValueError("A retrieval query is required.")
             branch_id = str(
                 parameters.get("knowledge_branch_id")
+                or rag.default_branch_id()  # a squad's own knowledge branch, during its run
                 or rag.selected_source_id()
             )
             top_k = int(parameters.get("top_k", 5))
@@ -43992,9 +44886,21 @@ LEAD_NODE_DEFAULTS = {"max_calls": 3, "timeout_s": 300}
 LEAD_CAPS = {
     "objective": 2000, "latest": 3000, "earlier_each": 400, "earlier_total": 4000, "notes": 1500,
     "assessment": 600, "task": 2000, "expected_output": 1000, "note": 500,
-    "final_each": 3000, "final_total": 12000,
+    "final_each": 3000, "final_total": 12000, "task_notes": 4000,
 }
 LEAD_DECISION_FIELDS = ("assessment", "action", "agent", "task", "expected_output", "outcome", "note")
+# Steps Novous runs itself in a Lead squad: no prompt and no tools; the Lead delegates to them like
+# agents. The text is the role the Lead sees for them.
+LEAD_NOVOUS_STEPS = {
+    "questionnaire": "Novous step: asks the user the questions you write in the task (one per line) "
+                     "in a pop-up and returns their answers",
+    RAG_RETRIEVER_ID: "Novous step: searches the knowledge base with your task text as the query and "
+                      "returns the matching passages",
+}
+# Tools that read the knowledge base; a member with any of them is told which branches exist.
+KNOWLEDGE_TOOLS = ("search_knowledge_branch", "list_knowledge_branch_documents",
+                   "read_knowledge_branch_document", "get_knowledge_catalog")
+LEAD_MAX_QUESTIONS = 8
 LEAD_DECISION_PROTOCOL = """## Decision protocol (added by Novous)
 Each turn Novous gives you the squad's current state. Reply with one JSON object only.
 1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
@@ -44059,6 +44965,8 @@ class _LeadState:
         self.deadline = self.started + float(self.limits["run_timeout_s"])
         self.final_failed = False  # consolidation did not produce the Lead's answer
         self.previous_sections: dict[str, str] = {}
+        self.knowledge_branch = str(squad.get("knowledge_branch") or "")
+        self.knowledge_text: str | None = None  # the branches, listed once per run (knowledge_section)
 
         meta, body = subagent_runner.load_agent(self.lead)
         profile = subagent_runner._build_profile(self.lead, meta, body)
@@ -44070,6 +44978,9 @@ class _LeadState:
         self.member_prompts: dict[str, str] = {}
         self.member_models: dict[str, str] = {}
         for agent in self.members:
+            if agent in LEAD_NOVOUS_STEPS:
+                self.roles[agent], self.tools[agent] = LEAD_NOVOUS_STEPS[agent], []
+                continue
             if agent in PROGRAMMATIC_SQUAD_STEPS:
                 self.roles[agent], self.tools[agent] = "programmatic step run by Novous", []
                 continue
@@ -44501,10 +45412,11 @@ class LeadPattern(BasePattern):
             "started_at": _now(), "ended_at": "", "result_entry_id": "", "error": "",
         }
         state.tasks.append(task)
-        squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
-                              f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
+        task_entry = squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
+                                           f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
         self._task_event(state, task)
         output, error = self._run_task(state, task, previous)
+        notes = self._task_notes(run.trace_id, agent, int(task_entry.get("seq") or 0), output or "")
         task["ended_at"] = _now()
         if error is None:
             task["status"], text = "done", output
@@ -44518,6 +45430,9 @@ class LeadPattern(BasePattern):
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
+        if notes:
+            # What the member put in notes is part of its work: the Lead and the final answer see it too.
+            text = f"{text}\n\nNotes saved during this task:\n{notes}"
         state.results[task["id"]] = text
         entry = squad_scratchpad.post(run.trace_id, agent, "result", f"{task['id']} result ({task['status']})", text)
         task["result_entry_id"] = entry["id"]
@@ -44528,6 +45443,10 @@ class LeadPattern(BasePattern):
     def _run_task(self, state: _LeadState, task: dict[str, Any],
                   previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
         run, agent = state.run, task["agent"]
+        if agent == "questionnaire":
+            return self._ask_user(state, task, previous)
+        if agent == RAG_RETRIEVER_ID:
+            return self._search_knowledge(state, task)
         handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
         if handler:
             error = getattr(SequentialPattern, handler)(run)
@@ -44549,17 +45468,128 @@ class LeadPattern(BasePattern):
                                 int(info["estimated_tokens"]), int(info["num_ctx"]))
 
         try:
-            output = subagent_runner.run_agent_turn(
-                agent, prompt, run.request.parameters, trace_id=trace_id,
-                should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
-                deadline=min(time.monotonic() + timeout_s, state.deadline),
-                on_round=report,
-            )
+            with rag.default_branch(state.knowledge_branch):  # the squad's branch, when it has one
+                output = subagent_runner.run_agent_turn(
+                    agent, prompt, run.request.parameters, trace_id=trace_id,
+                    should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
+                    deadline=min(time.monotonic() + timeout_s, state.deadline),
+                    on_round=report,
+                )
         except Exception as exc:
             return None, exc
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
         return str(output), None
+
+    # --- Novous steps: asking the user and searching the knowledge base -------------------
+
+    @staticmethod
+    def parse_questions(text: str) -> dict[str, str]:
+        """Questions from a task or a result: a JSON object or list of questions, else the lines (and
+        sentences) that end with "?" or start with "Question:", without list markers. At most
+        LEAD_MAX_QUESTIONS, keyed q1, q2, ..."""
+        raw = str(text or "").strip()
+        found: list[str] = []
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            data = data.get("questions", data)
+        if isinstance(data, dict):
+            found = [str(value) for value in data.values() if isinstance(value, str)]
+        elif isinstance(data, list):
+            found = [str(value) for value in data if isinstance(value, str)]
+        else:
+            for line in raw.splitlines():
+                labelled = re.match(r"^\s*(?:[-*+]|\d+[.)])?\s*question\s*\d*\s*:\s*(\S.*)$", line, re.IGNORECASE)
+                line = re.sub(r"^\s*(?:[-*+]|\d+[.)]|q\d+[:.)]|question\s*\d*\s*:)\s*", "", line, flags=re.IGNORECASE).strip()
+                if not line:
+                    continue
+                if "?" in line:
+                    found.extend(part.strip() + "?" for part in re.split(r"\?", line)[:-1] if part.strip())
+                elif labelled:
+                    found.append(labelled.group(1).strip())
+        clean = []
+        for question in found:
+            question = " ".join(question.split())[:300]
+            if question and question not in clean:
+                clean.append(question)
+        return {f"q{index + 1}": question for index, question in enumerate(clean[:LEAD_MAX_QUESTIONS])}
+
+    @staticmethod
+    def questionnaire_window(questions_json: str) -> str:
+        """The pop-up questionnaire on the user's PC (ask_user_window), imported when first needed."""
+        from tools.promoted_tools import ask_user_window
+
+        return ask_user_window(questions_json)
+
+    def _ask_user(self, state: _LeadState, task: dict[str, Any],
+                  previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
+        """Ask the user the questions in the Lead's task (else in the previous result) in the
+        questionnaire pop-up and hand back the questions with their answers."""
+        questions = self.parse_questions(task["task"])
+        if not questions and previous:
+            questions = self.parse_questions(state.results.get(previous["id"], ""))
+        if not questions:
+            return None, RuntimeError("There are no questions to ask: write them in the task, one per line, "
+                                      "each ending with a question mark.")
+        try:
+            data = json.loads(self.questionnaire_window(json.dumps(questions, ensure_ascii=False)))
+        except Exception as exc:
+            return None, RuntimeError(f"The questionnaire could not be shown: {exc}")
+        if not isinstance(data, dict) or data.get("status") != "success":
+            message = data.get("message") if isinstance(data, dict) else ""
+            return None, RuntimeError(f"The user did not answer the questionnaire{f': {message}' if message else ''}.")
+        answers = data.get("answers") or {}
+        lines = [f"Q: {question}\nA: {str(answers.get(key) or '').strip() or '(no answer)'}"
+                 for key, question in questions.items()]
+        return "The user answered these questions:\n\n" + "\n\n".join(lines), None
+
+    @staticmethod
+    def passages_text(raw: str) -> tuple[str | None, Exception | None]:
+        """rag-retriever's JSON as readable passages for the Lead and the next step."""
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return str(raw), None
+        payload = data.get("payload") or {}
+        if data.get("status") == "error":
+            return None, RuntimeError(f"The knowledge search failed: {payload.get('error') or 'unknown error'}")
+        branch = payload.get("knowledge_branch_name") or payload.get("knowledge_branch_id") or "the knowledge base"
+        query = payload.get("query") or ""
+        results = payload.get("results") or []
+        if not results:
+            return f'No passages in "{branch}" matched "{query}".', None
+        lines = [f'Found {len(results)} passage{"s" if len(results) != 1 else ""} in "{branch}" for "{query}":']
+        for index, item in enumerate(results, 1):
+            text = " ".join(str(item.get("content") or item.get("text") or "").split())
+            lines.append(f"{index}. {item.get('path') or 'unknown document'} (score {float(item.get('score') or 0):.2f})\n"
+                         f"   {_lead_cap(text, 800)}")
+        return "\n".join(lines), None
+
+    def _search_knowledge(self, state: _LeadState, task: dict[str, Any]) -> tuple[str | None, Exception | None]:
+        """Search the squad's (or the selected) knowledge branch with the Lead's task text."""
+        query = " ".join(str(task["task"] or "").split())[:500]
+        if not query:
+            return None, RuntimeError("The knowledge search needs a query: write it in the task.")
+        with rag.default_branch(state.knowledge_branch):
+            raw = rag_retriever.run(query, dict(state.run.request.parameters or {}))
+        return self.passages_text(raw)
+
+    @staticmethod
+    def _task_notes(run_id: str, agent: str, since_seq: int, reply: str) -> str:
+        """The notes a member wrote with write_squad_scratchpad during its task, oldest first, apart
+        from any whose text its reply already holds; '' when there are none."""
+        entries = (squad_scratchpad.get(run_id, kind="note", author=agent, after_version=since_seq) or {}).get("entries", [])
+        said = " ".join(str(reply or "").split())
+        blocks = []
+        for entry in reversed(entries):
+            content = str(entry.get("content") or "").strip()
+            if not content or " ".join(content.split())[:200] in said:
+                continue
+            blocks.append(f"### {entry.get('title') or 'Note'}\n{content}")
+        return _lead_cap("\n\n".join(blocks), LEAD_CAPS["task_notes"]) if blocks else ""
 
     @staticmethod
     def member_sections(state: _LeadState, task: dict[str, Any], previous: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -44578,8 +45608,49 @@ class LeadPattern(BasePattern):
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))
-        sections.append(("Instructions:", "Work only on this task. Reply with your result; Novous saves it for the Lead."))
+        knowledge = LeadPattern.knowledge_section(state, task)
+        if knowledge:
+            sections.append(("Knowledge you can search:", knowledge))
+        sections.append(("Instructions:", "Work only on this task. Reply with your result itself, the full content, "
+                                          "not a function call; Novous saves it for the Lead."))
         return sections
+
+    @staticmethod
+    def knowledge_section(state: _LeadState, task: dict[str, Any]) -> str:
+        """For a member with knowledge tools: the branches it can search, which one an empty
+        knowledge_branch_id uses (the squad's own, else the selected one), and to search before
+        writing. Listed once per run; empty for a member without knowledge tools."""
+        tools = set(state.tools.get(task["agent"]) or [])
+        if not tools & set(KNOWLEDGE_TOOLS) and not any(tool.startswith("ragmem_") for tool in tools):
+            return ""
+        if state.knowledge_text is None:
+            state.knowledge_text = LeadPattern.knowledge_text(state.knowledge_branch)
+        if "search_knowledge_branch" not in tools:
+            return state.knowledge_text.replace(
+                "call search_knowledge_branch with a short query about what this task needs",
+                "use your knowledge tools to find what this task needs")
+        return state.knowledge_text
+
+    @staticmethod
+    def knowledge_text(squad_branch: str = "") -> str:
+        try:
+            bases = [base for base in rag.list_knowledge_sources() if base.get("active", True)]
+        except Exception as exc:
+            return (f"The knowledge branches could not be listed ({_one_line(exc, 120)}). Search anyway: an empty "
+                    "knowledge_branch_id searches the default branch.")
+        if not bases:
+            return "No knowledge branch is set up yet, so there is nothing to search; say so in your reply."
+        chosen = next((base for base in bases if squad_branch and str(base.get("id")) == squad_branch), None)
+        chosen = chosen or next((base for base in bases if base.get("selected")), None) or bases[0]
+        lines = ["Branches (name, id, indexed documents):"]
+        for base in bases[:12]:
+            used = " - used when knowledge_branch_id is empty" if base is chosen else ""
+            lines.append(f'- "{base.get("name")}" (id {base.get("id")}, {int(base.get("documents") or 0)} documents){used}')
+        lines.append(
+            "Search before you write: call search_knowledge_branch with a short query about what this task needs "
+            f'(leave knowledge_branch_id empty to search "{chosen.get("name")}"). Use the passages you find, cite '
+            "their document path, and say plainly when nothing matched.")
+        return "\n".join(lines)
 
     NOTEPAD_MAX_ENTRIES = 12
 
@@ -45709,6 +46780,8 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -46239,6 +47312,27 @@ def _params(**values) -> dict[str, Any]:
 
 # --- the functions Novous's tools and orchestration call ------------------------------
 
+# A squad's own knowledge branch, set around its members' turns: searches and document reads
+# that name no branch use it instead of the branch selected in the Knowledge tab.
+_DEFAULT_BRANCH: ContextVar[str] = ContextVar("rag_default_branch", default="")
+
+
+@contextmanager
+def default_branch(source_id: str):
+    """Within this block, a search or document read without a branch id uses ``source_id``
+    (empty keeps the selected branch)."""
+    token = _DEFAULT_BRANCH.set(str(source_id or ""))
+    try:
+        yield
+    finally:
+        _DEFAULT_BRANCH.reset(token)
+
+
+def default_branch_id() -> str:
+    """The branch set by ``default_branch`` for this run, or '' (then the selected branch applies)."""
+    return _DEFAULT_BRANCH.get()
+
+
 def list_knowledge_sources() -> list[dict[str, Any]]:
     """Every named source with its id, folder, status and indexed document/chunk counts."""
     return _request("GET", "/api/rag/bases")["bases"]
@@ -46253,18 +47347,20 @@ def search_knowledge(
 ) -> dict[str, Any]:
     """Semantic search in one source; ``document_path`` limits it to that (absolute) file."""
     return _request("POST", "/api/rag/search", timeout=LONG_TIMEOUT, json={
-        "query": query, "top_k": top_k, "document_path": document_path or "", "base_id": source_id or "",
+        "query": query, "top_k": top_k, "document_path": document_path or "",
+        "base_id": source_id or _DEFAULT_BRANCH.get() or "",
     })
 
 
 def list_documents(source_id: str | None = None) -> list[dict[str, Any]]:
-    return _request("GET", "/api/rag/documents/list", params=_params(base_id=source_id))["documents"]
+    return _request("GET", "/api/rag/documents/list",
+                    params=_params(base_id=source_id or _DEFAULT_BRANCH.get()))["documents"]
 
 
 def read_document(path: str, source_id: str | None = None) -> dict[str, Any]:
     """Indexed metadata plus ``chunks_data`` (text and vectors) of one document."""
     return _request("GET", "/api/rag/documents/read", timeout=LONG_TIMEOUT,
-                    params=_params(path=path, base_id=source_id, include_embeddings="true"))
+                    params=_params(path=path, base_id=source_id or _DEFAULT_BRANCH.get(), include_embeddings="true"))
 
 
 def add_text(title: str, text: str, source_id: str | None = None) -> dict[str, Any]:
@@ -46572,6 +47668,14 @@ def api_clear_chat_scratchpad(session_id: str = ""):
 @router.get("/api/agent-memory/squad-scratchpads")
 def api_list_squad_scratchpads():
     return {"runs": squad_scratchpad.list_runs()}
+
+
+@router.delete("/api/agent-memory/squad-scratchpads")
+def api_clear_squad_scratchpads(squad_id: str = ""):
+    """Delete every saved scratchpad of one squad; runs still running are kept."""
+    if not squad_id.strip():
+        raise HTTPException(status_code=400, detail="squad_id is required.")
+    return squad_scratchpad.clear_squad(squad_id.strip())
 
 
 @router.get("/api/agent-memory/squad-scratchpads/{run_id}")
@@ -47161,6 +48265,18 @@ class SquadScratchpadService:
             del runs[run_id]
             self._write(runs)
         return True
+
+    def clear_squad(self, squad_id: str) -> dict[str, Any]:
+        """Delete every saved scratchpad of one squad. Runs still running are kept."""
+        with self._lock:
+            runs = self._read()
+            mine = [run_id for run_id, run in runs.items() if run.get("squad_id") == squad_id]
+            cleared = [run_id for run_id in mine if run_id not in self._active]
+            for run_id in cleared:
+                del runs[run_id]
+            if cleared:
+                self._write(runs)
+        return {"squad_id": squad_id, "cleared": len(cleared), "running": len(mine) - len(cleared)}
 
     def clear_entries(self, run_id: str, author: str = "", kind: str = "") -> int:
         """Remove entries from a run, keeping the run record. Works while the run is active."""
@@ -48208,6 +49324,19 @@ def get_agent(squad_id: str, agent_id: str) -> dict:
     return {**member, "content": path.read_text(encoding="utf-8")}
 
 
+def tools_section(names: list[str]) -> str:
+    """The '## Available Tools' section a save writes into an agent's prompt for these tools
+    (agent_library.set_agent_tools), so an editor can show it before the save. Empty for no tools."""
+    clean = [name for name in dict.fromkeys(str(name).strip() for name in names) if name and name != "call_subagent"]
+    invalid = [name for name in clean if not agent_library.TOOL_NAME_PATTERN.match(name)]
+    if invalid:
+        raise ValueError(f"Invalid tool names: {', '.join(invalid)}")
+    if not clean:
+        return ""
+    tool_catalog.load_tools()
+    return "\n".join(agent_library._render_tools_section(clean))
+
+
 def tool_instructions(tool: str) -> str:
     tool_catalog.load_tools()
     meta = tool_catalog.registry.get(tool)
@@ -48736,6 +49865,12 @@ def delete_template(name: str):
     return {"templates": invoke(prompt_starter.delete_template, name)}
 
 
+@router.get("/tools-section")
+def tools_section(names: str = ""):
+    """The '## Available Tools' section saving writes for these comma-separated tools."""
+    return {"content": invoke(agent_design.tools_section, [name for name in names.split(",") if name.strip()])}
+
+
 @router.get("/tools/{name}/instructions")
 def tool_instructions(name: str):
     return {"content": invoke(agent_design.tool_instructions, name)}
@@ -48882,7 +50017,7 @@ Communicate clearly, review findings, and consolidate the final output.
 
 ## Output Format
 [OUTPUT FORMAT]
-Return your result as your reply. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
 
 ## Boundaries
 - Work only on the task the Lead assigned in this turn.
@@ -50123,7 +51258,20 @@ from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
-from orchestration.logic_orchestration import CODE_SQUAD_ID, PROGRAMMATIC_SQUAD_STEPS, squad_registry
+from orchestration.logic_orchestration import (
+    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, squad_registry,
+)
+
+# Steps Novous runs itself (no agent file, no tools): programmatic steps and, in Lead squads,
+# the knowledge search.
+NOVOUS_STEP_IDS = frozenset(PROGRAMMATIC_SQUAD_STEPS) | frozenset(LEAD_NOVOUS_STEPS)
+# How the builder shows them (the same words as squads/pipeline_model.js NOVOUS_STEPS).
+NOVOUS_STEP_INFO = {
+    "questionnaire": ("Ask the user", "Novous step: asks the user the questions the Lead writes in its task "
+                                      "(one per line) in a pop-up and passes the answers on."),
+    "rag-retriever": ("Knowledge search", "Novous step: searches the knowledge base with the Lead’s task text "
+                                         "as the query and passes the matching passages on."),
+}
 from squads.logic_squad_folders import (
     DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
 )
@@ -50481,8 +51629,10 @@ class SquadArchitect:
         }
 
     def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
-        if agent_id in PROGRAMMATIC_SQUAD_STEPS:
-            return {"id": agent_id, "kind": "programmatic", "name": agent_id, "in_folder": False}
+        if agent_id in NOVOUS_STEP_IDS:
+            name, role = NOVOUS_STEP_INFO.get(agent_id, (agent_id, ""))
+            return {"id": agent_id, "kind": "programmatic", "name": name, "in_folder": False,
+                    "description": role}
         node = self._describe_or_none(agent_id)
         if node is None:
             return {"id": agent_id, "missing": True}
@@ -50515,10 +51665,17 @@ class SquadArchitect:
             if definition_path.exists():
                 backups[definition_path] = definition_path.read_bytes()
             with library_sources.prefer_folder(folder):
-                for kind, agent, path, exists in plan:
+                for kind, agent, path, exists, source in plan:
                     if exists:
                         backups[path] = path.read_bytes()
                         self._update_agent_file(kind, path, agent)
+                    elif source is not None:
+                        # A renamed agent: its file is copied to the new id with every setting it has,
+                        # then updated; the old file moves to the trash once squad.json is saved.
+                        with path.open("xb") as handle:
+                            created.append(path)
+                            handle.write(source.read_bytes())
+                        self._update_agent_file(kind, path, agent, set_id=True)
                     else:
                         self._create_agent_file(kind, path, agent)
                         created.append(path)
@@ -50535,6 +51692,7 @@ class SquadArchitect:
                 "lead": draft.lead.agent_id,
                 "members": member_ids,
                 "pipeline": pipeline,
+                **({"knowledge_branch": draft.knowledge_branch.strip()} if draft.knowledge_branch.strip() else {}),
             })
         except Exception:
             for path, content in backups.items():
@@ -50567,11 +51725,7 @@ class SquadArchitect:
         if not removed:
             return []
         builtin = squad_id in squad_manager.builtin_ids()
-        users: dict[str, str] = {}
-        for squad in squad_registry.list_squads():
-            if squad["squad_id"] != squad_id:
-                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
-                    users.setdefault(agent_id, squad["squad_id"])
+        users = self._other_squad_users(squad_id)
         results = []
         for agent_id in removed:
             for path in (folder / f"{agent_id}.md", folder / f"{agent_id}.yaml"):
@@ -50590,6 +51744,34 @@ class SquadArchitect:
                 results.append(entry)
         return results
 
+    @staticmethod
+    def _other_squad_users(squad_id: str) -> dict[str, str]:
+        """Agent id -> the first other squad that uses it, as Lead or member."""
+        users: dict[str, str] = {}
+        for squad in squad_registry.list_squads():
+            if squad["squad_id"] != squad_id:
+                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+                    users.setdefault(agent_id, squad["squad_id"])
+        return users
+
+    def _rename_source(self, folder: Path, kind: str, agent: FolderAgentDraft, ids: list[str]) -> tuple[Path | None, str]:
+        """The saved file a renamed agent comes from, or why it cannot be renamed."""
+        old_id = agent.renamed_from or ""
+        squad_id = folder.name
+        if not agent_management._ID_PATTERN.match(old_id):
+            return None, f"'{old_id}' is not a valid agent id to rename from."
+        source = folder / f"{old_id}{'.md' if kind == 'prompt' else '.yaml'}"
+        if not source.is_file():
+            return None, f"'{old_id}' has no file in this squad's folder, so it cannot be renamed here."
+        if squad_id in squad_manager.builtin_ids():
+            return None, "built-in squads keep their agent ids."
+        if old_id in ids:
+            return None, f"'{old_id}' is still an agent in this squad, so its file cannot be renamed."
+        user = self._other_squad_users(squad_id).get(old_id)
+        if user:
+            return None, f"squad '{user}' also uses '{old_id}', so it keeps its id."
+        return source, ""
+
     def _plan_folder_save(self, folder: Path, draft: SquadFolderSave) -> tuple[list[tuple], dict[str, Any]]:
         """Check the whole draft before anything is written; every problem is reported at once."""
         errors: list[str] = []
@@ -50601,6 +51783,7 @@ class SquadArchitect:
         if not draft.name.strip():
             errors.append("Squad name is required.")
         plan = []
+        renamed: set[str] = set()
         for kind, agent in agents:
             label = "Lead" if kind == "prompt" else f"Member '{agent.agent_id}'"
             if not agent_management._ID_PATTERN.match(agent.agent_id):
@@ -50619,11 +51802,20 @@ class SquadArchitect:
             unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
             if unknown:
                 errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
-            if kind == "subagent" and agent.agent_id in PROGRAMMATIC_SQUAD_STEPS:
+            if kind == "subagent" and agent.agent_id in NOVOUS_STEP_IDS:
                 if agent.tools:
                     errors.append(f"{label} is a programmatic step and takes no tools.")
                 continue
             local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
+            source = None
+            if agent.renamed_from and agent.renamed_from != agent.agent_id:
+                source, problem = self._rename_source(folder, kind, agent, ids)
+                if not problem and agent.renamed_from in renamed:
+                    problem = f"'{agent.renamed_from}' is renamed twice in this save."
+                if problem:
+                    errors.append(f"{label}: {problem}")
+                    continue
+                renamed.add(agent.renamed_from)
             other = (agent_library.find_subagent_file if kind == "prompt" else agent_library.find_library_file)(agent.agent_id)
             if other is not None:
                 wanted = "an agent (.md)" if kind == "prompt" else "a sub-agent (.yaml)"
@@ -50631,15 +51823,18 @@ class SquadArchitect:
                               f"it must be {wanted}.")
                 continue
             exists = local.is_file()
+            if exists and source is not None:
+                errors.append(f"{label}: '{agent.agent_id}' already has a file in this squad's folder; choose another id.")
+                continue
             if not exists:
                 elsewhere = (agent_library.find_library_file if kind == "prompt" else agent_library.find_subagent_file)(agent.agent_id)
                 if elsewhere is not None:
                     errors.append(f"{label}: id '{agent.agent_id}' is already used by "
                                   f"{agent_library.display_path(elsewhere)}; choose another id.")
                     continue
-                if not (agent.prompt or "").strip():
+                if source is None and not (agent.prompt or "").strip():
                     errors.append(f"{label}: a new agent needs a prompt.")
-            plan.append((kind, agent, local, exists))
+            plan.append((kind, agent, local, exists, source))
         member_ids = [member.agent_id for member in draft.members]
         raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
         pipeline = normalize_pipeline(raw)
@@ -50667,7 +51862,8 @@ class SquadArchitect:
         with path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(text)
 
-    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft, set_id: bool = False) -> None:
+        """Update name, description, model and prompt (and the id, for a renamed agent's copied file)."""
         name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
         text = path.read_text(encoding="utf-8")
         if kind == "subagent":
@@ -50683,6 +51879,9 @@ class SquadArchitect:
             return
         newline = "\r\n" if "\r\n" in text else "\n"
         lines = text.splitlines()
+        if set_id:
+            start, end = agent_library._yaml_bounds("prompt", lines)
+            lines = agent_library._replace_top_level_key(lines, start, end, "id", [f"id: {agent.agent_id}"])
         fields = [("name", name), ("description", description)] + ([("model", agent.model)] if agent.model else [])
         for key, value in fields:
             start, end = agent_library._yaml_bounds("prompt", lines)
@@ -50778,6 +51977,11 @@ class FolderAgentDraft(BaseModel):
         default=None, max_length=100_000,
         description="Prompt body; None keeps an existing agent's prompt and is not allowed for a new agent",
     )
+    renamed_from: Optional[str] = Field(
+        default=None, max_length=64,
+        description="The saved id this agent had: its file in this squad's folder is renamed to agent_id "
+                    "(every other setting in it is kept) and the old file moves to library/.trash",
+    )
 
 
 class PipelineNodeDraft(BaseModel):
@@ -50801,6 +52005,10 @@ class SquadFolderSave(BaseModel):
     objective: str = Field(default="", max_length=2000)
     lead: FolderAgentDraft
     members: List[FolderAgentDraft] = Field(default_factory=list, max_length=20)
+    knowledge_branch: str = Field(
+        default="", max_length=64, pattern=r"^[A-Za-z0-9_-]*$",
+        description="The knowledge branch the squad's members search when they name none ('' = the selected branch)",
+    )
     pipeline: Optional[PipelineDraft] = Field(
         default=None, description="None derives a linear pipeline from the members' order"
     )
@@ -57899,6 +59107,22 @@ def test_a_failing_listener_never_breaks_a_post():
         squad_scratchpad._listeners.remove(broken)
 
 
+def test_clearing_a_squad_deletes_only_its_saved_scratchpads():
+    for run_id, squad in [("tr_cs_a1", "alpha"), ("tr_cs_a2", "alpha"), ("tr_cs_b1", "beta"), ("tr_cs_a3", "alpha")]:
+        squad_scratchpad.begin(run_id, squad, "q")
+    for run_id in ["tr_cs_a1", "tr_cs_a2", "tr_cs_b1"]:
+        squad_scratchpad.finish(run_id, "success")  # tr_cs_a3 is still running
+    client = TestClient(app)
+
+    assert client.delete("/api/agent-memory/squad-scratchpads").status_code == 400
+    result = client.delete("/api/agent-memory/squad-scratchpads", params={"squad_id": "alpha"}).json()
+
+    assert result == {"squad_id": "alpha", "cleared": 2, "running": 1}
+    left = {run["run_id"] for run in client.get("/api/agent-memory/squad-scratchpads").json()["runs"]}
+    assert left == {"tr_cs_b1", "tr_cs_a3"}, "other squads and running runs are kept"
+    assert client.delete("/api/agent-memory/squad-scratchpads", params={"squad_id": "gamma"}).json()["cleared"] == 0
+
+
 def test_prompt_starter_defaults_include_the_lead_templates():
     defaults = TestClient(app).get("/api/squad-development/prompt-starter/defaults").json()
     assert {"agent", "subagent", "lead", "lead_subagent"} <= set(defaults)
@@ -58616,6 +59840,86 @@ def test_a_removed_agent_another_squad_uses_keeps_its_file(library):
     assert (library / "squads" / "research" / "writer.yaml").is_file()
 
 
+def test_the_tools_section_preview_is_what_a_save_writes(library):
+    from squad_developement import agent_design
+
+    squad_architect.save_folder("research", make_draft())
+    prompt = yaml.safe_load((library / "squads" / "research" / "researcher.yaml").read_text(encoding="utf-8"))["prompt"]
+    saved = prompt[prompt.index("## Available Tools"):].strip()
+
+    assert agent_design.tools_section(["read_file"]) == saved
+    assert agent_design.tools_section(["read_file", "read_file", "call_subagent"]) == saved
+    assert agent_design.tools_section([]) == ""
+    with pytest.raises(ValueError, match="Invalid tool names"):
+        agent_design.tools_section(["bad name"])
+    client = TestClient(app)
+    assert client.get("/api/squad-development/tools-section", params={"names": "read_file"}).json()["content"] == saved
+
+
+def renamed(draft, index, new_id, old_id):
+    """Rename a saved agent in a draft (index None is the Lead) and keep its saved prompt."""
+    agent = draft.lead if index is None else draft.members[index]
+    agent.agent_id, agent.renamed_from, agent.prompt = new_id, old_id, None
+    return draft
+
+
+def test_a_saved_agent_can_be_renamed(library):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    # A setting the builder does not edit comes along with the rename.
+    data = yaml.safe_load((folder / "researcher.yaml").read_text(encoding="utf-8"))
+    (folder / "researcher.yaml").write_text(yaml.safe_dump({**data, "temperature": 0.2}, sort_keys=False), encoding="utf-8")
+    draft = renamed(renamed(make_draft(), None, "desk-lead", "research-lead"), 0, "scout", "researcher")
+
+    result = squad_architect.save_folder("research", draft)
+
+    scout = yaml.safe_load((folder / "scout.yaml").read_text(encoding="utf-8"))
+    assert (scout["id"], scout["name"], scout["temperature"], scout["tools"]) == ("scout", "Researcher", 0.2, ["read_file"])
+    assert scout["prompt"].startswith("# Researcher")
+    lead = agent_library.load_agent_definition_from_md(folder / "desk-lead.md")
+    assert (lead.id, lead.name) == ("desk-lead", "Research Lead")
+    assert "You lead the research squad." in (folder / "desk-lead.md").read_text(encoding="utf-8")
+    assert not (folder / "researcher.yaml").exists() and not (folder / "research-lead.md").exists()
+    assert {entry["file"] for entry in result["removed_files"]} == {"research-lead.md", "researcher.yaml"}
+    assert all("trash" in entry for entry in result["removed_files"])
+    definition = json.loads((folder / "squad.json").read_text(encoding="utf-8"))
+    assert (definition["lead"], definition["members"]) == ("desk-lead", ["scout", "writer"])
+    assert result["nodes"]["scout"]["in_folder"] is True
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: renamed(d, 0, "scout", "ghost"), "'ghost' has no file in this squad's folder"),
+    (lambda d: renamed(d, 0, "scout", "writer"), "'writer' is still an agent in this squad"),
+    (lambda d: renamed(renamed(d, 0, "scout", "researcher"), 1, "editor", "researcher"), "renamed twice"),
+    (lambda d: renamed(d, 0, "writer-2", "writer"), "'writer' is still an agent"),
+    (lambda d: renamed(d, None, "researcher", "research-lead"), "Each agent id may appear once|already"),
+])
+def test_renames_that_cannot_work_are_refused_before_writing(library, change, message):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    before = snapshot(folder)
+    with pytest.raises(ValueError, match=message):
+        squad_architect.save_folder("research", change(make_draft()))
+    assert snapshot(folder) == before
+
+
+def test_an_agent_another_squad_uses_keeps_its_id(library):
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.create_squad("Other", "", "", ["researcher"])
+    with pytest.raises(ValueError, match="squad 'other' also uses 'researcher', so it keeps its id"):
+        squad_architect.save_folder("research", renamed(make_draft(), 0, "scout", "researcher"))
+
+
+def test_a_failed_rename_leaves_the_old_file(library, monkeypatch):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    before = snapshot(folder)
+    monkeypatch.setattr(squad_registry, "_validate_definition", lambda *args: (_ for _ in ()).throw(RuntimeError("no")))
+    with pytest.raises(RuntimeError):
+        squad_architect.save_folder("research", renamed(make_draft(), 0, "scout", "researcher"))
+    assert snapshot(folder) == before
+
+
 def test_a_builder_draft_is_kept_until_the_squad_is_saved(library):
     squad_manager.create_squad("Research")
     assert squad_architect.folder_detail("research")["draft"] is None
@@ -58903,6 +60207,258 @@ def test_set_tool_title_upgrades_legacy_entry_without_losing_the_prompt(tmp_path
     assert tool_catalog.prompt_text("ask_user_window") == "Ask the user a question."
 
 ```
+
+### tests/test_tool_reliability.py
+
+````python
+"""Squad agents that use their tools reliably: a fake "report_success" reply gets one correction,
+notes a member saves join its result, reminders reach squad turns, members with knowledge tools are
+told the branches (and the squad's own branch is the default), and the Ask the user and Knowledge
+search steps Novous runs itself in Lead squads. Models and the RAG daemon are stubbed."""
+
+import json
+
+import pytest
+
+
+from core_engine import logic_core_engine
+from core_engine.logic_core_engine import Agent
+from core_engine.schemas_core_engine import AgentProfile
+from orchestration import logic_orchestration
+from orchestration.logic_orchestration import LeadPattern, subagent_runner
+from ragMemory import interface_ragMemory as rag
+from scratchpadMemory.logic_scratchpadMemory import squad_scratchpad
+from squads.logic_squads import squad_architect
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
+from tests.test_lead_pattern import (  # noqa: F401  (pytest fixtures)
+    FINAL, FakeModel, delegate, entries, finish, lead, library, members, run, save_squad,
+)
+
+FAKE = json.dumps({"name": "report_success", "arguments": {"message": "Saved to the scratchpad."}})
+
+
+# --- Fake tool calls get one correction ------------------------------------------------------
+
+def agent_with(monkeypatch, replies, with_tools=True):
+    model = FakeModel(replies)
+    monkeypatch.setattr(logic_core_engine, "serialized_ollama_chat", model)
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return "file text"
+
+    profile = AgentProfile(id="worker", name="Worker", mode="agent", system_prompt="You work.",
+                           tools=["read_file"] if with_tools else [])
+    agent = Agent(model="any", tools=[read_file] if with_tools else [], profile=profile)
+    agent.correct_fake_calls = True
+    return agent, model
+
+
+def test_a_reply_that_is_only_a_fake_call_gets_one_correction(monkeypatch):
+    agent, model = agent_with(monkeypatch, [FAKE, "The plan:\n### Step one\nRead the sources."])
+    assert agent.think("Make the plan.") == "The plan:\n### Step one\nRead the sources."
+    assert len(model.calls) == 2
+    # The fake model keeps a reference to the growing message list: find the correction in it.
+    correction = next(m for m in model.calls[1]["messages"] if "There is no tool named" in str(m.get("content")))
+    assert correction["role"] == "user"
+    assert correction["content"].startswith("There is no tool named report_success. Your tools are: read_file.")
+    assert "reply with the result itself" in correction["content"]
+    assert agent.failures["unknown_tool"] == 1
+
+
+def test_only_one_correction_and_only_for_whole_fake_replies(monkeypatch):
+    agent, model = agent_with(monkeypatch, [FAKE, FAKE])
+    assert agent.think("Go.") == FAKE, "a second fake is accepted: one correction per turn"
+    assert len(model.calls) == 2
+
+    prose = 'Done. The call looked like {"name": "x", "arguments": {}} in the log.'
+    agent, model = agent_with(monkeypatch, [prose])
+    assert agent.think("Go.") == prose and len(model.calls) == 1, "prose with a JSON example is a real answer"
+
+    agent, model = agent_with(monkeypatch, [FAKE])
+    agent.correct_fake_calls = False
+    assert agent.think("Go.") == FAKE and len(model.calls) == 1, "outside squad runs nothing changes"
+
+    fenced = "```json\n" + FAKE + "\n```"
+    agent, model = agent_with(monkeypatch, [fenced, "Real text."], with_tools=False)
+    assert agent.think("Go.") == "Real text.", "an agent without tools is corrected too"
+    assert any("Your tools are: none." in str(m.get("content")) for m in model.calls[1]["messages"])
+
+
+# --- Notes a member saves are part of its result ---------------------------------------------
+
+def test_notes_a_member_saves_during_its_task_join_its_result(library, lead, monkeypatch):
+    save_squad()
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    prompts = {}
+
+    def turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        prompts[agent_id] = prompt
+        if agent_id == "researcher":
+            squad_scratchpad.post(trace_id, "researcher", "note", "Detailed plan", "Step one: read the sources.")
+            squad_scratchpad.post(trace_id, "researcher", "note", "Echo", "This text is already in the reply.")
+            return f"{FAKE}\nThis text is already in the reply."
+        return "writer done"
+
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", turn)
+    trace_id = run().trace_id
+
+    result = next(entry["content"] for entry in entries(trace_id, "result") if entry["title"] == "T1 result (done)")
+    assert result.endswith("Notes saved during this task:\n### Detailed plan\nStep one: read the sources.")
+    assert "### Echo" not in result, "a note the reply already holds is not repeated"
+    assert "Step one: read the sources." in prompts["writer"], "the next step sees the saved work"
+
+
+# --- Reminders reach squad member turns ------------------------------------------------------
+
+def test_an_agents_reminder_reaches_its_squad_turns(library, monkeypatch):
+    save_squad()
+    path = library / "squads" / "research" / "researcher.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        "type: subagent", "type: subagent\nremind_every_turn: true\ntool_reminder: Search the knowledge base first.", 1),
+        encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(logic_orchestration.Agent, "think", lambda self, message: seen.append(message) or "ok")
+    subagent_runner.run_agent_turn("researcher", "Find sources.")
+    assert seen == ["Find sources.\n\n[Reminder] Search the knowledge base first."]
+
+
+# --- Knowledge: members are told the branches; the squad's branch is the default -------------
+
+BASES = [
+    {"id": "b1", "name": "Jesus", "active": True, "selected": True, "documents": 61},
+    {"id": "b2", "name": "Bus410", "active": True, "selected": False, "documents": 87},
+    {"id": "b3", "name": "Old", "active": False, "selected": False, "documents": 3},
+]
+
+
+def test_members_with_knowledge_tools_are_told_the_branches(library, lead, members, monkeypatch):
+    monkeypatch.setattr(logic_orchestration.rag, "list_knowledge_sources", lambda: BASES)
+    save_squad(tools={"researcher": ["search_knowledge_branch"]})
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    run()
+
+    researcher, writer = (prompt for _, prompt in members.calls)
+    assert "Knowledge you can search:\nBranches (name, id, indexed documents):" in researcher
+    assert '- "Jesus" (id b1, 61 documents) - used when knowledge_branch_id is empty' in researcher
+    assert '- "Bus410" (id b2, 87 documents)\n' in researcher
+    assert "Old" not in researcher, "archived branches are left out"
+    assert 'call search_knowledge_branch with a short query' in researcher
+    assert "Knowledge you can search" not in writer, "a member without knowledge tools is not told"
+    assert "Reply with your result itself, the full content, not a function call" in writer
+
+
+def test_the_squads_own_branch_is_the_default(monkeypatch):
+    assert '"Bus410" (id b2, 87 documents) - used when' in (
+        monkeypatch.setattr(logic_orchestration.rag, "list_knowledge_sources", lambda: BASES)
+        or LeadPattern.knowledge_text("b2"))
+    calls = []
+    monkeypatch.setattr(rag, "_request", lambda method, path, **kwargs: calls.append((path, kwargs)) or {"documents": []})
+    rag.search_knowledge("career change")
+    with rag.default_branch("b2"):
+        assert rag.default_branch_id() == "b2"
+        rag.search_knowledge("career change")
+        rag.list_documents()
+        rag.search_knowledge("explicit", source_id="b1")
+    assert rag.default_branch_id() == ""
+    assert [kwargs.get("json", {}).get("base_id") for path, kwargs in calls if path == "/api/rag/search"] == ["", "b2", "b1"]
+    assert calls[2][1]["params"] == {"base_id": "b2"}
+
+
+# --- Novous steps in Lead squads -------------------------------------------------------------
+
+def save_with_steps(*steps, knowledge_branch=""):
+    members = [{"agent_id": step, "name": step, "tools": [], "prompt": None} for step in steps]
+    members.append({"agent_id": "writer", "name": "Writer", "description": "writes the report",
+                    "prompt": "# Writer\n\n## Role\nWrite the report."})
+    ids = [*steps, "writer"]
+    edges = [["START", ids[0]], *[[a, b] for a, b in zip(ids, ids[1:])], ["writer", "FINISH"]]
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Answer research questions.", knowledge_branch=knowledge_branch,
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=members, pipeline=PipelineDraft(nodes=[{"agent": agent} for agent in ids], edges=edges),
+    ))
+
+
+def test_the_lead_asks_the_user_through_the_ask_the_user_step(library, lead, members, monkeypatch):
+    save_with_steps("questionnaire")
+    asked = []
+
+    def window(questions):
+        asked.append(json.loads(questions))
+        return json.dumps({"status": "success", "answers": {"q1": "Long term", "q2": "Retail store manager"}})
+
+    monkeypatch.setattr(LeadPattern, "questionnaire_window", staticmethod(window))
+    model = lead([delegate("questionnaire", "1. Is your goal short-term or long-term?\n2. What is your current job?"),
+                  delegate("writer", "Write the plan"), finish(), FINAL])
+    response = run()
+
+    assert asked == [{"q1": "Is your goal short-term or long-term?", "q2": "What is your current job?"}]
+    result = next(entry["content"] for entry in entries(response.trace_id, "result"))
+    assert result == ("The user answered these questions:\n\nQ: Is your goal short-term or long-term?\nA: Long term"
+                      "\n\nQ: What is your current job?\nA: Retail store manager")
+    assert "A: Retail store manager" in members.calls[0][1], "the writer gets the answers"
+    lead_view = model.calls[0]["messages"][1]["content"]
+    assert "| questionnaire | Novous step: asks the user the questions you write in the task" in lead_view
+
+
+def test_ask_the_user_without_questions_fails_the_task(library, lead, members, monkeypatch):
+    save_with_steps("questionnaire")
+    monkeypatch.setattr(LeadPattern, "questionnaire_window", staticmethod(lambda questions: pytest.fail("no pop-up without questions")))
+    lead([delegate("questionnaire", "Find out what they want"), finish("blocked"), FINAL])
+    response = run()
+    result = next(entry["content"] for entry in entries(response.trace_id, "result"))
+    assert result.startswith("Failed: There are no questions to ask")
+
+
+def test_the_knowledge_search_step_returns_readable_passages(library, lead, members, monkeypatch):
+    save_with_steps("rag-retriever", knowledge_branch="b2")
+    seen = []
+
+    def search(query, parameters):
+        seen.append((query, rag.default_branch_id()))
+        return json.dumps({"subagent_id": "rag-retriever", "status": "success", "payload": {
+            "query": query, "knowledge_branch_id": "b2", "knowledge_branch_name": "Bus410",
+            "results": [{"path": "C:/docs/resume.md", "score": 0.82, "content": "Retail manager,\n12 years."},
+                        {"path": "C:/docs/goals.md", "score": 0.61, "content": "Wants AI consulting."}]}})
+
+    monkeypatch.setattr(logic_orchestration.rag_retriever, "run", search)
+    model = lead([delegate("rag-retriever", "career change retail to AI consulting"),
+                  delegate("writer", "Write the plan"), finish(), FINAL])
+    response = run()
+
+    assert seen == [("career change retail to AI consulting", "b2")], "the squad's branch is searched"
+    result = next(entry["content"] for entry in entries(response.trace_id, "result"))
+    assert result.startswith('Found 2 passages in "Bus410" for "career change retail to AI consulting":\n'
+                             "1. C:/docs/resume.md (score 0.82)\n   Retail manager, 12 years.")
+    assert "Wants AI consulting." in members.calls[0][1]
+    assert "| rag-retriever | Novous step: searches the knowledge base" in model.calls[0]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("1. Is it short-term?\n2) What is your job?", ["Is it short-term?", "What is your job?"]),
+    ("- Goal horizon? Budget?", ["Goal horizon?", "Budget?"]),
+    ('{"q1": "One?", "q2": "Two?"}', ["One?", "Two?"]),
+    ('["Alpha?", "Beta?"]', ["Alpha?", "Beta?"]),
+    ("Question: Section [Monitoring]\nQuestion: What metrics?", ["Section [Monitoring]", "What metrics?"]),
+    ("Find out what they want.", []),
+])
+def test_questions_are_read_from_a_task_or_a_result(text, expected):
+    assert list(LeadPattern.parse_questions(text).values()) == expected
+
+
+def test_the_save_keeps_the_knowledge_branch_and_accepts_novous_steps(library):
+    save_with_steps("questionnaire", "rag-retriever", knowledge_branch="b2")
+    folder = library / "squads" / "research"
+    definition = json.loads((folder / "squad.json").read_text(encoding="utf-8"))
+    assert definition["knowledge_branch"] == "b2"
+    assert definition["members"] == ["questionnaire", "rag-retriever", "writer"]
+    assert not (folder / "questionnaire.yaml").exists() and not (folder / "rag-retriever.yaml").exists()
+    detail = squad_architect.folder_detail("research")
+    assert detail["nodes"]["rag-retriever"]["kind"] == "programmatic"
+    assert (detail["nodes"]["questionnaire"]["name"], detail["squad"]["knowledge_branch"]) == ("Ask the user", "b2")
+
+````
 
 ### tests/test_tools_and_components.py
 
@@ -61620,6 +63176,8 @@ class ToolRegistryService:
                 "name": meta["name"],
                 "provider": meta["provider"],
                 "description": meta["description"],
+                # The one-line wording a model is given (tools/data/tool_prompts.json), or ''.
+                "prompt_description": tool_catalog.prompt_text(meta["name"]) or "",
                 "signature": meta["signature"],
                 "custom": meta["name"] in promoted or meta.get("custom", False),
             })
@@ -62284,7 +63842,13 @@ class MapPageRequest(BaseModel):
 
 ```json
 {
-  "ask_user_window": "Ask the user questions in a questionnaire window when you need their background, goals or constraints before you can give advice; returns their answers."
+  "ask_user_window": "Ask the user questions in a questionnaire window when you need their background, goals or constraints before you can give advice; returns their answers.",
+  "search_knowledge_branch": "Search the knowledge base for passages about a question. knowledge_branch_id is optional: leave it empty to search the default branch (your task lists the branches). Returns passages with their document path and score; use what you find, cite the path, and say so when nothing matches.",
+  "list_knowledge_branch_documents": "List the documents indexed in a knowledge branch with their paths. knowledge_branch_id is optional (empty = the default branch). Use it to find the document_path for read_knowledge_branch_document.",
+  "read_knowledge_branch_document": "Read the full text of one indexed document. Pass document_path exactly as a search result or list_knowledge_branch_documents shows it; knowledge_branch_id is optional (empty = the default branch).",
+  "get_knowledge_catalog": "List the knowledge branches with their names, ids and document counts. Only needed to search a branch other than the default one.",
+  "write_squad_scratchpad": "Save an extra note for later steps of this squad run, under your agent name and a title. Your reply is saved for the Lead automatically, so use this only for additional material, never instead of replying with your result.",
+  "read_squad_scratchpad": "Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content."
 }
 
 ```

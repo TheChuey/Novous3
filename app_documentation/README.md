@@ -79,12 +79,22 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
 - **Inspector:** per agent, the name, description, model, call limit, timeout, tools and prompt. The
   tools come from every category except `call_subagent`. **New tool…** builds a tool in the Tool
   Builder and gives it to that agent.
+  - **ID:** any agent stored in the squad's folder can get a new id, in the inspector or in the Squad
+    Prompt Starter's Setup. The canvas tags it *renamed* until you save.
+  - The save renames its file and keeps every setting in it. The old file moves to `library/.trash`.
+  - Agents whose files live outside the folder, built-in squads, and agents another squad also uses
+    keep their id.
 - **Squad Prompt Starter:** clicking an agent (or the toolbar's **Squad Starter**) opens a pop-up for
   designing the Lead and its sub-agents, with the prompt in the Monaco editor.
   - **Roster:** the Lead, then the sub-agents that report to it. Clicking one switches to it.
   - **Setup** follows the squad pattern: name, role, description, the squad objective and
     responsibilities (the Lead) or reports to (a sub-agent), and tools. Role and Responsibilities are the prompt's own sections.
     **Draft with AI** suggests text for them and for the description.
+  - **Tools in the prompt:** choosing or removing tools, in Setup or in the inspector, updates the
+    prompt's `## Available Tools` section at once. Each tool is listed with its description and
+    parameters, exactly as saving writes it. Ctrl+Z undoes it.
+    - A `## Tools` section is that same section: saving replaces it.
+    - With no tools, the section goes.
   - **Build** writes the prompt's remaining sections one at a time, in order.
     - Each section is written with the sections before it as context and the rule not to repeat
       them.
@@ -94,6 +104,9 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
   - **Output format** puts a standard format into `## Output Format`: Text, Markdown or HTML,
     optionally with a structure such as the built-in Universal Agent Handoff or one you saved.
   - **Tidy format** converts sections written earlier into that style.
+  - **Making agents use their tools:** see [AGENT_TOOLS_GUIDE.md](AGENT_TOOLS_GUIDE.md). It covers the Checks
+    (builder and Squad Starter), **+ Novous step** (Ask the user, Knowledge search), the squad's **Knowledge
+    branch**, tool-aware Build, and what Novous fixes at run time.
   - Names and descriptions turn straight quotes into “ ” and line breaks into spaces as you type,
     because the save refuses them.
   - **What it remembers:** every edit goes into the squad's draft as you type. It reopens on the agent,
@@ -113,6 +126,9 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
 - **Scratchpad** (under the squad list): the Chat Console's **View scratchpad**, **Save scratchpad**
   and **Clear scratchpad** buttons for the agent scratchpad, built from the same shared module
   (`agent_scratchpad.js`).
+  - **Squad Entries** and **Context Window** open the squad scratchpad on the open squad's newest run,
+    in its Entries or Context window view. A squad with no runs yet gets a note, and the newest run
+    is shown instead.
 - **Layout:** the page uses the whole window. Drag the bars between the squad list, the canvas and the
   inspector to resize them.
 
@@ -135,6 +151,12 @@ The **squad scratchpad** viewer fills the browser window. It has two views:
 
 While a run is going, the viewer follows it live, and it opens by itself when a Lead run starts. A−
 and A+ change the text size in both views.
+
+Clearing is per run or per squad:
+- **Clear notepad**, and the **Clear** in the header, delete the selected run's notepad.
+- **Clear all <squad> notepads** deletes every saved notepad of the selected run's squad
+  (`DELETE /api/agent-memory/squad-scratchpads?squad_id=<id>`). Other squads keep theirs.
+- Runs that are still going are kept.
 
 Every scratchpad write tool (`write_chat_scratchpad`, `write_coding_scratchpad`,
 `write_squad_scratchpad`) is paired with its matching read tool
