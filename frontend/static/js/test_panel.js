@@ -17,7 +17,11 @@ const TEST_FUNCTIONS = [
   { id: 'viewRag', label: 'Knowledge Sources', icon: 'database', group: 'Knowledge', action: null }
 ];
 
-export function buildTestPanel(containerId, actions = {}) {
+/**
+ * Build the control buttons, grouped (Testing, Conversation, Scratchpad, Knowledge).
+ * `groups` limits it to those groups, e.g. ['Scratchpad'] on the Squad folders page.
+ */
+export function buildTestPanel(containerId, actions = {}, { groups: only = null } = {}) {
   const container = typeof containerId === 'string'
     ? document.getElementById(containerId)
     : containerId;
@@ -45,7 +49,7 @@ export function buildTestPanel(containerId, actions = {}) {
     return groups.get(name);
   };
 
-  TEST_FUNCTIONS.forEach((test) => {
+  TEST_FUNCTIONS.filter(test => !only || only.includes(test.group)).forEach((test) => {
     const action = actions[test.id] || test.action;
     const button = document.createElement('button');
     const label = document.createElement('span');
@@ -68,6 +72,8 @@ export function buildTestPanel(containerId, actions = {}) {
     groupFor(test.group).buttons.appendChild(button);
   });
 
+  // The to-do list feeds Run Test Suite, so it sits in the Testing group.
+  if (!groups.has('Testing')) return;
   const todoSection = document.createElement('div');
   todoSection.className = 'todo-selector-section';
 
@@ -94,6 +100,5 @@ export function buildTestPanel(containerId, actions = {}) {
   todoSelect.appendChild(loadingOption);
 
   todoSection.append(todoLabel, todoSelect, refreshTodoFiles);
-  // The to-do list feeds Run Test Suite, so it sits in the Testing group.
   groupFor('Testing').section.appendChild(todoSection);
 }

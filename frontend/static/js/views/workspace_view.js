@@ -10,12 +10,16 @@ import { Api } from '../api.js';
 import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
+import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
+import { createAgentScratchpad } from '../agent_scratchpad.js';
+import { buildTestPanel } from '../test_panel.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
   autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored, edgeShape, executionOrder,
   fillTemplate, insertIntoEdge, isConnected, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
-  refreshSquadAgents, removeAgent, removeEdge, renameAgent, savePayload, squadAgentsText, storedDraftData, takeOut,
+  refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
+  storedDraftData, takeOut,
 } from '../squads/pipeline_model.js';
 
 const NODE = { w: 150, h: 50 };
@@ -66,6 +70,8 @@ export function renderWorkspaceView(container, payload = null) {
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
   };
   let starter = null;
+  // The Squad Prompt Starter (squad_starter/): the pop-up that designs the Lead and its sub-agents.
+  let squadStarter = null;
   // The agent the Prompt Starter is editing: { squadId, agentId, name, last } (last: the fields as the
   // builder and the starter last agreed on them, so only what changed in the starter is applied).
   let starterSession = null;
@@ -96,6 +102,7 @@ export function renderWorkspaceView(container, payload = null) {
               <button class="btn btn-sm" type="button" data-act="cancel-new">Cancel</button></div>
           </form>
           <ul class="sf-folder-list" data-role="folders"><li class="text-muted small">Loading…</li></ul>
+          <div class="sf-scratchpad test-grid" data-role="scratchpad"></div>
         </aside>
         <div class="sf-splitter" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"
              aria-label="Resize the squad list" title="Drag to resize · arrow keys · double-click to reset"></div>
@@ -109,8 +116,10 @@ export function renderWorkspaceView(container, payload = null) {
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
             <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
             <button class="btn btn-sm" type="button" data-act="layout" title="Rearrange the nodes">Tidy layout</button>
-            <label class="sf-toggle small" title="Clicking the Lead or a sub-agent opens its prompt in the pop-out Prompt Starter window">
-              <input type="checkbox" data-role="starter-on-click"> Prompt Starter on click</label>
+            <button class="btn btn-sm" type="button" data-act="squad-starter"
+                    title="Design the Lead and its sub-agents in the Squad Prompt Starter (opens where you left off)">Squad Starter</button>
+            <label class="sf-toggle small" title="Clicking the Lead or a sub-agent opens it in the Squad Prompt Starter">
+              <input type="checkbox" data-role="starter-on-click"> Squad Starter on click</label>
             <button class="btn btn-sm btn-primary" type="button" data-act="save">Save squad</button>
             <button class="btn btn-sm" type="button" data-act="test-run" title="Run the saved squad and watch its context live">Test run</button>
           </div>
@@ -139,13 +148,21 @@ export function renderWorkspaceView(container, payload = null) {
   starterToggle.addEventListener('change', () => {
     state.starterOnClick = starterToggle.checked;
     try { localStorage.setItem(STARTER_ON_CLICK_KEY, state.starterOnClick ? '1' : '0'); } catch { /* storage unavailable */ }
-    say(state.starterOnClick ? 'Clicking an agent opens its prompt in the Prompt Starter window.' : 'Clicking an agent only selects it.');
+    say(state.starterOnClick ? 'Clicking an agent opens it in the Squad Prompt Starter.' : 'Clicking an agent only selects it.');
   });
 
   function say(message, kind = '') {
     statusLine.textContent = message;
     statusLine.className = `small sf-status${kind ? ` text-${kind}` : ''}`;
   }
+
+  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad.
+  const scratchpad = createAgentScratchpad({ host: container, notify: say });
+  buildTestPanel($('scratchpad'), {
+    viewScratchpad: scratchpad.open,
+    saveScratchpad: scratchpad.save,
+    clearScratchpad: scratchpad.clear,
+  }, { groups: ['Scratchpad'] });
 
   // --- Resizable panels: drag the bars between the squad list, the canvas and the inspector ---------
   const builder = container.querySelector('.sf-builder');
@@ -276,6 +293,7 @@ export function renderWorkspaceView(container, payload = null) {
   /** Before switching squads or saving: finish keeping the draft (the Prompt Starter's last edits too). */
   async function settleDraft() {
     if (starterShowing()) starter.flush();
+    squadStarter?.flush();
     if (draftTimer) await saveDraftNow();
     else if (draftInFlight) await draftInFlight;
     return !draftSaveFailed || !state.dirty;
@@ -299,6 +317,7 @@ export function renderWorkspaceView(container, payload = null) {
     // Reloading or closing the browser: keep the latest work as a draft. The browser asks first only
     // while that is still on its way or failed.
     if (starterShowing()) starter.flush();
+    squadStarter?.flush();
     const pending = Boolean(draftTimer || draftInFlight);
     if (draftTimer) saveDraftNow({ keepalive: true });
     if (state.dirty && (pending || draftSaveFailed)) { event.preventDefault(); event.returnValue = ''; }
@@ -333,6 +352,7 @@ export function renderWorkspaceView(container, payload = null) {
     if (state.draft && !(await settleDraft())
         && !confirm('Your latest changes could not be kept as a draft. Open the other squad anyway?')) return;
     if (starterShowing() && starterSession.squadId !== squadId) closeStarter();
+    squadStarter?.close();
     await loadSquad(squadId);
   }
 
@@ -361,6 +381,7 @@ export function renderWorkspaceView(container, payload = null) {
     const draft = state.draft;
     if (!draft || !confirm('Discard the unsaved changes and go back to the saved squad?')) return;
     if (starterShowing()) { starter.closeDraft(); starterSession = null; }
+    squadStarter?.close();
     clearTimeout(draftTimer);
     draftTimer = null;
     if (draftInFlight) await draftInFlight;
@@ -522,7 +543,7 @@ export function renderWorkspaceView(container, payload = null) {
     renderCanvas();
     renderInspector();
     const found = agentById(id);
-    if (found && !found.agent.programmatic && state.starterOnClick && editable()) openStarter(found.agent, found.isLead);
+    if (found && !found.agent.programmatic && state.starterOnClick && editable()) openSquadStarter(found.agent.agent_id);
   }
 
   // Drag from a step's ● handle to the step that may follow it.
@@ -786,6 +807,7 @@ export function renderWorkspaceView(container, payload = null) {
       container.querySelector(`[data-act="${act}"]`).disabled = !canEdit;
     }
     container.querySelector('[data-act="save"]').disabled = !canEdit || !state.dirty;
+    container.querySelector('[data-act="squad-starter"]').disabled = !canEdit;
     container.querySelector('[data-act="test-run"]').disabled = !draft || state.busy || draft.readOnly
       || (!draft.hasDefinition && !state.dirty);
     const connect = container.querySelector('[data-act="connect"]');
@@ -931,7 +953,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Name <input class="form-input" data-agent-field="name" data-agent="${tag}" maxlength="100" value="${esc(agent.name)}"></label>
       <label class="small">ID <input class="form-input" data-agent-field="agent_id" data-agent="${tag}" maxlength="64" value="${esc(agent.agent_id)}"
         ${agent.exists ? 'readonly title="Saved agents keep their id"' : ''}></label>
-      <label class="small">Role <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
+      <label class="small">Description <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
         value="${esc(agent.description)}" placeholder="${isLead ? 'Coordinates the squad' : 'One line: what this agent does'}"></label>
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
       ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
@@ -1023,6 +1045,11 @@ export function renderWorkspaceView(container, payload = null) {
       markDirty();
     } else if (target.dataset.agentField && target.dataset.agentField !== 'agent_id') {
       if (target.dataset.agentField === 'prompt' && inStarter(agent)) return;  // edited in the window
+      if (['name', 'description'].includes(target.dataset.agentField)) {
+        // The server refuses "quotes", backslashes and line breaks here: swap them as they are typed.
+        const edit = safeLabelEdit(target.value, target.selectionStart ?? target.value.length);
+        if (edit) { target.value = edit.value; target.setSelectionRange(edit.caret, edit.caret); }
+      }
       agent[target.dataset.agentField] = target.value;
       if (!isLead && ['name', 'description'].includes(target.dataset.agentField)) syncAgentList();
       if (['name', 'description'].includes(target.dataset.agentField)) pushMetaToStarter(agent, 400);
@@ -1065,6 +1092,7 @@ export function renderWorkspaceView(container, payload = null) {
         return;
       }
       if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = value;
+      squadStarter?.renameAgent(agent.agent_id, value);
       renameAgent(state.draft, agent.agent_id, value);
       state.selection = { type: 'node', id: value };
       if (!isLead) syncAgentList();
@@ -1101,14 +1129,19 @@ export function renderWorkspaceView(container, payload = null) {
     }
   });
 
+  /** The Lead or sub-agent template, filled with the squad's own values (the rest stays as [VARIABLES]). */
+  async function templatePrompt(agent, isLead) {
+    state.defaults ||= await Api.getStarterDefaults();
+    const template = state.defaults[isLead ? 'lead' : 'lead_subagent']?.prompt;
+    if (!template) throw new Error('This server does not offer the Lead templates yet.');
+    return fillTemplate(stripFrontmatter(template), state.draft, agent);
+  }
+
   async function loadTemplate(agent, isLead) {
     try {
-      state.defaults ||= await Api.getStarterDefaults();
-      const key = isLead ? 'lead' : 'lead_subagent';
-      const template = state.defaults[key]?.prompt;
-      if (!template) throw new Error('This server does not offer the Lead templates yet.');
+      const filled = await templatePrompt(agent, isLead);
       if (agent.prompt.trim() && !confirm('Replace the current prompt with the template?')) return;
-      agent.prompt = fillTemplate(stripFrontmatter(template), state.draft, agent);
+      agent.prompt = filled;
       renderInspector();
       markDirty();
       say('Template loaded. Fill the remaining [VARIABLES] here or in the Prompt Starter.');
@@ -1184,42 +1217,34 @@ export function renderWorkspaceView(container, payload = null) {
   }
 
   /**
-   * Edits passed back from the Prompt Starter: apply only the fields that changed there since the last
-   * hand-back, to whichever agent has that id now (it still works after a save rebuilt the draft).
+   * Fields edited in a starter (prompt, name, description, tools), applied to an agent. The Lead's agent
+   * list always follows the current members, and a sub-agent's name, role or tools update that list.
+   * Returns the fields that changed.
    */
-  function fromStarter(result) {
-    const session = starterSession;
-    if (disposed || !session || state.draft?.id !== session.squadId) return;
-    const found = agentById(session.agentId);
-    if (!found) return;
-    const { agent, isLead } = found;
-    const last = session.last;
+  function applyAgentFields(agent, isLead, fields) {
     const changed = [];
-    if (typeof result.prompt === 'string' && result.prompt !== last.prompt) {
-      // The Lead's agent list always follows the current members, whatever the window still shows.
-      agent.prompt = isLead ? refreshSquadAgents(result.prompt, state.draft) : result.prompt;
+    if (typeof fields.prompt === 'string' && fields.prompt !== agent.prompt) {
+      agent.prompt = isLead ? refreshSquadAgents(fields.prompt, state.draft) : fields.prompt;
       changed.push('prompt');
     }
-    if (typeof result.name === 'string' && result.name.trim() && result.name !== last.name) {
-      agent.name = result.name.trim();
+    const name = typeof fields.name === 'string' ? safeLabel(fields.name).trim() : '';
+    if (name && name !== agent.name) {
+      agent.name = name;
       changed.push('name');
     }
-    if (typeof result.description === 'string' && result.description !== last.description) {
-      agent.description = result.description;
+    const description = typeof fields.description === 'string' ? safeLabel(fields.description) : null;
+    if (description !== null && description !== agent.description) {
+      agent.description = description;
       changed.push('description');
     }
-    if (Array.isArray(result.tools) && !sameList(result.tools, last.tools)) {
-      agent.tools = result.tools.filter(tool => tool !== 'call_subagent');
-      changed.push('tools');
+    if (Array.isArray(fields.tools)) {
+      const tools = fields.tools.filter(tool => tool !== 'call_subagent');
+      if (!sameList(tools, agent.tools)) {
+        agent.tools = tools;
+        changed.push('tools');
+      }
     }
-    session.last = {
-      prompt: typeof result.prompt === 'string' ? result.prompt : last.prompt,
-      name: typeof result.name === 'string' ? result.name : last.name,
-      description: typeof result.description === 'string' ? result.description : last.description,
-      tools: Array.isArray(result.tools) ? [...result.tools] : last.tools,
-    };
-    if (!changed.length) return;
-    session.name = agent.name || agent.agent_id;
+    if (!changed.length) return changed;
     if (!isLead && changed.some(field => field !== 'prompt')) syncAgentList();
     renderCanvas();
     const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
@@ -1229,6 +1254,67 @@ export function renderWorkspaceView(container, payload = null) {
       if (area) area.value = agent.prompt;
     }
     markDirty();
+    return changed;
+  }
+
+  /**
+   * Edits passed back from the Prompt Starter: apply only the fields that changed there since the last
+   * hand-back, to whichever agent has that id now (it still works after a save rebuilt the draft).
+   */
+  function fromStarter(result) {
+    const session = starterSession;
+    if (disposed || !session || state.draft?.id !== session.squadId) return;
+    const found = agentById(session.agentId);
+    if (!found) return;
+    const last = session.last;
+    const fields = {};
+    if (typeof result.prompt === 'string' && result.prompt !== last.prompt) fields.prompt = result.prompt;
+    if (typeof result.name === 'string' && result.name !== last.name) fields.name = result.name;
+    if (typeof result.description === 'string' && result.description !== last.description) fields.description = result.description;
+    if (Array.isArray(result.tools) && !sameList(result.tools, last.tools)) fields.tools = result.tools;
+    session.last = {
+      prompt: typeof result.prompt === 'string' ? result.prompt : last.prompt,
+      name: typeof result.name === 'string' ? result.name : last.name,
+      description: typeof result.description === 'string' ? result.description : last.description,
+      tools: Array.isArray(result.tools) ? [...result.tools] : last.tools,
+    };
+    if (applyAgentFields(found.agent, found.isLead, fields).length) session.name = found.agent.name || found.agent.agent_id;
+  }
+
+  /**
+   * Open the Squad Prompt Starter on an agent (or switch it to that agent). The pop-out Prompt Starter
+   * lets go first, so one prompt is never edited in two places.
+   */
+  function openSquadStarter(agentId) {
+    if (!state.draft || !editable()) return;
+    if (starterShowing()) closeStarter();
+    squadStarter ||= createSquadStarter(container, {
+      getDraft: () => state.draft,
+      getTools: () => state.tools,
+      getModels: () => ({ models: state.models, default: state.defaultModel }),
+      onChange: (id, fields) => {
+        const found = agentById(id);
+        if (found && editable()) applyAgentFields(found.agent, found.isLead, fields);
+      },
+      onSquadChange: fields => {
+        if (!editable()) return;
+        if (typeof fields.objective === 'string') state.draft.objective = fields.objective;
+        markDirty();
+      },
+      onSave: saveFromStarter,
+      onNewTool: id => openToolWizard(id),
+      templatePrompt: async id => {
+        const found = agentById(id);
+        if (!found) throw new Error('That agent is no longer in the squad.');
+        return templatePrompt(found.agent, found.isLead);
+      },
+      onClose: () => {
+        if (disposed || !state.draft) return;
+        renderCanvas();
+        renderInspector();
+      },
+    });
+    squadStarter.open(agentId).catch(error => say(`Could not open the Squad Prompt Starter: ${error.message}`, 'danger'));
   }
 
   /** The inspector changed the agent's name, role or tools: show it in the window too. */
@@ -1311,6 +1397,7 @@ export function renderWorkspaceView(container, payload = null) {
     renderCanvas();
     renderInspector();
     markDirty();
+    squadStarter?.refresh();
     say(`Made ${toolName} and gave it to ${agent.name || agentId}. Save the squad to keep it.`, 'success');
   }
 
@@ -1378,6 +1465,7 @@ export function renderWorkspaceView(container, payload = null) {
 
   async function save() {
     if (starterShowing()) starter.flush();  // the window's last edits are part of the squad
+    squadStarter?.flush();
     const draft = state.draft;
     const { errors } = checkDraft(draft);
     if (errors.length) { say('Fix the problems listed under the canvas first.', 'danger'); return false; }
@@ -1396,6 +1484,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.selection = keep?.type === 'node' && agentById(keep.id) ? keep : null;
       await loadFolders();
       renderAll();
+      squadStarter?.refresh();
       say(savedMessage(detail.removed_files || []), 'success');
       return true;
     } catch (error) {
@@ -1436,6 +1525,7 @@ export function renderWorkspaceView(container, payload = null) {
       try {
         if (state.selectedId === button.dataset.delete) {
           closeStarter();
+          squadStarter?.close();
           clearTimeout(draftTimer);
           draftTimer = null;
           if (draftInFlight) await draftInFlight;
@@ -1487,6 +1577,11 @@ export function renderWorkspaceView(container, payload = null) {
     }
     if (act === 'save' && editable()) await save();
     if (act === 'test-run') await testRun();
+    if (act === 'squad-starter' && editable()) {
+      const remembered = lastSquadStarterAgent(state.draft.id);
+      const selected = state.selection?.type === 'node' && agentById(state.selection.id) ? state.selection.id : '';
+      openSquadStarter(agentById(remembered) ? remembered : selected || state.draft.lead?.agent_id || '');
+    }
   });
 
   newForm.addEventListener('submit', async event => {
@@ -1510,12 +1605,14 @@ export function renderWorkspaceView(container, payload = null) {
     atRisk: () => state.dirty && draftSaveFailed,
     dispose() {
       if (starterShowing()) starter.flush();  // the window's last edits go into the draft
+      squadStarter?.flush();
       if (draftTimer) saveDraftNow({ keepalive: true });
       clearTimeout(metaTimer);
       disposed = true;
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', onPageHide);
       starter?.dispose();
+      squadStarter?.dispose();
     },
   };
 

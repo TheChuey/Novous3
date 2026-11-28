@@ -724,6 +724,16 @@ export const Api = {
   async generateStarterText(model, prompt) {
     return send('POST', '/api/squad-development/prompt-starter/generate', { model, prompt });
   },
+  // Saved Prompt Starter choices ({ VARIABLE: [values] }): pre-prompts, saved squad sections, ...
+  async getStarterChoices() {
+    return (await get('/api/squad-development/prompt-starter/choices')).choices || {};
+  },
+  async addStarterChoice(variable, value) {
+    return (await send('POST', '/api/squad-development/prompt-starter/choices', { variable, value })).choices || {};
+  },
+  async removeStarterChoice(variable, value) {
+    return (await send('POST', '/api/squad-development/prompt-starter/choices/delete', { variable, value })).choices || {};
+  },
 
   // --- MCP servers (mcpServers component) ---
   async getMcpServers() {

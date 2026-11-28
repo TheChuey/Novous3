@@ -24,6 +24,26 @@ export function toId(name) {
   return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
 }
 
+/**
+ * A name or description the server accepts (no straight double quotes, backslashes or line breaks),
+ * looking the same: "x" becomes “x”, a line break a space, a backslash a slash. Each character is
+ * decided from the text before it, so cleaning the text up to the caret gives the caret's new place.
+ */
+export function safeLabel(value) {
+  return String(value ?? '')
+    .replace(/[ \t]*(?:\r\n|\r|\n)+[ \t]*/g, ' ')
+    .replace(/\\/g, '/')
+    .replace(/"/g, (quote, at, text) => (at === 0 || /[\s([{‘“]/.test(text[at - 1]) ? '“' : '”'));
+}
+
+/** safeLabel for a field being typed in: the cleaned value and where the caret goes, or null if nothing changes. */
+export function safeLabelEdit(value, caret = String(value ?? '').length) {
+  const text = String(value ?? '');
+  const clean = safeLabel(text);
+  if (clean === text) return null;
+  return { value: clean, caret: safeLabel(text.slice(0, caret)).length };
+}
+
 function agentFromNode(agentId, node, fallbackName) {
   const missing = !node || node.missing;
   return {
@@ -103,6 +123,9 @@ export function draftFromStored(detail, stored) {
     return {
       ...newAgent(item.agent_id, item.name || item.agent_id),
       ...item,
+      // A draft kept before labels were cleaned on the way in may still hold "quotes" or line breaks.
+      ...(typeof item.name === 'string' ? { name: safeLabel(item.name) } : {}),
+      ...(typeof item.description === 'string' ? { description: safeLabel(item.description) } : {}),
       tools: Array.isArray(item.tools) ? item.tools.filter(tool => tool !== 'call_subagent') : [],
       exists: Boolean(node) && !node.missing,
       inFolder: Boolean(node?.in_folder),
@@ -433,7 +456,7 @@ export function checkDraft(draft) {
     if (!ID_PATTERN.test(agent.agent_id)) errors.push(`${role}: ids use lowercase letters, digits, '-' or '_'.`);
     if (!String(agent.name || '').trim()) errors.push(`${role}: a name is required.`);
     if (UNSAFE_LABEL.test(agent.name || '') || UNSAFE_LABEL.test(agent.description || '')) {
-      errors.push(`${role}: names and roles cannot contain double quotes, backslashes or line breaks.`);
+      errors.push(`${role}: names and descriptions cannot contain double quotes, backslashes or line breaks.`);
     }
     if (agent.programmatic) continue;
     if (!agent.exists && !String(agent.prompt || '').trim()) errors.push(`${role}: a new agent needs a prompt.`);

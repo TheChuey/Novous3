@@ -615,7 +615,8 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
 
 **Inspector (right):** for the selected node:
 
-- **Every node:** name, id (generated from the name) and a one-line role, plus a **Delete** button.
+- **Every node:** name, id (generated from the name) and a one-line description, plus a **Delete** button.
+  The description is what the Lead's agent list shows; the prompt's `## Role` section is separate.
   Deleting a saved agent asks first, and says what happens to its file (see step 5 of the save).
 - **Sub-agents:** an **Order of execution** choice, "Step n of m", moves the agent in the order.
   "Not in the pipeline" takes it out and joins its neighbours, while keeping it in the squad.
@@ -634,8 +635,7 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
   - **Open in Prompt Starter** opens the full Prompt Starter in **draft mode**, described below.
   - **Update agent list** (Lead only) rewrites the "## Squad Agents" section.
 
-  **Clicking the Lead or a sub-agent on the canvas** also opens the Prompt Starter. It opens in its
-  own browser window, the pop-out:
+  **Open in Prompt Starter** opens the Prompt Starter in its own browser window, the pop-out:
   `starter.open({ popout: true, draft: { template, text, values, meta, onChange, onSave, onNewTool, onClose } })`.
   - **What it loads:** the agent's current prompt, or the template filled with the agent's name when
     the agent has no prompt yet.
@@ -654,12 +654,82 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
     that section does not stay: the starter and the save both rewrite it.
   - **Save squad** (in the window, where Use in squad was) saves the whole squad. When the squad is not
     complete yet, it says "Kept as a draft; the squad can't be saved yet: <first problem>".
-  - **One window:** clicking another agent switches the same window to it.
+  - **One window:** opening another agent switches the same window to it.
   - **Closing:** closing the window just closes it. Reloading or leaving the page closes it too.
   - **Blocked pop-ups:** when the browser blocks pop-ups, the dialog opens over the builder instead,
     and the status line says so.
-  - **Switching it off:** the toolbar's **Prompt Starter on click** box turns this off, so a click only
-    selects. The setting is remembered in the browser.
+
+  **Clicking the Lead or a sub-agent on the canvas** opens the **Squad Prompt Starter**, a pop-up over
+  the builder made for designing a Lead squad
+  ([../frontend/static/js/squad_starter/](../frontend/static/js/squad_starter/)). The toolbar's
+  **Squad Starter** button opens it too, on the agent last worked on in that squad.
+  - **Layout:** the roster on the left (the Lead, then the sub-agents that report to it, in order of
+    execution, each with a dot for complete, sections left, or no prompt), Setup and Build in the
+    middle, and the prompt in Monaco on the right. Clicking an agent in the roster switches to it.
+  - **Setup** follows the squad pattern. The Lead has name, role, description, the squad objective,
+    responsibilities and tools; a sub-agent has name, role, reports to (the Lead, read-only),
+    description and tools. Setting the objective fills the Lead prompt's `[SQUAD OBJECTIVE]`.
+    - Role and Responsibilities are the prompt's `## Role` and `## Responsibilities` sections, edited
+      in both directions.
+    - Name, description and tools are the agent's fields, as in the inspector. Renaming also updates
+      the prompt's `# Title`.
+    - **Draft with AI** writes Role, Responsibilities or the description with the model chosen in
+      the header. The text is shown for review before **Use this**.
+  - **Build** writes the prompt's remaining `## ` sections one at a time, in document order, like the
+    Prompt Starter's chain-fill.
+    - **The steps:** sections that are empty or hold a `[PLACEHOLDER]`. Fixed text, such as
+      Boundaries, is not a step, and in a mixed section only the placeholder is replaced.
+      `[SQUAD AGENTS]` stays the builder's.
+    - **What each step sends** (`sectionPrompt`):
+      - the step's instructions, which can be edited and saved as a default; saved instructions share
+        the Prompt Starter's `AI PRE-PROMPT <NAME>` keys;
+      - the setup (no tools for the Lead);
+      - the other agents, and for a sub-agent the Lead's role;
+      - every section written before it, in full and in order, plus the written sections after it.
+    - **The rules sent with it:** build on the earlier sections; do not repeat, restate or paraphrase
+      them; leave the topics of later sections to them.
+    - **Repetition check:** a reply that still repeats earlier lines is flagged (`repeatedLines`).
+      **Fill all remaining** stops there.
+    - **Accepting:** **Accept & next** writes the text into the prompt, where Ctrl+Z undoes it, and
+      writes the next section with it as context. **Skip** and **Stop** are there too.
+    - **Format:** every step also sends a format rule: steps and topics as `###` sub-headings
+      (`####` under them), plain sentences and `-` bullets, and no numbered lists, bold, italics or
+      backticks. The rule overrides saved instructions that ask for a numbered list. Replies are
+      cleaned to that format before they are shown (`headingFormat`), so a fenced example becomes
+      an indented block and never adds a `## ` section.
+  - **+ Section** injects a new `## ` section after any section. It holds a placeholder, so it joins
+    the steps where it was placed. With **Save to my sections** it is kept, with its instructions,
+    in the choices store under `SQUAD SECTIONS`.
+  - **Output format** (on the prompt bar, and on Build's Output Format step) fills `## Output Format`
+    without the model
+    ([../frontend/static/js/squad_starter/output_formats.js](../frontend/static/js/squad_starter/output_formats.js)):
+    - an output type, Text, Markdown or HTML, written under `### Output type`;
+    - optionally a structure: the built-in **Universal Agent Handoff**, or one of your own. Its
+      instructions and its skeleton, rewritten to match the output type, go under
+      `### Structure: <name>`, with the skeleton indented so its headings stay inside the section;
+    - Novous's "Return your result as your reply" line stays at the end;
+    - **Save as my format** keeps a name, instructions and a Markdown skeleton in the choices store
+      under `OUTPUT FORMATS`.
+  - **Tidy format** turns numbered lists, bold, italics and backticks in the written sections into
+    `###` sub-headings and plain text, as one undoable edit. The builder's `## Squad Agents` is left
+    alone.
+  - **Names and descriptions** are cleaned as they are typed or drafted: straight quotes become
+    “ ”, a line break becomes a space and a backslash a slash, because the save refuses those
+    (below). A draft kept before this is cleaned when it is restored.
+  - **What it remembers:**
+    - every edit reaches the builder about 0.3 s after typing stops, so it is in the squad's draft
+      (below);
+    - the last agent per squad, and each agent's tab and build step, are kept in the browser;
+    - each agent keeps its own Monaco model (undo, cursor, scroll) while the page is open.
+  - **A new agent with no prompt** gets the Lead or sub-agent template when it opens.
+  - **Copy design** copies the whole squad in the squad pattern as Markdown.
+  - **Switching it off:** the toolbar's **Squad Starter on click** box turns clicks off, so a click
+    only selects. The setting is remembered in the browser. Opening the Squad Prompt Starter closes
+    the pop-out Prompt Starter, so one prompt is never edited in two places.
+  - The pure logic, with its tests in
+    [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs), is in
+    `squad_starter_model.js`. The default section instructions are shared with the Prompt Starter in
+    [../frontend/static/js/starter_prompts.js](../frontend/static/js/starter_prompts.js).
 
   **Unsaved work is kept as a draft.** A moment after each change, the builder writes the whole draft
   to `library/squads/<id>/.builder-draft.json`, which is gitignored.
@@ -875,11 +945,17 @@ field of `RUN_STARTED` also accepts `lead`.
    with the draft logic in
    [../frontend/static/js/squads/pipeline_model.js](../frontend/static/js/squads/pipeline_model.js).
    The Squads page's "+ New squad" routes here.
-8. **Tests:**
+8. **The Squad Prompt Starter (built).** It lives in
+   [../frontend/static/js/squad_starter/](../frontend/static/js/squad_starter/). It covers Setup in
+   the squad pattern, the section-by-section Build with the no-repeat rules and the repetition check,
+   **+ Section**, **Output format**, **Tidy format** and Draft with AI.
+9. **Tests:**
    - Python: [../tests/test_squad_folders.py](../tests/test_squad_folders.py),
      [../tests/test_lead_pattern.py](../tests/test_lead_pattern.py),
      [../tests/test_agent_turn_limits.py](../tests/test_agent_turn_limits.py) and
      [../tests/test_live_scratchpad.py](../tests/test_live_scratchpad.py).
-   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs) and
-     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs). Run them with
+   - Node: [../tests/test_pipeline_model.mjs](../tests/test_pipeline_model.mjs),
+     [../tests/test_squad_context_model.mjs](../tests/test_squad_context_model.mjs) and
+     [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs) and
+     [../tests/test_output_formats.mjs](../tests/test_output_formats.mjs). Run them with
      `node --test tests/<file>.mjs`.

@@ -1532,6 +1532,9 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .sf-folder.is-selected .sf-folder-open { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
 .sf-folder-delete { width: 1.8rem; color: var(--text-muted); background: transparent; border: 1px solid var(--border-color); border-radius: 6px; cursor: pointer; }
 .sf-folder-delete:hover { color: var(--danger); border-color: var(--danger); }
+/* The Chat Console's Scratchpad buttons (test_panel.css), under the squad list; one column when narrow. */
+.sf-scratchpad { margin-top: .9rem; }
+.sf-scratchpad .test-group-buttons { grid-template-columns: repeat(auto-fill, minmax(min(135px, 100%), 1fr)); }
 .sf-stage { display: grid; gap: .55rem; min-width: 0; }
 .sf-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
 .sf-title { font-size: 1rem; overflow-wrap: anywhere; }

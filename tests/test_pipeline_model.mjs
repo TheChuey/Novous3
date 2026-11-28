@@ -3,7 +3,8 @@ import test from 'node:test';
 import {
   FINISH, START, addEdge, addLead, addMember, applyOrder, autoLayout, checkDraft, connectProblem, draftFromDetail,
   edgeShape, executionOrder, fillTemplate, insertIntoEdge, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
-  refreshSquadAgents, removeAgent, removeMember, renameAgent, savePayload, squadAgentsText, takeOut, toId, uniqueId,
+  refreshSquadAgents, removeAgent, removeMember, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText, takeOut,
+  toId, uniqueId,
 } from '../frontend/static/js/squads/pipeline_model.js';
 
 function detail() {
@@ -248,4 +249,27 @@ test('unsaved work kept on the server is restored over the saved squad', async (
   assert.deepEqual(restored.removed, ['writer']);
   assert.deepEqual(executionOrder(restored).order, ['researcher', 'editor']);
   assert.equal(draftFromStored(detail(), null).objective, 'Answer questions.', 'no draft: the saved squad');
+});
+
+test('labels are made safe to save: curly quotes, one line, no backslashes', async () => {
+  const { draftFromStored, storedDraftData } = await import('../frontend/static/js/squads/pipeline_model.js');
+  assert.equal(safeLabel('Coordinates the "organizer" squad'), 'Coordinates the “organizer” squad');
+  assert.equal(safeLabel('"Quoted" at the start, ("in brackets")'), '“Quoted” at the start, (“in brackets”)');
+  assert.equal(safeLabel('two\r\n  lines\nand\rmore'), 'two lines and more');
+  assert.equal(safeLabel('C:\\path'), 'C:/path');
+  assert.equal(safeLabel('Already safe. Keeps ’ and spaces  '), 'Already safe. Keeps ’ and spaces  ');
+  assert.equal(safeLabel(null), '');
+  assert.equal(safeLabelEdit('plain'), null, 'nothing to change');
+  assert.deepEqual(safeLabelEdit('say "hi" now', 5), { value: 'say “hi” now', caret: 5 });
+  assert.deepEqual(safeLabelEdit('a\r\nb', 3), { value: 'a b', caret: 2 }, 'the caret moves back with a removed character');
+
+  const saved = draftFromDetail(detail());
+  saved.lead.name = 'The "Lead"';
+  saved.lead.description = 'Coordinates the "organizer" squad\nwell.';
+  const restored = draftFromStored(detail(), { saved_at: '2026-11-27T10:00:00+00:00', base: 'abc', data: storedDraftData(saved) });
+  assert.equal(restored.lead.name, 'The “Lead”');
+  assert.equal(restored.lead.description, 'Coordinates the “organizer” squad well.');
+  assert.ok(!checkDraft(restored).errors.some(error => /double quotes/.test(error)), 'a restored draft saves');
+  saved.lead.description = 'Has a "quote"';
+  assert.ok(checkDraft(saved).errors.includes('Lead: names and descriptions cannot contain double quotes, backslashes or line breaks.'));
 });
