@@ -709,6 +709,10 @@ export const Api = {
   async getStarterTemplates() {
     return get('/api/squad-development/prompt-starter/templates');
   },
+  /** The "## Available Tools" section a save writes into a prompt for these tools ('' for none). */
+  async getToolsSection(names) {
+    return (await get(`/api/squad-development/tools-section?names=${encodeURIComponent(names.join(','))}`)).content || '';
+  },
   async getStarterToolInstructions(tool) {
     return get(`/api/squad-development/tools/${encodeURIComponent(tool)}/instructions`);
   },

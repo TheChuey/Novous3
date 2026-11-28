@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { draftFromDetail, FINISH, fillTemplate, START } from '../frontend/static/js/squads/pipeline_model.js';
 import {
-  agentDesign, agentStatus, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, FORMAT_RULE, fillStep, headingFormat,
-  insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle, repeatedLines,
-  rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt, unfilledVariables, writeSection,
+  agentDesign, agentStatus, applyToolsSection, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, FORMAT_RULE,
+  fillStep, headingFormat, insertSection, isToolsHeading, otherAgentsText, placeholderName, prepromptKey, promptSections,
+  readSection, renameTitle, repeatedLines, rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown,
+  tidyPrompt, toolsSectionText, unfilledVariables, writeSection,
 } from '../frontend/static/js/squad_starter/squad_starter_model.js';
 
 const stripFrontmatter = text => text.replace(/^---\n[\s\S]*?\n---\n+/, '');
@@ -82,7 +83,7 @@ test('build steps: document order, written sections skipped, a mixed section kee
   assert.deepEqual(steps.map(step => [step.heading, step.token]),
     [['Role', 'ROLE'], ['Purpose', 'PURPOSE'], ['Instructions', 'INSTRUCTIONS'], ['Output Format', 'OUTPUT FORMAT']]);
   const filled = fillStep(d.members[0].prompt, steps[3], 'A bullet list of sources.');
-  assert.match(filled, /## Output Format\nA bullet list of sources\.\nReturn your result as your reply\./);
+  assert.match(filled, /## Output Format\nA bullet list of sources\.\nReturn your result as your reply[.:]/);
   // The Lead's [SQUAD AGENTS] is the builder's; its fixed Role/Purpose/Boundaries are not steps.
   assert.deepEqual(buildSteps(d.lead.prompt).map(step => step.heading), ['Responsibilities', 'Execution Instructions']);
   const empty = buildSteps('# X\n\n## Notes\n\n## Role\nR.');
@@ -116,7 +117,7 @@ test('the request carries earlier sections in order, the no-repeat rule and what
   assert.match(text, /\*\*Writer\*\*/);
   assert.doesNotMatch(text, /\*\*Researcher\*\*/, 'the agent is not listed among the others');
   const ownCtx = sectionContext(prompt, { heading: 'Output Format', token: 'OUTPUT FORMAT' });
-  assert.match(ownCtx.own, /^Return your result as your reply\./);
+  assert.match(ownCtx.own, /^Return your result as your reply[.:]/);
 });
 
 test('the Lead request never hands the model tool names', () => {
@@ -286,4 +287,84 @@ test('every request carries the format rule; the squad defaults ask for sub-head
   const description = descriptionPrompt(prompt, ctx);
   assert.match(description, /no quotation marks or double quotes, no line breaks/);
   assert.ok(!description.includes('"Research"'));
+});
+
+// --- Tools section: what a save writes, shown as soon as the tools change ---------------------------
+const TOOLS = '## Available Tools\n\n### read_file\nRead a file.\n\nParameters:\n- path (required): The file.';
+
+test('the tools section is added at the end, replaced in place and removed with the last tool', () => {
+  const prompt = SUB_TEMPLATE.replace('[ROLE]', 'You read.');
+  const added = applyToolsSection(prompt, TOOLS);
+  assert.ok(added.endsWith(`- Do not claim to have read, written or changed anything unless a tool result confirms it.\n\n${TOOLS}\n`));
+  assert.equal(toolsSectionText(added), TOOLS);
+  assert.equal(applyToolsSection(added, TOOLS), added, 'the same tools change nothing');
+  assert.deepEqual(buildSteps(added).map(step => step.heading), buildSteps(prompt).map(step => step.heading), 'it is no build step');
+
+  const other = '## Available Tools\n\n### write_file\nWrite a file.';
+  const replaced = applyToolsSection(added, other);
+  assert.equal(toolsSectionText(replaced), other);
+  assert.equal(replaced.split('## Available Tools').length, 2, 'one tools section');
+  assert.equal(applyToolsSection(replaced, ''), applyToolsSection(prompt, ''), 'no tools: no section');
+  assert.equal(toolsSectionText(applyToolsSection(replaced, '')), '');
+
+  // A ## Tools section in the middle (made with + Section) is the one the save replaces, in place.
+  const middle = '# A\n\n## Role\nR.\n\n## Tools\n[TOOLS]\n\n## Boundaries\n- b\n';
+  assert.equal(applyToolsSection(middle, TOOLS), `# A\n\n## Role\nR.\n\n${TOOLS}\n\n## Boundaries\n- b\n`);
+  assert.ok(isToolsHeading('Tools') && isToolsHeading('available tools') && !isToolsHeading('Tool Reminder'));
+  assert.equal(applyToolsSection(middle.replace(/\n/g, '\r\n'), TOOLS), `# A\n\n## Role\nR.\n\n${TOOLS}\n\n## Boundaries\n- b\n`.replace(/\n/g, '\r\n'));
+});
+
+test('Tidy format leaves the tools section alone and the Lead never gets it in a request', () => {
+  const withTools = applyToolsSection(SUB_TEMPLATE.replace('[ROLE]', 'You read.'), `${TOOLS}\n\n- **Note**: \`kept\`.`);
+  assert.equal(toolsSectionText(tidyPrompt(withTools)), toolsSectionText(withTools));
+  const d = draft();
+  const leadPrompt = applyToolsSection(d.lead.prompt, TOOLS);
+  const step = buildSteps(leadPrompt)[0];
+  const lead = sectionPrompt(leadPrompt, step, { kind: 'lead', squad: { name: 'Research' }, agent: { name: 'Research Lead', tools: [] } });
+  // (Its Squad Agents list may still name a member's tools; the tools section itself stays out.)
+  assert.ok(!lead.includes('Read a file.') && !lead.includes('Available Tools'));
+  const subPrompt = applyToolsSection(d.members[0].prompt, TOOLS);
+  const sub = sectionPrompt(subPrompt, buildSteps(subPrompt)[0], { kind: 'subagent', squad: { name: 'Research' }, agent: { name: 'Researcher', tools: [] } });
+  assert.ok(sub.includes('## Available Tools'), 'a sub-agent sees its tools section as a later section');
+});
+
+// --- Build rules that make the generated prompt use its tools ---------------------------------------
+test('a sub-agent\'s working steps name each tool, search first and end with the full result', () => {
+  const prompt = SUB_TEMPLATE.replace('[ROLE]', 'You research.').replace('[PURPOSE]', 'Find facts.');
+  const step = buildSteps(prompt).find(item => item.heading === 'Instructions');
+  const ctx = tools => ({ kind: 'subagent', squad: { name: 'Planner' }, agent: { name: 'Filler', tools: tools.map(name => ({ name, description: '' })) } });
+
+  const withKnowledge = sectionPrompt(prompt, step, ctx(['search_knowledge_branch', 'read_knowledge_branch_document']));
+  assert.match(withKnowledge, /Every tool listed under Agent setup gets a step that names it exactly/);
+  assert.match(withKnowledge, /Start with a step that searches the knowledge base \(search_knowledge_branch\)/);
+  assert.match(withKnowledge, /Do not add steps that save the result to the scratchpad or read it back/);
+  assert.match(withKnowledge, /End with a step that says what the reply must contain: the full result itself/);
+  assert.match(withKnowledge, /Never tell the agent to report, confirm or verify success, or to reply with a function call/);
+  assert.ok(!/ask_user_window/.test(withKnowledge));
+
+  const asking = sectionPrompt(prompt, step, ctx(['ask_user_window']));
+  assert.match(asking, /calls ask_user_window with a JSON object of two to four short questions/);
+  assert.ok(!/searches the knowledge base/.test(asking));
+
+  const none = sectionPrompt(prompt, step, ctx([]));
+  assert.match(none, /This agent has no tools: do not describe searching, reading files or calling any tool/);
+
+  const role = sectionPrompt(prompt, buildSteps(prompt.replace('You research.', '[ROLE]'))[0], ctx(['search_knowledge_branch']));
+  assert.match(role, /Never tell the agent to report, confirm or verify success/);
+  assert.ok(!/names it exactly/.test(role), 'only the working steps list the tool rules');
+});
+
+test('the Lead\'s requests follow the pipeline and know it only delegates or finishes', () => {
+  const d = draft();
+  const step = buildSteps(d.lead.prompt)[0];
+  const request = sectionPrompt(d.lead.prompt, step, {
+    kind: 'lead', squad: { name: 'Research' }, agent: { name: 'Research Lead', tools: [] },
+    pipeline: 'START → Ask the user (questionnaire) → Researcher (researcher) → FINISH', askStep: true,
+  });
+  assert.match(request, /The Lead only gives one agent its next task, or finishes\. It cannot ask the user, search, read or write anything itself/);
+  assert.match(request, /Follow the order of execution given below: name the agents in that order/);
+  assert.match(request, /delegates to the Ask the user step and writes the questions in its task, one per line/);
+  assert.match(request, /Order of execution \(the pipeline the Lead must follow\):\nSTART → Ask the user \(questionnaire\) → Researcher \(researcher\) → FINISH/);
+  const plain = sectionPrompt(d.lead.prompt, step, { kind: 'lead', squad: { name: 'Research' }, agent: { name: 'L', tools: [] } });
+  assert.ok(!/Order of execution/.test(plain) && !/Ask the user step/.test(plain));
 });

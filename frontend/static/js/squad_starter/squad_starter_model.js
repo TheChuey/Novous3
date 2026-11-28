@@ -313,14 +313,66 @@ function setupLines(ctx) {
   return lines.join('\n');
 }
 
+// Sections that are a sub-agent's working steps: they must say how and when each tool is used.
+const STEP_SECTIONS = new Set(['INSTRUCTIONS', 'EXECUTION INSTRUCTIONS']);
+const KNOWLEDGE_TOOL_NAMES = ['search_knowledge_branch', 'list_knowledge_branch_documents', 'read_knowledge_branch_document',
+  'get_knowledge_catalog'];
+
+/**
+ * A sub-agent's rules for using its tools reliably: every section says its reply is its result (small
+ * models otherwise reply with a made-up "report success" call); its working steps name each tool,
+ * search first when it can, and end with what the reply must contain.
+ */
+function toolRules(step, ctx) {
+  const tools = (ctx.agent?.tools || []).map(tool => (typeof tool === 'string' ? tool : tool.name));
+  const rules = ['Never tell the agent to report, confirm or verify success, or to reply with a function call: '
+    + 'its reply is its result, and Novous saves it for the Lead.'];
+  if (!STEP_SECTIONS.has(step.name)) return rules;
+  if (!tools.length) {
+    rules.push('This agent has no tools: do not describe searching, reading files or calling any tool; it works '
+      + 'from its task and the input it is given.');
+    return rules;
+  }
+  rules.push('Every tool listed under Agent setup gets a step that names it exactly, says when to call it and what to pass.');
+  if (tools.some(tool => KNOWLEDGE_TOOL_NAMES.includes(tool))) {
+    rules.push('Start with a step that searches the knowledge base (search_knowledge_branch) for what the task needs, '
+      + 'leaving knowledge_branch_id empty unless a specific branch is required, and uses the passages it finds.');
+  }
+  if (tools.includes('ask_user_window')) {
+    rules.push('Include a step that calls ask_user_window with a JSON object of two to four short questions, for example '
+      + '{"q1": "...", "q2": "..."}, and uses the answers.');
+  }
+  rules.push('Do not add steps that save the result to the scratchpad or read it back: Novous saves the reply. '
+    + 'End with a step that says what the reply must contain: the full result itself.');
+  return rules;
+}
+
+/** The Lead's rules: it only delegates or finishes, in the pipeline's order. */
+function leadRules(ctx) {
+  const rules = ['The Lead only gives one agent its next task, or finishes. It cannot ask the user, search, read or '
+    + 'write anything itself: describe which agent does what, and when to finish.'];
+  if (ctx.pipeline) rules.push('Follow the order of execution given below: name the agents in that order.');
+  if (ctx.askStep) {
+    rules.push('To ask the user something, the Lead delegates to the Ask the user step and writes the questions in its '
+      + 'task, one per line.');
+  }
+  return rules;
+}
+
 /**
  * The request for one section. ctx: { kind: 'lead'|'subagent', squad: { name, objective },
  * agent: { name, description, reportsTo, tools: [{ name, description }] }, agentsText, leadRole,
  * preprompt, addition }. The earlier sections go in full and in order, with the rule not to repeat them.
  */
 export function sectionPrompt(prompt, step, ctx) {
-  const { earlier, own, laterWritten, laterOpen } = sectionContext(prompt, step);
   const lead = ctx.kind === 'lead';
+  const context = sectionContext(prompt, step);
+  // The Lead decides without tools: its request never carries the tools section either.
+  const keep = section => !(lead && isToolsHeading(section.heading));
+  const earlier = context.earlier.filter(keep);
+  const laterWritten = context.laterWritten.filter(keep);
+  const laterOpen = context.laterOpen.filter(heading => keep({ heading }));
+  const { own } = context;
   const meaning = STARTER_VARIABLE_DESCRIPTIONS[step.name];
   const rules = [
     `Output only the body of the "## ${step.heading}" section: no heading, no preamble, no closing remarks.`,
@@ -332,6 +384,7 @@ export function sectionPrompt(prompt, step, ctx) {
   rules.push(lead
     ? 'Never mention tools, function calls, JSON or how agents are invoked: Novous starts the agents.'
     : 'Never describe calling or delegating to other agents: Novous coordinates the squad.');
+  rules.push(...(lead ? leadRules(ctx) : toolRules(step, ctx)));
   rules.push(FORMAT_RULE);
   let text = String(ctx.preprompt || '').trim();
   if (ctx.addition?.trim()) text += `\n\n${ctx.addition.trim()}`;
@@ -340,6 +393,7 @@ export function sectionPrompt(prompt, step, ctx) {
   text += `\n\nRules:\n${rules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')}`;
   text += `\n\nAgent setup:\n${setupLines(ctx)}`;
   if (ctx.agentsText) text += `\n\nThe squad's sub-agents:\n${ctx.agentsText}`;
+  if (lead && ctx.pipeline) text += `\n\nOrder of execution (the pipeline the Lead must follow):\n${ctx.pipeline}`;
   if (!lead && ctx.leadRole) text += `\n\nThe Lead's role:\n${ctx.leadRole}`;
   text += block('Earlier sections (already written, in order):', earlier);
   if (own) text += `\n\nThis section already contains (kept as it is; do not repeat it):\n${own}`;
@@ -378,8 +432,41 @@ export function cleanResponse(text, heading) {
 const FENCE_LINE = /^\s*(```+|~~~+)/;
 const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const CODE_INDENT = /^(?: {4}|\t)/;
-// The builder rewrites these from the squad itself; Tidy format leaves them alone.
-const BUILDER_SECTIONS = new Set(['squad agents']);
+// Written by Novous, not the model: the Lead's agent list, and the tools section a save generates.
+// Tidy format leaves them alone.
+const BUILDER_SECTIONS = new Set(['squad agents', 'available tools', 'tools']);
+// The heading the save treats as the tools section (agent_library.TOOLS_HEADING_PATTERN).
+const TOOLS_HEADING = /^(available\s+)?tools$/i;
+
+/** Whether a heading is the tools section the save regenerates (## Tools or ## Available Tools). */
+export function isToolsHeading(heading) {
+  return TOOLS_HEADING.test(String(heading || '').trim());
+}
+
+/**
+ * Put the "## Available Tools" section a save would write into the prompt now, the way the save does
+ * (agent_library._apply_section): it replaces a ## Tools / ## Available Tools section in place, is
+ * added at the end when there is none, and is removed when `section` is empty (no tools).
+ */
+export function applyToolsSection(prompt, section) {
+  return withEol(prompt, text => {
+    const value = lf(section).trim();
+    const found = promptSections(text).find(item => isToolsHeading(item.heading));
+    const before = (found ? text.slice(0, found.start) : text).replace(/\s+$/, '');
+    const after = found ? text.slice(found.end).trim() : '';
+    let result = before;
+    if (value) result += `${before ? '\n\n' : ''}${value}`;
+    if (after) result += `${result ? '\n\n' : ''}${after}`;
+    return `${result}\n`;
+  });
+}
+
+/** The tools section the prompt has now ('' when none), to compare with what a save would write. */
+export function toolsSectionText(prompt) {
+  const text = lf(prompt);
+  const found = promptSections(text).find(item => isToolsHeading(item.heading));
+  return found ? text.slice(found.start, found.end).trim() : '';
+}
 
 /** Bold and italic markers go (their text stays), `code` spans become plain text, stray backticks go. */
 function plainInline(text) {

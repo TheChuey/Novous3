@@ -826,6 +826,8 @@ class SquadRegistry:
             "max_parallel": 1,
             "pipeline": normalize_pipeline(pipeline) if isinstance(pipeline, dict) else None,
             "definition": "folder",
+            # The squad's own knowledge branch: its members search it when they name none.
+            "knowledge_branch": str(data.get("knowledge_branch") or ""),
         }
 
     def _read_definitions(self) -> dict[str, dict[str, Any]]:
@@ -1032,6 +1034,7 @@ class SquadRegistry:
         unknown = [
             agent_id for agent_id in subagents
             if agent_id not in subagent_ids and agent_id not in PROGRAMMATIC_SQUAD_STEPS
+            and agent_id not in LEAD_NOVOUS_STEPS  # steps Novous runs itself need no agent file
         ]
         if unknown:
             raise ValueError(
@@ -1543,6 +1546,8 @@ class SubAgentRunner:
                 "purpose": profile.purpose,
                 "boundaries": profile.boundaries,
                 "max_tool_rounds": profile.extras.get("max_tool_rounds"),
+                "remind_every_turn": profile.extras.get("remind_every_turn", False),
+                "tool_reminder": profile.extras.get("tool_reminder", ""),
             }
             return meta, profile.system_prompt
 
@@ -1583,7 +1588,12 @@ class SubAgentRunner:
             boundaries=str(meta.get("boundaries") or ""),
             model=str(meta.get("model") or ""),
             tools=[str(tool) for tool in tools],
-            extras={"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {},
+            extras={
+                **({"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {}),
+                # The agent's reminder, appended to its message every turn (see run_agent_turn).
+                **({"remind_every_turn": True, "tool_reminder": str(meta.get("tool_reminder") or "").strip()}
+                   if meta.get("remind_every_turn") and str(meta.get("tool_reminder") or "").strip() else {}),
+            },
         )
 
     def run_agent_turn_stream(
@@ -1759,6 +1769,11 @@ class SubAgentRunner:
             else:
                 agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
             agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
+            # A squad member's reply is its result: a fake call such as report_success gets one correction.
+            agent_instance.correct_fake_calls = bool(squad_run)
+            reminder = profile.extras.get("tool_reminder") if profile.extras.get("remind_every_turn") else ""
+            if reminder:
+                prompt_input = f"{prompt_input}\n\n[Reminder] {reminder}"
             try:
                 reply = str(agent_instance.think(prompt_input))
             except AgentTurnStopped:
@@ -1802,6 +1817,7 @@ class RagRetriever:
                 raise ValueError("A retrieval query is required.")
             branch_id = str(
                 parameters.get("knowledge_branch_id")
+                or rag.default_branch_id()  # a squad's own knowledge branch, during its run
                 or rag.selected_source_id()
             )
             top_k = int(parameters.get("top_k", 5))
@@ -2246,9 +2262,21 @@ LEAD_NODE_DEFAULTS = {"max_calls": 3, "timeout_s": 300}
 LEAD_CAPS = {
     "objective": 2000, "latest": 3000, "earlier_each": 400, "earlier_total": 4000, "notes": 1500,
     "assessment": 600, "task": 2000, "expected_output": 1000, "note": 500,
-    "final_each": 3000, "final_total": 12000,
+    "final_each": 3000, "final_total": 12000, "task_notes": 4000,
 }
 LEAD_DECISION_FIELDS = ("assessment", "action", "agent", "task", "expected_output", "outcome", "note")
+# Steps Novous runs itself in a Lead squad: no prompt and no tools; the Lead delegates to them like
+# agents. The text is the role the Lead sees for them.
+LEAD_NOVOUS_STEPS = {
+    "questionnaire": "Novous step: asks the user the questions you write in the task (one per line) "
+                     "in a pop-up and returns their answers",
+    RAG_RETRIEVER_ID: "Novous step: searches the knowledge base with your task text as the query and "
+                      "returns the matching passages",
+}
+# Tools that read the knowledge base; a member with any of them is told which branches exist.
+KNOWLEDGE_TOOLS = ("search_knowledge_branch", "list_knowledge_branch_documents",
+                   "read_knowledge_branch_document", "get_knowledge_catalog")
+LEAD_MAX_QUESTIONS = 8
 LEAD_DECISION_PROTOCOL = """## Decision protocol (added by Novous)
 Each turn Novous gives you the squad's current state. Reply with one JSON object only.
 1. In "assessment", review the latest result in two or three sentences: is it usable, and what is still missing?
@@ -2313,6 +2341,8 @@ class _LeadState:
         self.deadline = self.started + float(self.limits["run_timeout_s"])
         self.final_failed = False  # consolidation did not produce the Lead's answer
         self.previous_sections: dict[str, str] = {}
+        self.knowledge_branch = str(squad.get("knowledge_branch") or "")
+        self.knowledge_text: str | None = None  # the branches, listed once per run (knowledge_section)
 
         meta, body = subagent_runner.load_agent(self.lead)
         profile = subagent_runner._build_profile(self.lead, meta, body)
@@ -2324,6 +2354,9 @@ class _LeadState:
         self.member_prompts: dict[str, str] = {}
         self.member_models: dict[str, str] = {}
         for agent in self.members:
+            if agent in LEAD_NOVOUS_STEPS:
+                self.roles[agent], self.tools[agent] = LEAD_NOVOUS_STEPS[agent], []
+                continue
             if agent in PROGRAMMATIC_SQUAD_STEPS:
                 self.roles[agent], self.tools[agent] = "programmatic step run by Novous", []
                 continue
@@ -2755,10 +2788,11 @@ class LeadPattern(BasePattern):
             "started_at": _now(), "ended_at": "", "result_entry_id": "", "error": "",
         }
         state.tasks.append(task)
-        squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
-                              f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
+        task_entry = squad_scratchpad.post(run.trace_id, "orchestrator", "task", f"{task['id']} task -> {agent}",
+                                           f"{task['task']}\n\nExpected output:\n{task['expected_output'] or 'Not specified.'}")
         self._task_event(state, task)
         output, error = self._run_task(state, task, previous)
+        notes = self._task_notes(run.trace_id, agent, int(task_entry.get("seq") or 0), output or "")
         task["ended_at"] = _now()
         if error is None:
             task["status"], text = "done", output
@@ -2772,6 +2806,9 @@ class LeadPattern(BasePattern):
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
+        if notes:
+            # What the member put in notes is part of its work: the Lead and the final answer see it too.
+            text = f"{text}\n\nNotes saved during this task:\n{notes}"
         state.results[task["id"]] = text
         entry = squad_scratchpad.post(run.trace_id, agent, "result", f"{task['id']} result ({task['status']})", text)
         task["result_entry_id"] = entry["id"]
@@ -2782,6 +2819,10 @@ class LeadPattern(BasePattern):
     def _run_task(self, state: _LeadState, task: dict[str, Any],
                   previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
         run, agent = state.run, task["agent"]
+        if agent == "questionnaire":
+            return self._ask_user(state, task, previous)
+        if agent == RAG_RETRIEVER_ID:
+            return self._search_knowledge(state, task)
         handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
         if handler:
             error = getattr(SequentialPattern, handler)(run)
@@ -2803,17 +2844,128 @@ class LeadPattern(BasePattern):
                                 int(info["estimated_tokens"]), int(info["num_ctx"]))
 
         try:
-            output = subagent_runner.run_agent_turn(
-                agent, prompt, run.request.parameters, trace_id=trace_id,
-                should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
-                deadline=min(time.monotonic() + timeout_s, state.deadline),
-                on_round=report,
-            )
+            with rag.default_branch(state.knowledge_branch):  # the squad's branch, when it has one
+                output = subagent_runner.run_agent_turn(
+                    agent, prompt, run.request.parameters, trace_id=trace_id,
+                    should_stop=lambda: codebuilder_run_state.is_cancelled(trace_id),
+                    deadline=min(time.monotonic() + timeout_s, state.deadline),
+                    on_round=report,
+                )
         except Exception as exc:
             return None, exc
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
         return str(output), None
+
+    # --- Novous steps: asking the user and searching the knowledge base -------------------
+
+    @staticmethod
+    def parse_questions(text: str) -> dict[str, str]:
+        """Questions from a task or a result: a JSON object or list of questions, else the lines (and
+        sentences) that end with "?" or start with "Question:", without list markers. At most
+        LEAD_MAX_QUESTIONS, keyed q1, q2, ..."""
+        raw = str(text or "").strip()
+        found: list[str] = []
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            data = data.get("questions", data)
+        if isinstance(data, dict):
+            found = [str(value) for value in data.values() if isinstance(value, str)]
+        elif isinstance(data, list):
+            found = [str(value) for value in data if isinstance(value, str)]
+        else:
+            for line in raw.splitlines():
+                labelled = re.match(r"^\s*(?:[-*+]|\d+[.)])?\s*question\s*\d*\s*:\s*(\S.*)$", line, re.IGNORECASE)
+                line = re.sub(r"^\s*(?:[-*+]|\d+[.)]|q\d+[:.)]|question\s*\d*\s*:)\s*", "", line, flags=re.IGNORECASE).strip()
+                if not line:
+                    continue
+                if "?" in line:
+                    found.extend(part.strip() + "?" for part in re.split(r"\?", line)[:-1] if part.strip())
+                elif labelled:
+                    found.append(labelled.group(1).strip())
+        clean = []
+        for question in found:
+            question = " ".join(question.split())[:300]
+            if question and question not in clean:
+                clean.append(question)
+        return {f"q{index + 1}": question for index, question in enumerate(clean[:LEAD_MAX_QUESTIONS])}
+
+    @staticmethod
+    def questionnaire_window(questions_json: str) -> str:
+        """The pop-up questionnaire on the user's PC (ask_user_window), imported when first needed."""
+        from tools.promoted_tools import ask_user_window
+
+        return ask_user_window(questions_json)
+
+    def _ask_user(self, state: _LeadState, task: dict[str, Any],
+                  previous: dict[str, Any] | None) -> tuple[str | None, Exception | None]:
+        """Ask the user the questions in the Lead's task (else in the previous result) in the
+        questionnaire pop-up and hand back the questions with their answers."""
+        questions = self.parse_questions(task["task"])
+        if not questions and previous:
+            questions = self.parse_questions(state.results.get(previous["id"], ""))
+        if not questions:
+            return None, RuntimeError("There are no questions to ask: write them in the task, one per line, "
+                                      "each ending with a question mark.")
+        try:
+            data = json.loads(self.questionnaire_window(json.dumps(questions, ensure_ascii=False)))
+        except Exception as exc:
+            return None, RuntimeError(f"The questionnaire could not be shown: {exc}")
+        if not isinstance(data, dict) or data.get("status") != "success":
+            message = data.get("message") if isinstance(data, dict) else ""
+            return None, RuntimeError(f"The user did not answer the questionnaire{f': {message}' if message else ''}.")
+        answers = data.get("answers") or {}
+        lines = [f"Q: {question}\nA: {str(answers.get(key) or '').strip() or '(no answer)'}"
+                 for key, question in questions.items()]
+        return "The user answered these questions:\n\n" + "\n\n".join(lines), None
+
+    @staticmethod
+    def passages_text(raw: str) -> tuple[str | None, Exception | None]:
+        """rag-retriever's JSON as readable passages for the Lead and the next step."""
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return str(raw), None
+        payload = data.get("payload") or {}
+        if data.get("status") == "error":
+            return None, RuntimeError(f"The knowledge search failed: {payload.get('error') or 'unknown error'}")
+        branch = payload.get("knowledge_branch_name") or payload.get("knowledge_branch_id") or "the knowledge base"
+        query = payload.get("query") or ""
+        results = payload.get("results") or []
+        if not results:
+            return f'No passages in "{branch}" matched "{query}".', None
+        lines = [f'Found {len(results)} passage{"s" if len(results) != 1 else ""} in "{branch}" for "{query}":']
+        for index, item in enumerate(results, 1):
+            text = " ".join(str(item.get("content") or item.get("text") or "").split())
+            lines.append(f"{index}. {item.get('path') or 'unknown document'} (score {float(item.get('score') or 0):.2f})\n"
+                         f"   {_lead_cap(text, 800)}")
+        return "\n".join(lines), None
+
+    def _search_knowledge(self, state: _LeadState, task: dict[str, Any]) -> tuple[str | None, Exception | None]:
+        """Search the squad's (or the selected) knowledge branch with the Lead's task text."""
+        query = " ".join(str(task["task"] or "").split())[:500]
+        if not query:
+            return None, RuntimeError("The knowledge search needs a query: write it in the task.")
+        with rag.default_branch(state.knowledge_branch):
+            raw = rag_retriever.run(query, dict(state.run.request.parameters or {}))
+        return self.passages_text(raw)
+
+    @staticmethod
+    def _task_notes(run_id: str, agent: str, since_seq: int, reply: str) -> str:
+        """The notes a member wrote with write_squad_scratchpad during its task, oldest first, apart
+        from any whose text its reply already holds; '' when there are none."""
+        entries = (squad_scratchpad.get(run_id, kind="note", author=agent, after_version=since_seq) or {}).get("entries", [])
+        said = " ".join(str(reply or "").split())
+        blocks = []
+        for entry in reversed(entries):
+            content = str(entry.get("content") or "").strip()
+            if not content or " ".join(content.split())[:200] in said:
+                continue
+            blocks.append(f"### {entry.get('title') or 'Note'}\n{content}")
+        return _lead_cap("\n\n".join(blocks), LEAD_CAPS["task_notes"]) if blocks else ""
 
     @staticmethod
     def member_sections(state: _LeadState, task: dict[str, Any], previous: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -2832,8 +2984,49 @@ class LeadPattern(BasePattern):
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))
-        sections.append(("Instructions:", "Work only on this task. Reply with your result; Novous saves it for the Lead."))
+        knowledge = LeadPattern.knowledge_section(state, task)
+        if knowledge:
+            sections.append(("Knowledge you can search:", knowledge))
+        sections.append(("Instructions:", "Work only on this task. Reply with your result itself, the full content, "
+                                          "not a function call; Novous saves it for the Lead."))
         return sections
+
+    @staticmethod
+    def knowledge_section(state: _LeadState, task: dict[str, Any]) -> str:
+        """For a member with knowledge tools: the branches it can search, which one an empty
+        knowledge_branch_id uses (the squad's own, else the selected one), and to search before
+        writing. Listed once per run; empty for a member without knowledge tools."""
+        tools = set(state.tools.get(task["agent"]) or [])
+        if not tools & set(KNOWLEDGE_TOOLS) and not any(tool.startswith("ragmem_") for tool in tools):
+            return ""
+        if state.knowledge_text is None:
+            state.knowledge_text = LeadPattern.knowledge_text(state.knowledge_branch)
+        if "search_knowledge_branch" not in tools:
+            return state.knowledge_text.replace(
+                "call search_knowledge_branch with a short query about what this task needs",
+                "use your knowledge tools to find what this task needs")
+        return state.knowledge_text
+
+    @staticmethod
+    def knowledge_text(squad_branch: str = "") -> str:
+        try:
+            bases = [base for base in rag.list_knowledge_sources() if base.get("active", True)]
+        except Exception as exc:
+            return (f"The knowledge branches could not be listed ({_one_line(exc, 120)}). Search anyway: an empty "
+                    "knowledge_branch_id searches the default branch.")
+        if not bases:
+            return "No knowledge branch is set up yet, so there is nothing to search; say so in your reply."
+        chosen = next((base for base in bases if squad_branch and str(base.get("id")) == squad_branch), None)
+        chosen = chosen or next((base for base in bases if base.get("selected")), None) or bases[0]
+        lines = ["Branches (name, id, indexed documents):"]
+        for base in bases[:12]:
+            used = " - used when knowledge_branch_id is empty" if base is chosen else ""
+            lines.append(f'- "{base.get("name")}" (id {base.get("id")}, {int(base.get("documents") or 0)} documents){used}')
+        lines.append(
+            "Search before you write: call search_knowledge_branch with a short query about what this task needs "
+            f'(leave knowledge_branch_id empty to search "{chosen.get("name")}"). Use the passages you find, cite '
+            "their document path, and say plainly when nothing matched.")
+        return "\n".join(lines)
 
     NOTEPAD_MAX_ENTRIES = 12
 

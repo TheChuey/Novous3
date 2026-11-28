@@ -13,6 +13,9 @@ const TEST_FUNCTIONS = [
   { id: 'viewScratchpad', label: 'View Scratchpad', icon: 'file-code', group: 'Scratchpad', action: null },
   { id: 'saveScratchpad', label: 'Save Scratchpad', icon: 'save', group: 'Scratchpad', action: null },
   { id: 'clearScratchpad', label: 'Clear Scratchpad', icon: 'trash-2', group: 'Scratchpad', action: null },
+  // Shown only where the page supplies them (Squad folders): the squad scratchpad's two views.
+  { id: 'squadEntries', label: 'Squad Entries', icon: 'clipboard', group: 'Scratchpad', action: null, optional: true },
+  { id: 'squadContext', label: 'Context Window', icon: 'activity', group: 'Scratchpad', action: null, optional: true },
   { id: 'viewKnowledgeCatalog', label: 'Knowledge TOC', icon: 'database', group: 'Knowledge', action: null },
   { id: 'viewRag', label: 'Knowledge Sources', icon: 'database', group: 'Knowledge', action: null }
 ];
@@ -51,6 +54,7 @@ export function buildTestPanel(containerId, actions = {}, { groups: only = null 
 
   TEST_FUNCTIONS.filter(test => !only || only.includes(test.group)).forEach((test) => {
     const action = actions[test.id] || test.action;
+    if (test.optional && typeof action !== 'function') return;
     const button = document.createElement('button');
     const label = document.createElement('span');
 

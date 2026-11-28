@@ -962,6 +962,10 @@ class Agent:
         self.should_stop: Callable[[], bool] | None = None
         self.deadline: float | None = None
         self.on_round: Callable[[dict], None] | None = None
+        # Squad runs turn this on: a reply that is nothing but a call to a tool the agent does not
+        # have (small models reply {"name": "report_success", ...} after writing their work into a
+        # note) gets one correction asking for the result itself, instead of becoming the result.
+        self.correct_fake_calls = False
 
     def _partial_reply(self) -> str:
         return next((str(m.get("content") or "") for m in reversed(self.messages)
@@ -1084,6 +1088,45 @@ class Agent:
         else:
             args = source.get("parameters") or source.get("arguments") or source.get("args") or {}
         return {"function": {"name": tool_name, "arguments": args}}
+
+    def _fake_calls(self, content: str) -> List[str]:
+        """The tool names when ``content`` is nothing but call-shaped JSON (one object, several or a
+        list, optionally fenced) for tools this agent does not have; [] for anything else."""
+        text = (content or "").strip()
+        fenced = re.fullmatch(r"```[a-zA-Z]*\s*\n?([\s\S]*?)\n?```", text)
+        if fenced:
+            text = fenced.group(1).strip()
+        if not text or text[0] not in "[{":
+            return []
+        decoder = json.JSONDecoder()
+        names: List[str] = []
+        index = 0
+        while index < len(text):
+            if text[index].isspace() or text[index] == ",":
+                index += 1
+                continue
+            try:
+                parsed, index = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                return []
+            for item in parsed if isinstance(parsed, list) else [parsed]:
+                if not isinstance(item, dict):
+                    return []
+                function = item.get("function")
+                source = function if isinstance(function, dict) else item
+                name = source.get("name")
+                if not isinstance(name, str) or name in self.tools or not (
+                        "arguments" in source or "parameters" in source):
+                    return []
+                names.append(name)
+        return names
+
+    def _fake_call_correction(self, names: List[str]) -> str:
+        """The one message a squad member gets when it replied with a call to a tool it lacks."""
+        missing = ", ".join(dict.fromkeys(names))
+        tools = ", ".join(sorted(self.tools)) or "none"
+        return (f"There is no tool named {missing}. Your tools are: {tools}. If your work is done, reply "
+                "with the result itself, the full content, as plain text. Do not write a function call.")
 
     def _extract_text_tool_calls(self, content: str) -> List[dict]:
         text = (content or "").strip()
@@ -1325,14 +1368,21 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
 
         if self.profile.mode == "chat" or not self.tools:
-            estimate = context_window.estimate_request(self.messages, "")
-            res = self._guarded_chat(
-                1, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
-            )
-            reply = self._format_rag_presenter_reply(res["message"]["content"])
-            self.messages.append({"role": "assistant", "content": reply})
+            for round_index in (1, 2):
+                estimate = context_window.estimate_request(self.messages, "")
+                res = self._guarded_chat(
+                    round_index, estimate, model=self.model, messages=self.messages, options={"num_ctx": self.num_ctx}
+                )
+                reply = self._format_rag_presenter_reply(res["message"]["content"])
+                self.messages.append({"role": "assistant", "content": reply})
+                fake = self._fake_calls(reply) if self.correct_fake_calls and round_index == 1 else []
+                if not fake:
+                    return reply
+                self.note_failure("unknown_tool", fake[0][:60], f"Text call to unavailable tool '{fake[0][:60]}'.")
+                self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
             return reply
 
+        corrected = False
         for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
             res = self._guarded_chat(
@@ -1351,7 +1401,14 @@ class Agent:
             tool_calls = native_calls or text_calls
 
             if not tool_calls:
-                return self._format_rag_presenter_reply(msg.get("content", ""))
+                content = msg.get("content", "")
+                fake = self._fake_calls(content) if self.correct_fake_calls and not corrected else []
+                if fake and round_index < self.max_tool_rounds:
+                    # Once per turn: ask for the result itself instead of a call to a missing tool.
+                    corrected = True
+                    self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
+                    continue
+                return self._format_rag_presenter_reply(content)
 
             origin = "native" if native_calls else "text_json"
             for call in tool_calls:
@@ -1779,6 +1836,9 @@ class ToolCatalog:
                 "name": meta["name"],
                 "provider": meta["provider"],
                 "description": meta["description"],
+                # The one-line wording a model is given for the tool (tools/data/tool_prompts.json),
+                # or '' when it gets the docstring.
+                "prompt_description": self.prompt_text(meta["name"]) or "",
                 "signature": meta["signature"],
                 "custom": meta.get("custom", False),
             }

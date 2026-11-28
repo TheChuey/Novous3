@@ -10,7 +10,7 @@ import { buildSteps, headingFormat, promptSections, readSection } from '../front
 const SUB_TEMPLATE = readFileSync(new URL('../squad_developement/lead_subagent_prompt.md', import.meta.url), 'utf8')
   .replace(/\r\n/g, '\n');
 const HANDOFF = BUILTIN_FORMATS[0];
-const REPLY = 'Return your result as your reply. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.';
+const REPLY = 'Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.';
 
 test('the Universal Agent Handoff ships built in, without a bold title', () => {
   assert.equal(HANDOFF.name, 'Universal Agent Handoff');

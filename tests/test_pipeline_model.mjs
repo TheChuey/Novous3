@@ -209,7 +209,8 @@ test('the save body matches the PUT /api/squads/{id} contract', () => {
   draft.limits.run_timeout_s = 900;
   draft.limits.lead_timeout_s = null;
   const body = savePayload(draft);
-  assert.deepEqual(Object.keys(body), ['name', 'description', 'objective', 'lead', 'members', 'pipeline']);
+  assert.deepEqual(Object.keys(body), ['name', 'description', 'objective', 'knowledge_branch', 'lead', 'members', 'pipeline']);
+  assert.equal(body.knowledge_branch, '', 'no squad branch: the selected one is used');
   assert.deepEqual(body.lead, { agent_id: 'research-lead', name: 'Research Lead', description: '', model: 'm', tools: [], prompt: draft.lead.prompt });
   assert.deepEqual(body.pipeline.nodes, [{ agent: 'researcher', max_calls: 2 }, { agent: 'writer' }]);
   assert.deepEqual(body.pipeline.limits, { max_cycles: 6, run_timeout_s: 900 });
@@ -272,4 +273,74 @@ test('labels are made safe to save: curly quotes, one line, no backslashes', asy
   assert.ok(!checkDraft(restored).errors.some(error => /double quotes/.test(error)), 'a restored draft saves');
   saved.lead.description = 'Has a "quote"';
   assert.ok(checkDraft(saved).errors.includes('Lead: names and descriptions cannot contain double quotes, backslashes or line breaks.'));
+});
+
+test('a saved agent in the squad folder can be renamed; the save renames its file', async () => {
+  const { draftFromStored, idLockReason, idTaken, storedDraftData } = await import('../frontend/static/js/squads/pipeline_model.js');
+  const inFolder = () => {
+    const value = detail();
+    Object.values(value.nodes).forEach(node => { node.in_folder = true; });
+    return value;
+  };
+  const draft = draftFromDetail(inFolder());
+  const researcher = draft.members[0];
+  assert.equal(idLockReason(draft, researcher), '');
+  assert.match(idLockReason(draftFromDetail(detail()), draftFromDetail(detail()).members[0]), /outside this squad/);
+  assert.match(idLockReason({ ...draft, builtin: true }, researcher), /Built-in squads keep their agent ids/);
+  assert.equal(idLockReason(draft, addMember(draftFromDetail(detail()), 'Fresh')), '', 'new agents are always free to rename');
+
+  renameAgent(draft, 'researcher', 'scout');
+  assert.equal(researcher.renamedFrom, 'researcher');
+  assert.deepEqual(draft.edges, [[START, 'scout'], ['scout', 'writer'], ['writer', FINISH]]);
+  renameAgent(draft, 'scout', 'finder');
+  assert.equal(researcher.renamedFrom, 'researcher', 'the first saved id is what the file has');
+  assert.equal(idTaken(draft, 'researcher'), true, 'the old file still has the id until the save');
+  assert.equal(idTaken(draft, 'researcher', researcher), false, 'it can take its saved id back');
+  assert.equal(idTaken(draft, 'writer', researcher), true);
+  assert.equal(idTaken(draft, 'editor', researcher), false);
+  assert.notEqual(uniqueId(draft, 'researcher'), 'researcher', 'a new agent does not take the old id');
+
+  const payload = savePayload(draft);
+  assert.equal(payload.members[0].agent_id, 'finder');
+  assert.equal(payload.members[0].renamed_from, 'researcher');
+  assert.equal(payload.members[1].renamed_from, undefined);
+  assert.deepEqual(payload.pipeline.edges, [[START, 'finder'], ['finder', 'writer'], ['writer', FINISH]]);
+
+  // Kept as a draft and restored: still the saved agent, renamed.
+  const restored = draftFromStored(inFolder(), { saved_at: 'now', base: 'abc', data: storedDraftData(draft) });
+  assert.deepEqual([restored.members[0].agent_id, restored.members[0].renamedFrom, restored.members[0].exists], ['finder', 'researcher', true]);
+  const gone = inFolder();
+  delete gone.nodes.researcher;
+  const orphan = draftFromStored(gone, { saved_at: 'now', base: 'abc', data: storedDraftData(draft) }).members[0];
+  assert.deepEqual([orphan.agent_id, orphan.renamedFrom, orphan.exists], ['finder', undefined, false], 'no file left: a new agent');
+
+  renameAgent(draft, 'finder', 'researcher');
+  assert.equal(researcher.renamedFrom, undefined, 'taking the saved id back forgets the rename');
+  assert.equal(savePayload(draft).members[0].renamed_from, undefined);
+
+  renameAgent(draft, 'researcher', 'scout');
+  removeAgent(draft, 'scout');
+  assert.deepEqual(draft.removed, ['researcher'], 'deleting a renamed agent removes the file it has');
+});
+
+test('Novous steps and the squad knowledge branch go into the draft and the save', async () => {
+  const { NOVOUS_STEPS, addNovousStep, draftFromStored, storedDraftData } = await import('../frontend/static/js/squads/pipeline_model.js');
+  const draft = draftFromDetail({ ...detail(), squad: { ...detail().squad, knowledge_branch: 'abc123' } });
+  assert.equal(draft.knowledgeBranch, 'abc123');
+  const ask = addNovousStep(draft, 'questionnaire');
+  assert.deepEqual([ask.name, ask.programmatic, ask.exists, ask.tools], ['Ask the user', true, true, []]);
+  assert.match(ask.description, /questions the Lead writes in its task/);
+  addNovousStep(draft, 'rag-retriever');
+  assert.throws(() => addNovousStep(draft, 'questionnaire'), /already has the Ask the user step/);
+  assert.throws(() => addNovousStep(draft, 'nope'), /Unknown Novous step/);
+  assert.deepEqual(Object.keys(NOVOUS_STEPS), ['questionnaire', 'rag-retriever']);
+  assert.ok(!checkDraft(draft).errors.some(error => /prompt/.test(error)), 'Novous steps need no prompt');
+  assert.match(squadAgentsText(draft), /- \*\*Ask the user\*\* \(`questionnaire`\): Novous step: asks the user/);
+
+  const body = savePayload(draft);
+  assert.equal(body.knowledge_branch, 'abc123');
+  const step = body.members.find(member => member.agent_id === 'questionnaire');
+  assert.deepEqual([step.tools, step.prompt], [[], null]);
+  const restored = draftFromStored(detail(), { saved_at: 'now', base: 'x', data: { ...storedDraftData(draft), knowledgeBranch: 'def456' } });
+  assert.equal(restored.knowledgeBranch, 'def456');
 });

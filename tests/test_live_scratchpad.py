@@ -64,6 +64,22 @@ def test_a_failing_listener_never_breaks_a_post():
         squad_scratchpad._listeners.remove(broken)
 
 
+def test_clearing_a_squad_deletes_only_its_saved_scratchpads():
+    for run_id, squad in [("tr_cs_a1", "alpha"), ("tr_cs_a2", "alpha"), ("tr_cs_b1", "beta"), ("tr_cs_a3", "alpha")]:
+        squad_scratchpad.begin(run_id, squad, "q")
+    for run_id in ["tr_cs_a1", "tr_cs_a2", "tr_cs_b1"]:
+        squad_scratchpad.finish(run_id, "success")  # tr_cs_a3 is still running
+    client = TestClient(app)
+
+    assert client.delete("/api/agent-memory/squad-scratchpads").status_code == 400
+    result = client.delete("/api/agent-memory/squad-scratchpads", params={"squad_id": "alpha"}).json()
+
+    assert result == {"squad_id": "alpha", "cleared": 2, "running": 1}
+    left = {run["run_id"] for run in client.get("/api/agent-memory/squad-scratchpads").json()["runs"]}
+    assert left == {"tr_cs_b1", "tr_cs_a3"}, "other squads and running runs are kept"
+    assert client.delete("/api/agent-memory/squad-scratchpads", params={"squad_id": "gamma"}).json()["cleared"] == 0
+
+
 def test_prompt_starter_defaults_include_the_lead_templates():
     defaults = TestClient(app).get("/api/squad-development/prompt-starter/defaults").json()
     assert {"agent", "subagent", "lead", "lead_subagent"} <= set(defaults)

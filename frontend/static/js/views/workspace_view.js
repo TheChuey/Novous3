@@ -11,13 +11,16 @@ import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
 import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
+import { applyToolsSection, toolsSectionText } from '../squad_starter/squad_starter_model.js';
+import { squadReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
 import { createAgentScratchpad } from '../agent_scratchpad.js';
 import { buildTestPanel } from '../test_panel.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
-  autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored, edgeShape, executionOrder,
-  fillTemplate, insertIntoEdge, isConnected, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
+  NOVOUS_STEPS, addNovousStep, autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
+  edgeShape, executionOrder, fillTemplate, idLockReason, idTaken, insertIntoEdge, isConnected, layoutOrder, nearestEdge,
+  pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
   storedDraftData, takeOut,
 } from '../squads/pipeline_model.js';
@@ -66,6 +69,7 @@ export function renderWorkspaceView(container, payload = null) {
     folders: [], selectedId: null, detail: null, draft: null, dirty: false, selection: null,
     connectMode: false, connectFrom: null, drag: null, link: null, orderDrag: null, suppressClick: false,
     tools: [], models: [], defaultModel: DEFAULT_MODEL_LABEL, defaults: null, busy: false,
+    knowledgeBases: [],  // the RAG branches (GET /api/rag/bases), for the squad's Knowledge branch
     starterOnClick: readStarterOnClick(),
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
   };
@@ -112,6 +116,11 @@ export function renderWorkspaceView(container, payload = null) {
             <span class="small text-muted" data-role="draft-note" aria-live="polite"></span>
             <span class="sf-spacer"></span>
             <button class="btn btn-sm" type="button" data-act="add-member" title="Add a sub-agent to the squad">+ Sub-agent</button>
+            <select class="form-select sf-novous-step" data-role="novous-step" aria-label="Add a Novous step"
+                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, or search the knowledge base">
+              <option value="">+ Novous step…</option>
+              ${Object.entries(NOVOUS_STEPS).map(([id, step]) => `<option value="${id}">${esc(step.name)}</option>`).join('')}
+            </select>
             <button class="btn btn-sm" type="button" data-act="connect" aria-pressed="false"
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
             <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
@@ -150,18 +159,34 @@ export function renderWorkspaceView(container, payload = null) {
     try { localStorage.setItem(STARTER_ON_CLICK_KEY, state.starterOnClick ? '1' : '0'); } catch { /* storage unavailable */ }
     say(state.starterOnClick ? 'Clicking an agent opens it in the Squad Prompt Starter.' : 'Clicking an agent only selects it.');
   });
+  // "+ Novous step": a step Novous runs itself (Ask the user, Knowledge search), added unconnected.
+  $('novous-step').addEventListener('change', event => {
+    const id = event.target.value;
+    event.target.value = '';
+    if (id && state.draft && editable()) addNovousStepNow(id);
+  });
+  $('checks').addEventListener('click', event => {
+    const button = event.target.closest('[data-fix]');
+    if (!button) return;
+    try { applyReadinessFix(JSON.parse(button.dataset.fix)); } catch { /* an unreadable fix */ }
+  });
 
   function say(message, kind = '') {
     statusLine.textContent = message;
     statusLine.className = `small sf-status${kind ? ` text-${kind}` : ''}`;
   }
 
-  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad.
+  // The Chat Console's Scratchpad controls (View / Save / Clear), on the same Agent Scratchpad, plus
+  // the squad scratchpad's Entries and Context window views, on the open squad's newest run.
   const scratchpad = createAgentScratchpad({ host: container, notify: say });
+  const openRunScratchpad = view => openSquadScratchpad('', { view, squadId: state.draft?.id || '' })
+    .catch(error => say(`The squad scratchpad could not be opened: ${error.message}`, 'danger'));
   buildTestPanel($('scratchpad'), {
     viewScratchpad: scratchpad.open,
     saveScratchpad: scratchpad.save,
     clearScratchpad: scratchpad.clear,
+    squadEntries: () => openRunScratchpad('entries'),
+    squadContext: () => openRunScratchpad('context'),
   }, { groups: ['Scratchpad'] });
 
   // --- Resizable panels: drag the bars between the squad list, the canvas and the inspector ---------
@@ -508,9 +533,9 @@ export function renderWorkspaceView(container, payload = null) {
       ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
       ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
       ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
-        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${member.exists ? '' : ' · new'}`,
+        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${newOrRenamed(member)}`,
         member.programmatic ? 'programmatic' : 'member', { step: steps.get(member.agent_id) || 0, port: canEdit })).join('')}
-      ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${lead.exists ? '' : ' · new'}`, 'lead') : addLeadSvg()}
+      ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${newOrRenamed(lead)}`, 'lead') : addLeadSvg()}
       ${canEdit && selectedAgent ? deleteHandleSvg(selectedAgent) : ''}
       <path class="sf-link-preview" data-role="link-preview" d=""></path>`;
   }
@@ -806,6 +831,11 @@ export function renderWorkspaceView(container, payload = null) {
     for (const act of ['add-member', 'connect', 'delete-selected', 'layout']) {
       container.querySelector(`[data-act="${act}"]`).disabled = !canEdit;
     }
+    const novous = $('novous-step');
+    novous.disabled = !canEdit;
+    for (const option of novous.options) {
+      if (option.value) option.disabled = Boolean(draft && allIds(draft).includes(option.value));
+    }
     container.querySelector('[data-act="save"]').disabled = !canEdit || !state.dirty;
     container.querySelector('[data-act="squad-starter"]').disabled = !canEdit;
     container.querySelector('[data-act="test-run"]').disabled = !draft || state.busy || draft.readOnly
@@ -843,9 +873,44 @@ export function renderWorkspaceView(container, payload = null) {
     const box = $('checks');
     if (!state.draft || state.draft.readOnly) { box.innerHTML = ''; return; }
     const { errors, warnings } = checkDraft(state.draft);
+    // Readiness: what would stop an agent using its tools (never blocks saving).
+    const ready = squadReadiness(state.draft, { toolNames: state.tools.map(tool => tool.name) });
+    const who = id => esc(agentById(id)?.agent.name || id);
     box.innerHTML = errors.map(text => `<p class="sf-check is-error">${esc(text)}</p>`).join('')
       + warnings.map(text => `<p class="sf-check is-warning">${esc(text)}</p>`).join('')
+      + ready.map(issue => `<p class="sf-check is-${issue.level === 'warning' ? 'warning' : 'info'}">${who(issue.agentId)}: ${esc(issue.text)}${issue.fix
+        ? ` <button class="btn btn-sm sf-fix" type="button" data-fix="${esc(JSON.stringify({ agent: issue.agentId, ...issue.fix }))}">${esc(issue.fix.label)}</button>`
+        : ''}</p>`).join('')
       || '<p class="sf-check is-ok">The squad is ready to save.</p>';
+  }
+
+  /** A readiness fix from the checks or the Squad Prompt Starter: add or swap tools, or add a Novous step. */
+  function applyReadinessFix(fix) {
+    if (!state.draft || !editable() || !fix) return;
+    if (fix.kind === 'add-step') { addNovousStepNow(fix.id); return; }
+    const found = agentById(fix.agent);
+    const tools = found ? toolsAfterFix(found.agent.tools, fix) : null;
+    if (!tools) return;
+    applyAgentFields(found.agent, found.isLead, { tools });
+    pushMetaToStarter(found.agent);
+    syncToolsSection(found.agent);
+    say(`${found.agent.name || found.agent.agent_id}: ${fix.label}.`, 'success');
+  }
+
+  function addNovousStepNow(id) {
+    try {
+      const step = addNovousStep(state.draft, id);
+      state.selection = { type: 'node', id: step.agent_id };
+      syncAgentList();
+      renderCanvas();
+      renderInspector();
+      renderToolbar();
+      markDirty();
+      say(`Added the ${step.name} step. Connect it into the pipeline where it should run.`);
+      squadStarter?.refresh();
+    } catch (error) {
+      say(error.message, 'warning');
+    }
   }
 
   function renderAll() {
@@ -881,6 +946,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Description <input class="form-input" data-squad-field="description" maxlength="500" value="${esc(draft.description)}"></label>
       <label class="small">Objective <textarea class="form-input" data-squad-field="objective" rows="3" maxlength="2000"
         placeholder="What the squad as a whole must accomplish">${esc(draft.objective)}</textarea></label>
+      ${knowledgeField(draft)}
       <h4>Run limits</h4>
       <p class="small text-muted">Leave blank for the default.</p>
       <div class="sf-grid">
@@ -890,6 +956,21 @@ export function renderWorkspaceView(container, payload = null) {
         ${numberField('Run timeout (s)', 'run_timeout_s', limit('run_timeout_s'), LIMIT_RANGES.run_timeout_s, 'default 1800', 'data-limit')}
       </div>
       <p class="small text-muted">Select the Lead or a sub-agent on the canvas to edit it.</p>`;
+  }
+
+  /** The knowledge branch the squad's members (and its Knowledge search step) use when they name none. */
+  function knowledgeField(draft) {
+    const bases = state.knowledgeBases.filter(base => base.active !== false);
+    const selected = bases.find(base => base.selected);
+    const known = !draft.knowledgeBranch || bases.some(base => String(base.id) === draft.knowledgeBranch);
+    const options = [`<option value="">The branch selected in Knowledge${selected ? ` (${esc(selected.name)})` : ''}</option>`,
+      ...bases.map(base => `<option value="${esc(base.id)}"${String(base.id) === draft.knowledgeBranch ? ' selected' : ''}>${esc(base.name)}
+        (${Number(base.documents || 0)} documents)</option>`),
+      ...(known ? [] : [`<option value="${esc(draft.knowledgeBranch)}" selected>Missing branch ${esc(draft.knowledgeBranch)}</option>`])];
+    return `<label class="small">Knowledge branch
+        <select class="form-select" data-squad-field="knowledgeBranch">${options.join('')}</select></label>
+      <p class="small text-muted sf-field-hint">What the members with knowledge tools, and the Knowledge search step, search
+        when they name no branch. They are told the branches at the start of each task.</p>`;
   }
 
   function toolsField(agent) {
@@ -907,10 +988,81 @@ export function renderWorkspaceView(container, payload = null) {
     </details>`;
   }
 
+  /**
+   * Show the "## Available Tools" section a save writes, as soon as the tools change in the inspector
+   * (the Squad Prompt Starter does the same for its own tool picker). A prompt still empty is left for
+   * its template, and a prompt open in the pop-out Prompt Starter is that window's to change.
+   */
+  const toolsSections = new Map();
+  const toolsTickets = new Map();
+  async function syncToolsSection(agent) {
+    if (!String(agent.prompt || '').trim() || inStarter(agent)) return;
+    const tools = agent.tools.filter(tool => tool !== 'call_subagent');
+    const key = tools.join(',');
+    const ticket = (toolsTickets.get(agent) || 0) + 1;
+    toolsTickets.set(agent, ticket);
+    let section = toolsSections.get(key);
+    if (section === undefined) {
+      try {
+        section = await Api.getToolsSection(tools);
+      } catch (error) {
+        say(`The tools section could not be updated: ${error.message}`, 'warning');
+        return;
+      }
+      toolsSections.set(key, section);
+    }
+    if (disposed || toolsTickets.get(agent) !== ticket || agentById(agent.agent_id)?.agent !== agent) return;
+    if (toolsSectionText(agent.prompt) === section.trim()) return;
+    agent.prompt = applyToolsSection(agent.prompt, section);
+    const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
+    const area = showing ? inspector.querySelector('[data-agent-field="prompt"]') : null;
+    if (area) area.value = agent.prompt;
+    markDirty();
+  }
+
+  /** The canvas tag for an agent that is not saved yet, or whose id changes when the squad is saved. */
+  function newOrRenamed(agent) {
+    if (!agent.exists) return ' · new';
+    return agent.renamedFrom ? ' · renamed' : '';
+  }
+
+  /** The agent's file name: a renamed agent's file keeps its old id until the save. */
+  function agentFile(agent, isLead) {
+    return `${agent.renamedFrom || agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+  }
+
+  /**
+   * Change an agent's id in the draft. A saved agent's file is renamed when the squad is saved.
+   * Returns '' when done, else why not (the inspector and the Squad Prompt Starter both use this).
+   */
+  function changeAgentId(oldId, value) {
+    const found = editable() ? agentById(oldId) : null;
+    if (!found) return 'That agent is not in the squad any more.';
+    const { agent, isLead } = found;
+    const id = String(value || '').trim();
+    if (id === agent.agent_id) return '';
+    const locked = idLockReason(state.draft, agent);
+    if (locked) return locked;
+    if (!ID_PATTERN.test(id) || id === START || id === FINISH) return 'Ids use lowercase letters, digits, "-" or "_" (up to 64).';
+    if (idTaken(state.draft, id, agent)) return `The id "${id}" is already used in this squad (or by a file it still has until the save).`;
+    if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = id;
+    squadStarter?.renameAgent(agent.agent_id, id);
+    renameAgent(state.draft, agent.agent_id, id);
+    if (state.selection?.type === 'node' && state.selection.id === oldId) state.selection = { type: 'node', id };
+    if (!isLead) syncAgentList();
+    renderCanvas();
+    renderInspector();
+    markDirty();
+    say(agent.renamedFrom
+      ? `Renamed to "${id}". When you save, ${agentFile(agent, isLead)} becomes ${id}.${isLead ? 'md' : 'yaml'}.`
+      : `The id is "${id}".`);
+    return '';
+  }
+
   /** What deleting an agent does to its file, in the words of the confirmation. */
   function deleteNote(agent, isLead) {
     if (agent.programmatic || !agent.exists) return '';
-    const file = `${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    const file = agentFile(agent, isLead);
     return agent.inFolder && !state.draft.builtin
       ? `When you save, ${file} moves to library/.trash.`
       : 'Its file is kept: it is not stored in this squad folder, or the squad is built in.';
@@ -936,11 +1088,25 @@ export function renderWorkspaceView(container, payload = null) {
 
   function agentForm(agent, isLead) {
     if (agent.programmatic) {
-      return `${inspectorHead(agent.agent_id, agent, false)}
-        <p class="small text-muted">A programmatic step: Novous runs it itself, so it has no prompt or tools.</p>
+      const step = NOVOUS_STEPS[agent.agent_id];
+      const how = {
+        questionnaire: 'The Lead writes the questions in its task to this step, one per line. You answer them in a pop-up '
+          + '(it waits up to 5 minutes) and the next step gets your answers. Put it early in the pipeline.',
+        'rag-retriever': 'The Lead’s task text is the search query. It searches the squad’s knowledge branch (in the squad '
+          + 'settings), else the branch selected in Knowledge, and passes the matching passages to the next step.',
+      }[agent.agent_id];
+      return `${inspectorHead(step ? step.name : agent.agent_id, agent, false)}
+        <p class="small text-muted">${step ? esc(step.role) : 'A programmatic step: Novous runs it itself, so it has no prompt or tools.'}</p>
+        ${how ? `<p class="small sf-field-hint">${esc(how)}</p>` : ''}
         ${stepField(agent)}`;
     }
-    const where = `library/squads/${state.draft.id}/${agent.agent_id}.${isLead ? 'md' : 'yaml'}`;
+    const where = `library/squads/${state.draft.id}/${agentFile(agent, isLead)}`;
+    const locked = idLockReason(state.draft, agent);
+    const renameNote = agent.renamedFrom
+      ? `<p class="small text-muted sf-id-note">Renamed from <code>${esc(agent.renamedFrom)}</code>: when you save, its file becomes
+          <code>${esc(agent.agent_id)}.${isLead ? 'md' : 'yaml'}</code>, keeping every setting, and the old file moves to library/.trash.
+          Type <code>${esc(agent.renamedFrom)}</code> again to undo.</p>`
+      : '';
     const models = [`<option value="">Default (${esc(state.defaultModel)})</option>`]
       .concat(state.models.map(model => `<option value="${esc(model)}"${model === agent.model ? ' selected' : ''}>${esc(model)}</option>`));
     if (agent.model && !state.models.includes(agent.model)) {
@@ -952,7 +1118,8 @@ export function renderWorkspaceView(container, payload = null) {
       ${isLead ? '' : stepField(agent)}
       <label class="small">Name <input class="form-input" data-agent-field="name" data-agent="${tag}" maxlength="100" value="${esc(agent.name)}"></label>
       <label class="small">ID <input class="form-input" data-agent-field="agent_id" data-agent="${tag}" maxlength="64" value="${esc(agent.agent_id)}"
-        ${agent.exists ? 'readonly title="Saved agents keep their id"' : ''}></label>
+        ${locked ? `readonly title="${esc(locked)}"` : 'title="Lowercase letters, digits, - or _. A saved agent’s file is renamed when you save."'}></label>
+      ${renameNote}
       <label class="small">Description <input class="form-input" data-agent-field="description" data-agent="${tag}" maxlength="500"
         value="${esc(agent.description)}" placeholder="${isLead ? 'Coordinates the squad' : 'One line: what this agent does'}"></label>
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
@@ -1083,22 +1250,13 @@ export function renderWorkspaceView(container, payload = null) {
       inspector.querySelector('.sf-tools-count').textContent = `Tools (${agent.tools.length})`;
       renderCanvas();
       markDirty();
-    } else if (target.dataset.agentField === 'agent_id' && !agent.exists) {
-      const value = target.value.trim();
-      const taken = value !== agent.agent_id && allIds(state.draft).includes(value);
-      if (!ID_PATTERN.test(value) || taken || value === START || value === FINISH) {
-        say(taken ? `The id "${value}" is already used in this squad.` : 'Ids use lowercase letters, digits, "-" or "_".', 'warning');
+      syncToolsSection(agent);
+    } else if (target.dataset.agentField === 'agent_id' && !idLockReason(state.draft, agent)) {
+      const problem = changeAgentId(agent.agent_id, target.value);
+      if (problem) {
+        say(problem, 'warning');
         target.value = agent.agent_id;
-        return;
       }
-      if (starterSession?.squadId === state.draft.id && starterSession.agentId === agent.agent_id) starterSession.agentId = value;
-      squadStarter?.renameAgent(agent.agent_id, value);
-      renameAgent(state.draft, agent.agent_id, value);
-      state.selection = { type: 'node', id: value };
-      if (!isLead) syncAgentList();
-      renderCanvas();
-      renderInspector();
-      markDirty();
     }
   });
 
@@ -1302,6 +1460,8 @@ export function renderWorkspaceView(container, payload = null) {
         markDirty();
       },
       onSave: saveFromStarter,
+      onRenameAgent: (oldId, newId) => changeAgentId(oldId, newId),
+      onAddNovousStep: id => addNovousStepNow(id),
       onNewTool: id => openToolWizard(id),
       templatePrompt: async id => {
         const found = agentById(id);
@@ -1624,6 +1784,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.models = (data.models || []).filter(model => !/embed/i.test(model));
       state.defaultModel = data.default || DEFAULT_MODEL_LABEL;
     }).catch(() => {}),
+    Api.getRagBases().then(data => { state.knowledgeBases = data.bases || []; }).catch(() => {}),
   ]).then(() => {
     if (disposed) return;
     if (payload?.create) { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }

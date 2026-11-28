@@ -1648,3 +1648,8 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 @media (max-width: 760px) {
   .sf-builder { grid-template-columns: 1fr; }
 }
+
+.sf-novous-step { width: auto; max-width: 11rem; padding: .2rem .4rem; font-size: .85rem; }
+.sf-field-hint { margin: -.2rem 0 .4rem; }
+.sf-check.is-info { color: var(--text-muted); }
+.sf-check .sf-fix { margin-left: .4rem; padding: 0 .4rem; }

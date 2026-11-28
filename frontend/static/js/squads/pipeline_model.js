@@ -95,6 +95,8 @@ export function draftFromDetail(detail) {
     convertible: !detail.has_definition && Boolean(squad.pattern) && squad.pattern !== 'lead' && !detail.dedicated_pipeline,
     hasDefinition: Boolean(detail.has_definition),
     builtin: Boolean(detail.builtin),
+    // The knowledge branch the members search when they name none ('' = the branch selected in Knowledge).
+    knowledgeBranch: String(squad.knowledge_branch || ''),
     // Saved agents deleted in this draft: new agents do not reuse their ids before the save.
     removed: [],
     leadSpot: null,
@@ -119,8 +121,12 @@ export function draftFromStored(detail, stored) {
   const nodes = detail.nodes || {};
   const restore = item => {
     if (!item || typeof item !== 'object' || !item.agent_id) return null;
-    const node = nodes[item.agent_id];
-    return {
+    // A saved agent renamed in the draft: its file still has the old id. If that file is gone, the
+    // agent is new under its new id.
+    const renamedNode = item.renamedFrom ? nodes[item.renamedFrom] : null;
+    const renamed = Boolean(renamedNode) && !renamedNode.missing;
+    const node = renamed ? renamedNode : nodes[item.agent_id];
+    const agent = {
       ...newAgent(item.agent_id, item.name || item.agent_id),
       ...item,
       // A draft kept before labels were cleaned on the way in may still hold "quotes" or line breaks.
@@ -131,6 +137,8 @@ export function draftFromStored(detail, stored) {
       inFolder: Boolean(node?.in_folder),
       programmatic: node?.kind === 'programmatic' || Boolean(item.programmatic),
     };
+    if (!renamed) delete agent.renamedFrom;
+    return agent;
   };
   const members = Array.isArray(data.members) ? data.members.map(restore).filter(Boolean) : base.members;
   return {
@@ -138,6 +146,7 @@ export function draftFromStored(detail, stored) {
     name: typeof data.name === 'string' ? data.name : base.name,
     description: typeof data.description === 'string' ? data.description : base.description,
     objective: typeof data.objective === 'string' ? data.objective : base.objective,
+    knowledgeBranch: typeof data.knowledgeBranch === 'string' ? data.knowledgeBranch : base.knowledgeBranch,
     pattern: data.pattern || base.pattern,
     lead: data.lead === null ? null : (restore(data.lead) || base.lead),
     members,
@@ -164,8 +173,33 @@ export function allIds(draft) {
   return [draft.lead?.agent_id, ...draft.members.map(member => member.agent_id)].filter(Boolean);
 }
 
+/** Ids a saved agent renamed in this draft still has a file under (renamed when the squad is saved). */
+function renamedFromIds(draft) {
+  return [draft.lead, ...draft.members].map(agent => agent?.renamedFrom).filter(Boolean);
+}
+
+/**
+ * Whether an id is not free for `agent` (null for a new agent): another agent has it, or a file in the
+ * folder still has it until the save (a deleted agent, or the old id of a renamed one). An agent may
+ * always take back the id it was saved with.
+ */
+export function idTaken(draft, id, agent = null) {
+  if (agent && (id === agent.agent_id || id === agent.renamedFrom)) return false;
+  const others = [draft.lead, ...draft.members].filter(item => item && item !== agent);
+  return others.some(item => item.agent_id === id || item.renamedFrom === id) || (draft.removed || []).includes(id);
+}
+
+/** Why an agent's id cannot be changed here ('' when it can). Saved agents are renamed when the squad is saved. */
+export function idLockReason(draft, agent) {
+  if (!agent || agent.programmatic) return 'Programmatic steps keep their id.';
+  if (!agent.exists) return '';
+  if (draft.builtin) return 'Built-in squads keep their agent ids.';
+  if (!agent.inFolder) return 'Its file is outside this squad’s folder, so it keeps its id.';
+  return '';
+}
+
 export function uniqueId(draft, base) {
-  const taken = new Set([...allIds(draft), ...(draft.removed || [])]);
+  const taken = new Set([...allIds(draft), ...(draft.removed || []), ...renamedFromIds(draft)]);
   const root = toId(base) || 'agent';
   if (!taken.has(root)) return root;
   let index = 2;
@@ -180,6 +214,34 @@ export function addMember(draft, name = 'New agent') {
   const row = draft.members.length;
   draft.layout[member.agent_id] = { x: Math.min(CANVAS.width - 100, 160 + (row % 4) * 170), y: CANVAS.height - 70 };
   return member;
+}
+
+/**
+ * Steps Novous runs itself in a Lead squad: no prompt and no tools, the Lead delegates to them like
+ * agents (orchestration LEAD_NOVOUS_STEPS). `role` is what the inspector and the Lead see.
+ */
+export const NOVOUS_STEPS = {
+  questionnaire: {
+    name: 'Ask the user',
+    role: 'Novous step: asks the user the questions the Lead writes in its task (one per line) in a pop-up and passes the answers on.',
+  },
+  'rag-retriever': {
+    name: 'Knowledge search',
+    role: 'Novous step: searches the knowledge base with the Lead’s task text as the query and passes the matching passages on.',
+  },
+};
+
+/** Add a Novous step (not connected yet) and return it. Throws when the squad already has it. */
+export function addNovousStep(draft, id) {
+  const kind = NOVOUS_STEPS[id];
+  if (!kind) throw new Error(`Unknown Novous step: ${id}`);
+  if (allIds(draft).includes(id)) throw new Error(`The squad already has the ${kind.name} step.`);
+  const step = { ...newAgent(id, kind.name), description: kind.role, programmatic: true, exists: true };
+  draft.members.push(step);
+  draft.removed = (draft.removed || []).filter(removed => removed !== id);
+  const row = draft.members.length;
+  draft.layout[id] = { x: Math.min(CANVAS.width - 100, 160 + (row % 4) * 170), y: CANVAS.height - 70 };
+  return step;
 }
 
 /** Give a squad whose Lead was deleted a new, empty Lead. */
@@ -200,7 +262,9 @@ export function removeAgent(draft, agentId) {
   const isLead = Boolean(draft.lead) && draft.lead.agent_id === agentId;
   const agent = isLead ? draft.lead : draft.members.find(member => member.agent_id === agentId);
   if (!agent) return null;
-  if (agent.exists && !draft.removed?.includes(agentId)) draft.removed = [...(draft.removed || []), agentId];
+  // The id its file has: a renamed agent's file still has the old one until the save.
+  const fileId = agent.renamedFrom || agentId;
+  if (agent.exists && !draft.removed?.includes(fileId)) draft.removed = [...(draft.removed || []), fileId];
   if (isLead) {
     draft.leadSpot = draft.layout[agentId] || draft.leadSpot;
     draft.lead = null;
@@ -216,10 +280,17 @@ export function removeMember(draft, agentId) {
   if (draft.members.some(member => member.agent_id === agentId)) removeAgent(draft, agentId);
 }
 
-/** Rename an agent id everywhere it appears (only new agents may be renamed). */
+/**
+ * Rename an agent id everywhere it appears. A saved agent remembers the id its file has (renamedFrom);
+ * the save renames the file. Taking the saved id back forgets the rename.
+ */
 export function renameAgent(draft, oldId, newId) {
   const agent = oldId === draft.lead?.agent_id ? draft.lead : draft.members.find(member => member.agent_id === oldId);
   if (!agent || oldId === newId) return;
+  if (agent.exists) {
+    agent.renamedFrom ||= oldId;
+    if (agent.renamedFrom === newId) delete agent.renamedFrom;
+  }
   agent.agent_id = newId;
   draft.edges = draft.edges.map(([from, to]) => [from === oldId ? newId : from, to === oldId ? newId : to]);
   if (draft.layout[oldId]) {
@@ -526,6 +597,7 @@ export function savePayload(draft) {
     model: item.model || '',
     tools: item.programmatic ? [] : [...(item.tools || [])],
     prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
+    ...(item.exists && item.renamedFrom && item.renamedFrom !== item.agent_id ? { renamed_from: item.renamedFrom } : {}),
   });
   const limits = Object.fromEntries(Object.entries(draft.limits || {})
     .filter(([, value]) => Number.isInteger(value)));
@@ -537,6 +609,7 @@ export function savePayload(draft) {
     name: String(draft.name || '').trim(),
     description: String(draft.description || '').trim(),
     objective: String(draft.objective || '').trim(),
+    knowledge_branch: String(draft.knowledgeBranch || '').trim(),
     lead: draft.lead ? agent(draft.lead) : null,
     members: draft.members.map(agent),
     pipeline: {

@@ -147,6 +147,12 @@ def delete_template(name: str):
     return {"templates": invoke(prompt_starter.delete_template, name)}
 
 
+@router.get("/tools-section")
+def tools_section(names: str = ""):
+    """The '## Available Tools' section saving writes for these comma-separated tools."""
+    return {"content": invoke(agent_design.tools_section, [name for name in names.split(",") if name.strip()])}
+
+
 @router.get("/tools/{name}/instructions")
 def tool_instructions(name: str):
     return {"content": invoke(agent_design.tool_instructions, name)}

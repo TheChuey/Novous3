@@ -657,6 +657,8 @@ class ToolRegistryService:
                 "name": meta["name"],
                 "provider": meta["provider"],
                 "description": meta["description"],
+                # The one-line wording a model is given (tools/data/tool_prompts.json), or ''.
+                "prompt_description": tool_catalog.prompt_text(meta["name"]) or "",
                 "signature": meta["signature"],
                 "custom": meta["name"] in promoted or meta.get("custom", False),
             })

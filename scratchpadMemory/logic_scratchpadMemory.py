@@ -553,6 +553,18 @@ class SquadScratchpadService:
             self._write(runs)
         return True
 
+    def clear_squad(self, squad_id: str) -> dict[str, Any]:
+        """Delete every saved scratchpad of one squad. Runs still running are kept."""
+        with self._lock:
+            runs = self._read()
+            mine = [run_id for run_id, run in runs.items() if run.get("squad_id") == squad_id]
+            cleared = [run_id for run_id in mine if run_id not in self._active]
+            for run_id in cleared:
+                del runs[run_id]
+            if cleared:
+                self._write(runs)
+        return {"squad_id": squad_id, "cleared": len(cleared), "running": len(mine) - len(cleared)}
+
     def clear_entries(self, run_id: str, author: str = "", kind: str = "") -> int:
         """Remove entries from a run, keeping the run record. Works while the run is active."""
         with self._lock:

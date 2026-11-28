@@ -161,6 +161,86 @@ def test_a_removed_agent_another_squad_uses_keeps_its_file(library):
     assert (library / "squads" / "research" / "writer.yaml").is_file()
 
 
+def test_the_tools_section_preview_is_what_a_save_writes(library):
+    from squad_developement import agent_design
+
+    squad_architect.save_folder("research", make_draft())
+    prompt = yaml.safe_load((library / "squads" / "research" / "researcher.yaml").read_text(encoding="utf-8"))["prompt"]
+    saved = prompt[prompt.index("## Available Tools"):].strip()
+
+    assert agent_design.tools_section(["read_file"]) == saved
+    assert agent_design.tools_section(["read_file", "read_file", "call_subagent"]) == saved
+    assert agent_design.tools_section([]) == ""
+    with pytest.raises(ValueError, match="Invalid tool names"):
+        agent_design.tools_section(["bad name"])
+    client = TestClient(app)
+    assert client.get("/api/squad-development/tools-section", params={"names": "read_file"}).json()["content"] == saved
+
+
+def renamed(draft, index, new_id, old_id):
+    """Rename a saved agent in a draft (index None is the Lead) and keep its saved prompt."""
+    agent = draft.lead if index is None else draft.members[index]
+    agent.agent_id, agent.renamed_from, agent.prompt = new_id, old_id, None
+    return draft
+
+
+def test_a_saved_agent_can_be_renamed(library):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    # A setting the builder does not edit comes along with the rename.
+    data = yaml.safe_load((folder / "researcher.yaml").read_text(encoding="utf-8"))
+    (folder / "researcher.yaml").write_text(yaml.safe_dump({**data, "temperature": 0.2}, sort_keys=False), encoding="utf-8")
+    draft = renamed(renamed(make_draft(), None, "desk-lead", "research-lead"), 0, "scout", "researcher")
+
+    result = squad_architect.save_folder("research", draft)
+
+    scout = yaml.safe_load((folder / "scout.yaml").read_text(encoding="utf-8"))
+    assert (scout["id"], scout["name"], scout["temperature"], scout["tools"]) == ("scout", "Researcher", 0.2, ["read_file"])
+    assert scout["prompt"].startswith("# Researcher")
+    lead = agent_library.load_agent_definition_from_md(folder / "desk-lead.md")
+    assert (lead.id, lead.name) == ("desk-lead", "Research Lead")
+    assert "You lead the research squad." in (folder / "desk-lead.md").read_text(encoding="utf-8")
+    assert not (folder / "researcher.yaml").exists() and not (folder / "research-lead.md").exists()
+    assert {entry["file"] for entry in result["removed_files"]} == {"research-lead.md", "researcher.yaml"}
+    assert all("trash" in entry for entry in result["removed_files"])
+    definition = json.loads((folder / "squad.json").read_text(encoding="utf-8"))
+    assert (definition["lead"], definition["members"]) == ("desk-lead", ["scout", "writer"])
+    assert result["nodes"]["scout"]["in_folder"] is True
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: renamed(d, 0, "scout", "ghost"), "'ghost' has no file in this squad's folder"),
+    (lambda d: renamed(d, 0, "scout", "writer"), "'writer' is still an agent in this squad"),
+    (lambda d: renamed(renamed(d, 0, "scout", "researcher"), 1, "editor", "researcher"), "renamed twice"),
+    (lambda d: renamed(d, 0, "writer-2", "writer"), "'writer' is still an agent"),
+    (lambda d: renamed(d, None, "researcher", "research-lead"), "Each agent id may appear once|already"),
+])
+def test_renames_that_cannot_work_are_refused_before_writing(library, change, message):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    before = snapshot(folder)
+    with pytest.raises(ValueError, match=message):
+        squad_architect.save_folder("research", change(make_draft()))
+    assert snapshot(folder) == before
+
+
+def test_an_agent_another_squad_uses_keeps_its_id(library):
+    squad_architect.save_folder("research", make_draft())
+    squad_registry.create_squad("Other", "", "", ["researcher"])
+    with pytest.raises(ValueError, match="squad 'other' also uses 'researcher', so it keeps its id"):
+        squad_architect.save_folder("research", renamed(make_draft(), 0, "scout", "researcher"))
+
+
+def test_a_failed_rename_leaves_the_old_file(library, monkeypatch):
+    squad_architect.save_folder("research", make_draft())
+    folder = library / "squads" / "research"
+    before = snapshot(folder)
+    monkeypatch.setattr(squad_registry, "_validate_definition", lambda *args: (_ for _ in ()).throw(RuntimeError("no")))
+    with pytest.raises(RuntimeError):
+        squad_architect.save_folder("research", renamed(make_draft(), 0, "scout", "researcher"))
+    assert snapshot(folder) == before
+
+
 def test_a_builder_draft_is_kept_until_the_squad_is_saved(library):
     squad_manager.create_squad("Research")
     assert squad_architect.folder_detail("research")["draft"] is None

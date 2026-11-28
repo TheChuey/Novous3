@@ -673,6 +673,15 @@ with the Lead pinned on top and the `START` / `FINISH` terminals.
       in both directions.
     - Name, description and tools are the agent's fields, as in the inspector. Renaming also updates
       the prompt's `# Title`.
+    - **Tools in the prompt:** choosing tools there, or in the inspector, updates the prompt's
+      `## Available Tools` section at once.
+      - The text comes from `GET /api/squad-development/tools-section?names=...`, which renders it
+        with `agent_library._render_tools_section`. That is what `set_agent_tools` writes on save, so
+        saving leaves it as it is.
+      - Like the save, it replaces a `## Tools` or `## Available Tools` section, or is added at the end.
+      - It is not a build step, Tidy format leaves it alone, and it never goes into the Lead's requests.
+    - **Agent ID** changes the agent's id, the same way as the inspector (see the save's renames
+      below).
     - **Draft with AI** writes Role, Responsibilities or the description with the model chosen in
       the header. The text is shown for review before **Use this**.
   - **Build** writes the prompt's remaining `## ` sections one at a time, in document order, like the
@@ -771,12 +780,19 @@ moves its root from `workspace/squads` to `library/squads`.
    - names and descriptions cannot contain double quotes, backslashes or line breaks, because
      Markdown frontmatter is read by a line parser that does not unescape;
    - the pipeline must follow the rules;
-   - `code-squad` cannot be redefined.
+   - `code-squad` cannot be redefined;
+   - **a rename (`renamed_from`)** needs a file with the old id in this squad's folder. The old id must
+     not be another agent in the save or renamed twice, and no other squad may use it. Built-in
+     squads keep their ids.
 2. Create new agent files and update existing ones:
    - name, description and model are updated;
    - the prompt is replaced only when one is sent;
    - tools go through `agent_library.set_agent_tools`, which also regenerates the
-     "Available Tools" section.
+     "Available Tools" section;
+   - **a renamed agent's file** is copied to the new id with every setting it has, and its `id` is
+     updated. The old id is no longer in the definition, so step 5 moves the old file to the trash.
+     The builder records a saved agent's original id as `renamedFrom` until the save. Typing that id
+     back undoes the rename.
 
    Each file is read back the way a run loads it, and then the registry catalog check runs.
 3. **Write `squad.json` last.** Its `pattern: "lead"` is what makes the squad appear in squad lists,
@@ -959,3 +975,22 @@ field of `RUN_STARTED` also accepts `lead`.
      [../tests/test_squad_starter_model.mjs](../tests/test_squad_starter_model.mjs) and
      [../tests/test_output_formats.mjs](../tests/test_output_formats.mjs). Run them with
      `node --test tests/<file>.mjs`.
+
+## Tool reliability (added after the Planner run)
+
+- **Novous steps:** in a Lead squad, `questionnaire` (Ask the user) and `rag-retriever` (Knowledge search) need
+  no agent file (`LEAD_NOVOUS_STEPS`).
+  - Ask the user reads the questions from the Lead's task (`LeadPattern.parse_questions`), shows
+    `ask_user_window`, and returns Q/A text.
+  - Knowledge search uses the task text as the query and returns readable passages.
+- **Knowledge:** members with knowledge tools get a *Knowledge you can search* section (`knowledge_section`):
+  the branches, and which one an empty branch id uses. `squad.json` `knowledge_branch` sets the squad's
+  default (`rag.default_branch`).
+- **Run engine:**
+  - a squad member's reply that is only a call to a missing tool gets one correction
+    (`Agent.correct_fake_calls`);
+  - notes a member writes during its task are appended to its result (`_task_notes`);
+  - `remind_every_turn` / `tool_reminder` apply in squad runs.
+- **Builder:** readiness checks (`squads/readiness_model.js`) in the checks list and the Squad Starter
+  Setup; tool-aware Build rules; the Lead's Build gets the pipeline order.
+- See [../app_documentation/AGENT_TOOLS_GUIDE.md](../app_documentation/AGENT_TOOLS_GUIDE.md).

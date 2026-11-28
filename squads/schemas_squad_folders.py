@@ -27,6 +27,11 @@ class FolderAgentDraft(BaseModel):
         default=None, max_length=100_000,
         description="Prompt body; None keeps an existing agent's prompt and is not allowed for a new agent",
     )
+    renamed_from: Optional[str] = Field(
+        default=None, max_length=64,
+        description="The saved id this agent had: its file in this squad's folder is renamed to agent_id "
+                    "(every other setting in it is kept) and the old file moves to library/.trash",
+    )
 
 
 class PipelineNodeDraft(BaseModel):
@@ -50,6 +55,10 @@ class SquadFolderSave(BaseModel):
     objective: str = Field(default="", max_length=2000)
     lead: FolderAgentDraft
     members: List[FolderAgentDraft] = Field(default_factory=list, max_length=20)
+    knowledge_branch: str = Field(
+        default="", max_length=64, pattern=r"^[A-Za-z0-9_-]*$",
+        description="The knowledge branch the squad's members search when they name none ('' = the selected branch)",
+    )
     pipeline: Optional[PipelineDraft] = Field(
         default=None, description="None derives a linear pipeline from the members' order"
     )

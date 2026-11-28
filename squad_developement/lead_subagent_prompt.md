@@ -11,7 +11,7 @@
 
 ## Output Format
 [OUTPUT FORMAT]
-Return your result as your reply. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
 
 ## Boundaries
 - Work only on the task the Lead assigned in this turn.

@@ -51,6 +51,8 @@
 .ss-field-head label, .ss-field > .small:first-child { font-weight: 600; }
 .ss-field-head .ss-ai { margin-left: auto; }
 .ss-field textarea { resize: vertical; }
+.ss-id { font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: .85rem; }
+.ss-id[readonly] { color: var(--text-muted); }
 .ss-link { justify-self: start; padding: 0; color: var(--primary); background: none; border: none; cursor: pointer; font: inherit; text-decoration: underline; }
 .ss-chips, .ss-saved { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .ss-chip { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .25rem .15rem .55rem; font-size: .8rem;
@@ -136,3 +138,15 @@
   .ss-body { grid-template-columns: 11rem minmax(260px, var(--ss-design, 24rem)) 10px minmax(280px, 1fr); }
   .ss-model .form-select { min-width: 8rem; }
 }
+
+/* Readiness checks (Setup) and the flagged prompt lines */
+.ss-checks { display: grid; gap: .35rem; padding: .6rem; background: var(--bg-dark); border: 1px solid rgba(245, 158, 11, .45); border-radius: 8px; }
+.ss-checks.is-ok { display: flex; gap: .5rem; align-items: baseline; border-color: var(--border-color); }
+.ss-checks ul { margin: 0; padding-left: 1.1rem; display: grid; gap: .4rem; }
+.ss-check { font-size: .85rem; }
+.ss-check.is-info { color: var(--text-muted); }
+.ss-check .btn { margin-left: .35rem; }
+.ss-warn-badge { margin-left: auto; min-width: 1.2rem; padding: 0 .3rem; font-size: .7rem; font-weight: 700; text-align: center;
+  color: #1a1206; background: var(--warning); border-radius: 999px; }
+.ss-flag-line { background: rgba(245, 158, 11, .14); }
+.ss-flag-gutter { background: var(--warning); width: 3px !important; margin-left: 3px; }

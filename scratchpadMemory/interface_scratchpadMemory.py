@@ -75,6 +75,14 @@ def api_list_squad_scratchpads():
     return {"runs": squad_scratchpad.list_runs()}
 
 
+@router.delete("/api/agent-memory/squad-scratchpads")
+def api_clear_squad_scratchpads(squad_id: str = ""):
+    """Delete every saved scratchpad of one squad; runs still running are kept."""
+    if not squad_id.strip():
+        raise HTTPException(status_code=400, detail="squad_id is required.")
+    return squad_scratchpad.clear_squad(squad_id.strip())
+
+
 @router.get("/api/agent-memory/squad-scratchpads/{run_id}")
 def api_read_squad_scratchpad(run_id: str, kind: str = "", author: str = "", after_version: int | None = None):
     """A run's entries, newest first; ``after_version`` returns only entries posted after that

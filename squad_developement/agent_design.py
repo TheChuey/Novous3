@@ -232,6 +232,19 @@ def get_agent(squad_id: str, agent_id: str) -> dict:
     return {**member, "content": path.read_text(encoding="utf-8")}
 
 
+def tools_section(names: list[str]) -> str:
+    """The '## Available Tools' section a save writes into an agent's prompt for these tools
+    (agent_library.set_agent_tools), so an editor can show it before the save. Empty for no tools."""
+    clean = [name for name in dict.fromkeys(str(name).strip() for name in names) if name and name != "call_subagent"]
+    invalid = [name for name in clean if not agent_library.TOOL_NAME_PATTERN.match(name)]
+    if invalid:
+        raise ValueError(f"Invalid tool names: {', '.join(invalid)}")
+    if not clean:
+        return ""
+    tool_catalog.load_tools()
+    return "\n".join(agent_library._render_tools_section(clean))
+
+
 def tool_instructions(tool: str) -> str:
     tool_catalog.load_tools()
     meta = tool_catalog.registry.get(tool)

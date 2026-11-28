@@ -199,8 +199,9 @@ function renderContextView(target, { entries, selected, usage, onSelect }) {
 /**
  * Open a recoverable, run-scoped squad scratchpad. While the chosen run is running, it follows
  * the run live; `view: 'context'` opens on the Context window (what each model call was given).
+ * Without a preferred run, `squadId` opens on that squad's newest run.
  */
-export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries' } = {}) {
+export async function openSquadScratchpad(preferredRun = '', { view: initialView = 'entries', squadId = '' } = {}) {
   openDialog?.close();
   const dialog = document.createElement('dialog');
   openDialog = dialog;
@@ -224,6 +225,8 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
       <button type="button" class="cb-btn" data-action="refresh">Refresh</button>
       <button type="button" class="cb-btn" data-action="print">Print / Save PDF</button>
       <button type="button" class="cb-btn cb-btn-danger" data-action="clear">Clear notepad</button>
+      <button type="button" class="cb-btn cb-btn-danger" data-action="clear-squad"
+              title="Delete every saved notepad of the selected run's squad; other squads keep theirs">Clear all squad notepads</button>
     </div>
     <div data-role="reader"></div>
     <p data-role="status" role="status" aria-live="polite"></p>
@@ -262,7 +265,11 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     nativeControls: squadControls ? [squadControls] : [],
     currentStore: 'squad',
     onRestore: () => loadRuns().catch(err => { status.textContent = err.message; }),
+    // The header's Clear clears the selected run's notepad, like "Clear notepad".
+    onNativeClear: () => clearNotepad().catch(err => { status.textContent = `Could not clear: ${err.message}`; }),
   });
+  const clearSquadButton = dialog.querySelector('[data-action="clear-squad"]');
+  let runList = [];
 
   dialog.addEventListener('close', () => {
     stopLive();
@@ -329,18 +336,30 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
   // --- Loading and rendering ---------------------------------------------------------------
   async function loadRuns() {
     const data = await request('');
+    runList = data.runs;
     select.replaceChildren();
     for (const item of data.runs) {
       select.add(new Option(`${item.squad_id} · ${item.status} · ${item.run_id}`, item.run_id));
     }
-    if ([...select.options].some(option => option.value === preferredRun)) select.value = preferredRun;
+    let notice = '';
+    if ([...select.options].some(option => option.value === preferredRun)) {
+      select.value = preferredRun;
+    } else if (squadId) {
+      // Runs are listed newest first.
+      const own = data.runs.find(item => item.squad_id === squadId);
+      if (own) select.value = own.run_id;
+      else notice = `${squadId} has no runs yet (Test run starts one)${select.value ? '; showing the newest run' : ''}.`;
+      squadId = '';  // only on opening: Refresh keeps the run chosen in the list
+    }
     if (!select.value) {
       run = null;
       content.textContent = 'No squad scratchpads are available.';
-      status.textContent = '';
+      status.textContent = notice;
+      showSquadButton();
       return;
     }
     await loadRun();
+    if (notice) status.textContent += ` · ${notice}`;
   }
   function refreshAuthors() {
     const previous = author.value;
@@ -350,8 +369,14 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     }
     author.value = [...author.options].some(option => option.value === previous) ? previous : '';
   }
+  /** "Clear all <squad> notepads" names the selected run's squad. */
+  function showSquadButton() {
+    clearSquadButton.disabled = !run;
+    clearSquadButton.textContent = run ? `Clear all ${run.squad_id} notepads` : 'Clear all squad notepads';
+  }
   async function loadRun() {
     run = await request(`/${encodeURIComponent(select.value)}`);
+    showSquadButton();
     refreshAuthors();
     render();
     if (run.status === 'running') startLive();
@@ -394,8 +419,22 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
     if (!run) throw new Error('Select a run first.');
     if (!confirm('Clear this notepad? The entries will be permanently removed.')) return;
     await request(`/${encodeURIComponent(run.run_id)}?expected_version=${run.version || 0}`, { method: 'DELETE' });
-    status.textContent = 'Notepad cleared.';
+    const cleared = run.squad_id;
     await loadRuns();
+    status.textContent = `Notepad cleared (${cleared} · ${run ? 'now showing the newest run' : 'no runs left'}).`;
+  }
+  /** Delete every saved notepad of the selected run's squad (runs still running are kept). */
+  async function clearSquadNotepads() {
+    if (!run) throw new Error('Select a run first.');
+    const squad = run.squad_id;
+    const count = runList.filter(item => item.squad_id === squad).length;
+    if (!confirm(`Delete all ${count} saved notepad${count === 1 ? '' : 's'} of ${squad}? Other squads keep theirs, `
+      + 'and runs still running are kept. This cannot be undone.')) return;
+    const result = await request(`?squad_id=${encodeURIComponent(squad)}`, { method: 'DELETE' });
+    preferredRun = '';
+    await loadRuns();
+    status.textContent = `Deleted ${result.cleared} notepad${result.cleared === 1 ? '' : 's'} of ${squad}`
+      + `${result.running ? `; ${result.running} still running ${result.running === 1 ? 'was' : 'were'} kept` : ''}.`;
   }
   dialog.addEventListener('cancel', () => { dialog.close(); });
   dialog.addEventListener('click', async event => {
@@ -411,7 +450,8 @@ export async function openSquadScratchpad(preferredRun = '', { view: initialView
       if (action === 'close') { dialog.close(); return; }
       if (action === 'refresh') { preferredRun = select.value; await loadRuns(); }
       if (action === 'clear') await clearNotepad();
-      if (!run && !['close', 'refresh', 'clear'].includes(action)) throw new Error('Select a run first.');
+      if (action === 'clear-squad') await clearSquadNotepads();
+      if (!run && !['close', 'refresh', 'clear', 'clear-squad'].includes(action)) throw new Error('Select a run first.');
       if (action === 'print') {
         const popup = window.open('', '_blank');
         if (!popup) throw new Error('The browser blocked the print window. Allow pop-ups and try again.');

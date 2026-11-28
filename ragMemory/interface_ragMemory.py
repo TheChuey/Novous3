@@ -39,6 +39,8 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -569,6 +571,27 @@ def _params(**values) -> dict[str, Any]:
 
 # --- the functions Novous's tools and orchestration call ------------------------------
 
+# A squad's own knowledge branch, set around its members' turns: searches and document reads
+# that name no branch use it instead of the branch selected in the Knowledge tab.
+_DEFAULT_BRANCH: ContextVar[str] = ContextVar("rag_default_branch", default="")
+
+
+@contextmanager
+def default_branch(source_id: str):
+    """Within this block, a search or document read without a branch id uses ``source_id``
+    (empty keeps the selected branch)."""
+    token = _DEFAULT_BRANCH.set(str(source_id or ""))
+    try:
+        yield
+    finally:
+        _DEFAULT_BRANCH.reset(token)
+
+
+def default_branch_id() -> str:
+    """The branch set by ``default_branch`` for this run, or '' (then the selected branch applies)."""
+    return _DEFAULT_BRANCH.get()
+
+
 def list_knowledge_sources() -> list[dict[str, Any]]:
     """Every named source with its id, folder, status and indexed document/chunk counts."""
     return _request("GET", "/api/rag/bases")["bases"]
@@ -583,18 +606,20 @@ def search_knowledge(
 ) -> dict[str, Any]:
     """Semantic search in one source; ``document_path`` limits it to that (absolute) file."""
     return _request("POST", "/api/rag/search", timeout=LONG_TIMEOUT, json={
-        "query": query, "top_k": top_k, "document_path": document_path or "", "base_id": source_id or "",
+        "query": query, "top_k": top_k, "document_path": document_path or "",
+        "base_id": source_id or _DEFAULT_BRANCH.get() or "",
     })
 
 
 def list_documents(source_id: str | None = None) -> list[dict[str, Any]]:
-    return _request("GET", "/api/rag/documents/list", params=_params(base_id=source_id))["documents"]
+    return _request("GET", "/api/rag/documents/list",
+                    params=_params(base_id=source_id or _DEFAULT_BRANCH.get()))["documents"]
 
 
 def read_document(path: str, source_id: str | None = None) -> dict[str, Any]:
     """Indexed metadata plus ``chunks_data`` (text and vectors) of one document."""
     return _request("GET", "/api/rag/documents/read", timeout=LONG_TIMEOUT,
-                    params=_params(path=path, base_id=source_id, include_embeddings="true"))
+                    params=_params(path=path, base_id=source_id or _DEFAULT_BRANCH.get(), include_embeddings="true"))
 
 
 def add_text(title: str, text: str, source_id: str | None = None) -> dict[str, Any]:

@@ -14,12 +14,13 @@ import { esc } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { loadMonaco } from '../codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from '../studio_paste_markdown.js';
-import { safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
+import { executionOrder, idLockReason, NOVOUS_STEPS, safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
+import { agentReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import {
-  agentDesign, agentStatus, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, fillStep, headingFormat,
-  insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle, repeatedLines,
-  rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt, unfilledVariables,
-  writeSection,
+  agentDesign, agentStatus, applyToolsSection, buildSteps, cleanResponse, defaultPreprompt, descriptionPrompt, fillStep,
+  headingFormat, insertSection, otherAgentsText, placeholderName, prepromptKey, promptSections, readSection, renameTitle,
+  repeatedLines, rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown, tidyPrompt,
+  toolsSectionText, unfilledVariables, writeSection,
 } from './squad_starter_model.js';
 import {
   OUTPUT_HEADING, OUTPUT_TYPES, SAVED_FORMATS_KEY, allFormats, applyOutputFormat, outputFormatBody, outputFormatText,
@@ -56,7 +57,8 @@ const stepKey = step => `${step.heading}\u0000${step.token || ''}`;
 
 /**
  * hooks: { getDraft, getTools, getModels: () => ({ models, default }), onChange(agentId, fields),
- * onSquadChange({ objective }), onSave(): Promise<{ ok, message }>, onNewTool(agentId),
+ * onSquadChange({ objective }), onSave(): Promise<{ ok, message }>, onRenameAgent(oldId, newId): '' or
+ * why not (renames the agent in the draft and calls renameAgent here), onNewTool(agentId),
  * templatePrompt(agentId): Promise<string>, onClose() }
  */
 export function createSquadStarter(host, hooks) {
@@ -138,6 +140,8 @@ export function createSquadStarter(host, hooks) {
   let choices = null;
   let choicesLoading = null;
   let requestSeq = 0;
+  let toolsSeq = 0;
+  const toolsSections = new Map();  // "tool,tool" -> the "## Available Tools" section a save writes
   let disposed = false;
 
   // --- Small helpers -----------------------------------------------------------------------------
@@ -351,6 +355,62 @@ export function createSquadStarter(host, hooks) {
     editor.revealLinesInCenterIfOutsideViewport(first, last);
   }
 
+  /** Mark prompt lines a check found (amber in the gutter and the line), and show the first of them. */
+  let flagDecorations = [];
+  function flagLines(numbers = []) {
+    if (!editor) return;
+    const model = editor.getModel();
+    const valid = numbers.filter(number => model && number >= 1 && number <= model.getLineCount());
+    flagDecorations = editor.deltaDecorations(flagDecorations, valid.map(number => ({
+      range: new monaco.Range(number, 1, number, 1),
+      options: { isWholeLine: true, className: 'ss-flag-line', linesDecorationsClassName: 'ss-flag-gutter' },
+    })));
+    if (valid.length) editor.revealLineInCenter(valid[0]);
+  }
+
+  // --- Readiness: what would stop this agent using its tools ---------------------------------------
+  const toolNames = () => (hooks.getTools() || []).map(tool => tool.name);
+  const issuesOf = (id = agentId) => agentReadiness(draft(), id, { toolNames: toolNames() });
+
+  function checksHtml() {
+    const issues = issuesOf();
+    if (!issues.length) {
+      return `<div class="ss-checks is-ok" data-ss="checks"><span class="small">Checks</span>
+        <span class="small text-muted">Nothing found that would stop this agent using its tools.</span></div>`;
+    }
+    return `<div class="ss-checks" data-ss="checks">
+      <div class="ss-field-head"><span class="small">Checks</span>
+        <span class="small text-muted">what would stop this agent using its tools</span></div>
+      <ul>${issues.map(issue => `<li class="ss-check is-${issue.level}">${esc(issue.text)}
+        ${issue.fix ? `<button class="btn btn-sm" type="button" data-ss-fix="${esc(JSON.stringify(issue.fix))}">${esc(issue.fix.label)}</button>` : ''}
+        ${issue.lines?.length ? `<button class="btn btn-sm" type="button" data-ss-flag="${issue.lines.join(',')}"
+          title="Mark these lines in the prompt">Show line${issue.lines.length === 1 ? '' : 's'} ${esc(issue.lines.slice(0, 4).join(', '))}${issue.lines.length > 4 ? '…' : ''}</button>` : ''}
+      </li>`).join('')}</ul></div>`;
+  }
+
+  function refreshChecks() {
+    const box = panel.querySelector('[data-ss="checks"]');
+    if (box) box.outerHTML = checksHtml();
+  }
+
+  /** A check's one-click fix: tools are changed here, a Novous step is added by the builder. */
+  function applyFix(fix) {
+    if (fix.kind === 'add-step') {
+      flush();
+      hooks.onAddNovousStep?.(fix.id);
+      renderRoster();
+      refreshChecks();
+      return;
+    }
+    const tools = toolsAfterFix(design()?.tools, fix);
+    if (!tools) return;
+    change({ tools }, { now: true });
+    if (ui().tab === 'setup') renderSetup();
+    renderRoster();
+    syncToolsSection();
+    say(`${fix.label}: done.`, 'success');
+  }
+
   // --- Passing changes back ----------------------------------------------------------------------
   /** Pass pending changes to the builder now, then take its version back (the Lead's agent list follows the squad). */
   function flush() {
@@ -379,11 +439,14 @@ export function createSquadStarter(host, hooks) {
       const agent = agentOf(entry.agentId);
       const status = agentStatus(agent);
       const label = { done: 'Prompt complete', partial: 'Sections left to write', empty: 'No prompt yet' }[status];
+      const warnings = issuesOf(entry.agentId).filter(issue => issue.level === 'warning').length;
       return `<li><button type="button" class="ss-agent${entry.agentId === agentId ? ' is-current' : ''}" data-ss-agent="${esc(entry.agentId)}"
           aria-current="${entry.agentId === agentId}">
         <span class="ss-dot is-${status}" title="${label}" aria-label="${label}"></span>
         <span class="ss-agent-text"><strong>${esc(agent.name || agent.agent_id)}</strong>
           <span class="small text-muted">${esc(entry.agentId)}${entry.inPipeline ? '' : ' · not in the pipeline'}</span></span>
+        ${warnings ? `<span class="ss-warn-badge" title="${warnings} check${warnings === 1 ? '' : 's'} to look at in Setup"
+          aria-label="${warnings} check${warnings === 1 ? '' : 's'}">${warnings}</span>` : ''}
       </button></li>`;
     };
     const lead = roster.filter(entry => entry.kind === 'lead');
@@ -455,6 +518,41 @@ export function createSquadStarter(host, hooks) {
       <div data-ss-card="${esc(target)}">${draftCard(target)}</div></div>`;
   }
 
+  /** The agent's id: a saved agent's file is renamed when the squad is saved. */
+  function idField() {
+    const agent = agentOf();
+    const locked = idLockReason(draft(), agent);
+    const note = agent.renamedFrom
+      ? `Renamed from ${agent.renamedFrom}: its file is renamed when the squad is saved.`
+      : locked || 'Lowercase letters, digits, - or _. Press Enter or leave the field to apply.';
+    return `<div class="ss-field" data-ss-id-field>
+      <div class="ss-field-head"><label class="small" for="ss-f-id">Agent ID</label>
+        <span class="small text-muted">${esc(note)}</span></div>
+      <input class="form-input ss-id" id="ss-f-id" data-ss-id maxlength="64" spellcheck="false" autocomplete="off"
+        value="${esc(agent.agent_id)}"${locked ? ` readonly title="${esc(locked)}"` : ''}></div>`;
+  }
+
+  /** The ID field was changed: the builder renames the agent everywhere (and the starter's state with it). */
+  function renameFromSetup(input) {
+    const oldId = agentId;
+    const value = input.value.trim();
+    if (!oldId || value === oldId) return;
+    flush();
+    const problem = hooks.onRenameAgent ? hooks.onRenameAgent(oldId, value) : 'Renaming is not available here.';
+    if (problem) {
+      input.value = oldId;
+      say(problem, 'warning', 10000);
+      return;
+    }
+    remember();
+    renderHead();
+    renderRoster();
+    // Only the ID field is rebuilt: the field the user is moving into stays as it is.
+    input.closest('[data-ss-id-field]').outerHTML = idField();
+    const agent = agentOf();
+    say(agent?.renamedFrom ? `Renamed to "${agentId}". Its file is renamed when you save the squad.` : `The id is "${agentId}".`, 'success');
+  }
+
   function renderSetup() {
     const current = design();
     const lead = current.kind === 'lead';
@@ -467,6 +565,7 @@ export function createSquadStarter(host, hooks) {
         : `Reports to ${esc(current.reportsTo || 'the Lead')}. Novous gives it its task and saves its reply for the Lead.`}</p>
       <div class="ss-field"><label class="small" for="ss-f-name">Agent name</label>
         <input class="form-input" id="ss-f-name" data-ss-field="name" maxlength="100" value="${esc(current.name)}"></div>
+      ${idField()}
       ${sectionField('Role', 'Role', current.role, 3, lead ? 'Who the Lead is and what it coordinates' : 'Who this agent is and its primary responsibility')}
       ${lead ? '' : `<div class="ss-field"><span class="small">Reports to</span>
         ${current.reportsTo ? `<button type="button" class="ss-link" data-ss-agent="${esc(draft().lead.agent_id)}">${esc(current.reportsTo)}</button>`
@@ -490,6 +589,7 @@ export function createSquadStarter(host, hooks) {
           <button class="btn btn-sm" type="button" data-ss-act="new-tool" title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></div>
         <div class="ss-chips">${chips}</div>
         ${lead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}</div>
+      ${checksHtml()}
       <div class="ss-setup-actions">
         <button class="btn btn-primary" type="button" data-ss-act="start-build">Start building</button>
         <span class="small text-muted">Writes the remaining sections one at a time, each building on the ones before it.</span></div>`;
@@ -620,6 +720,7 @@ export function createSquadStarter(host, hooks) {
       const steps = buildSteps(text);
       outline.innerHTML = outlineHtml(text, steps, currentStep(steps));
     }
+    refreshChecks();
     if (!saying) showStatus();
   }
 
@@ -628,7 +729,11 @@ export function createSquadStarter(host, hooks) {
     const d = draft();
     const current = design();
     const tools = hooks.getTools() || [];
-    const describe = name => tools.find(tool => tool.name === name)?.description || '';
+    // The wording the model is given for each tool (Tools → prompt description), else its docstring.
+    const describe = name => {
+      const tool = tools.find(item => item.name === name);
+      return tool?.prompt_description || tool?.description || '';
+    };
     return {
       kind: current.kind,
       squad: { name: d.name, objective: d.objective },
@@ -636,8 +741,21 @@ export function createSquadStarter(host, hooks) {
         tools: current.tools.map(name => ({ name, description: describe(name) })) },
       agentsText: otherAgentsText(d, current.agentId),
       leadRole: current.kind === 'subagent' && d.lead ? readSection(d.lead.prompt, 'Role') : '',
+      pipeline: current.kind === 'lead' ? pipelineText(d) : '',
+      askStep: d.members.some(member => member.agent_id === 'questionnaire'),
       ...extra,
     };
+  }
+
+  /** The order the pipeline runs the steps in, by name, for the Lead's requests. */
+  function pipelineText(d) {
+    const { order, loose } = executionOrder(d);
+    const label = id => {
+      const member = d.members.find(item => item.agent_id === id);
+      return NOVOUS_STEPS[id] ? `${NOVOUS_STEPS[id].name} (${id})` : (member?.name && member.name !== id ? `${member.name} (${id})` : id);
+    };
+    const line = ['START', ...order.map(label), 'FINISH'].join(' → ');
+    return loose.length ? `${line}\nNot in the pipeline yet: ${loose.map(label).join(', ')}` : line;
   }
 
   function chosenModel() {
@@ -903,6 +1021,38 @@ export function createSquadStarter(host, hooks) {
     }
   }
 
+  // --- Tools section: the prompt lists the chosen tools the way a save writes them ----------------
+  /**
+   * Keep the prompt's "## Available Tools" section in step with the agent's tools. The text comes from
+   * the server's own renderer, so the save leaves it as it is. When opening an agent, an agent without
+   * tools is left alone (the save would drop a ## Tools section; choosing tools here shows that).
+   */
+  async function syncToolsSection({ opening = false } = {}) {
+    const forAgent = agentId;
+    const tools = (design()?.tools || []).filter(name => name !== 'call_subagent');
+    if (!forAgent || !currentText().trim() || (opening && !tools.length)) return;
+    const key = tools.join(',');
+    const ticket = ++toolsSeq;
+    let section = toolsSections.get(key);
+    if (section === undefined) {
+      try {
+        section = await Api.getToolsSection(tools);
+      } catch (error) {
+        if (forAgent === agentId && !disposed) say(`The tools section could not be loaded: ${error.message}`, 'warning');
+        return;
+      }
+      toolsSections.set(key, section);
+    }
+    if (ticket !== toolsSeq || forAgent !== agentId || disposed) return;
+    const text = currentText();
+    if (toolsSectionText(text) === section.trim()) return;
+    setText(applyToolsSection(text, section));
+    flush();
+    say(tools.length
+      ? `## Available Tools lists ${tools.length} tool${tools.length === 1 ? '' : 's'}, as saving writes it (Ctrl+Z undoes it).`
+      : 'No tools are chosen, so the prompt has no tools section (saving drops it too).', 'success');
+  }
+
   // --- Output format: Text / Markdown / HTML, with an optional structure -------------------------
   const isOutputStep = step => Boolean(step) && step.heading.trim().toLowerCase() === OUTPUT_HEADING.toLowerCase();
 
@@ -1083,6 +1233,7 @@ export function createSquadStarter(host, hooks) {
     if (id !== agentId) return;
     showAgentText();
     renderAll();
+    syncToolsSection({ opening: true });
   }
 
   function onClosed() {
@@ -1122,6 +1273,7 @@ export function createSquadStarter(host, hooks) {
     if (data.ssRemoveTool) {
       change({ tools: design().tools.filter(tool => tool !== data.ssRemoveTool) }, { now: true });
       renderSetup();
+      syncToolsSection();
       return;
     }
     if (data.ssStep) {
@@ -1132,6 +1284,11 @@ export function createSquadStarter(host, hooks) {
       return;
     }
     if (data.ssReveal) { highlightSection(data.ssReveal); return; }
+    if (data.ssFix) {
+      try { applyFix(JSON.parse(data.ssFix)); } catch (error) { say(`Could not apply it: ${error.message}`, 'danger'); }
+      return;
+    }
+    if (data.ssFlag) { flagLines(data.ssFlag.split(',').map(Number)); return; }
     if (data.ssSavedSection) {
       try {
         const item = JSON.parse(data.ssSavedSection);
@@ -1266,6 +1423,7 @@ export function createSquadStarter(host, hooks) {
     const target = event.target;
     if (target === modelSelect) { prefs.model = modelSelect.value; savePrefs(); return; }
     if (target.dataset.ssOut === 'type' || target.dataset.ssOut === 'format') { onFormatPick(target); return; }
+    if (target.matches('[data-ss-id]')) { renameFromSetup(target); return; }
     if (target.dataset.ssTool) {
       const tools = new Set(design().tools);
       if (target.checked) tools.add(target.dataset.ssTool);
@@ -1273,6 +1431,7 @@ export function createSquadStarter(host, hooks) {
       change({ tools: [...tools] }, { now: true });
       if (ui().tab === 'setup') renderSetup();
       renderRoster();
+      syncToolsSection();
     }
     if (target.dataset.ssSquad === 'objective' && target.value.trim() && currentText().includes('[SQUAD OBJECTIVE]')) {
       setText(currentText().split('[SQUAD OBJECTIVE]').join(target.value.trim()));
@@ -1362,6 +1521,7 @@ export function createSquadStarter(host, hooks) {
       if (!agentOf()) { agentId = rosterOrder(draft())[0]?.agentId || ''; }
       showAgentText();
       renderAll();
+      syncToolsSection({ opening: true });  // a tool made with New tool… joins the section
     },
     flush,
     /** An agent's id changed in the builder: keep its editor model and remembered state. */

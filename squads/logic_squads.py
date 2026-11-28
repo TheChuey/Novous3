@@ -21,7 +21,20 @@ from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
-from orchestration.logic_orchestration import CODE_SQUAD_ID, PROGRAMMATIC_SQUAD_STEPS, squad_registry
+from orchestration.logic_orchestration import (
+    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, squad_registry,
+)
+
+# Steps Novous runs itself (no agent file, no tools): programmatic steps and, in Lead squads,
+# the knowledge search.
+NOVOUS_STEP_IDS = frozenset(PROGRAMMATIC_SQUAD_STEPS) | frozenset(LEAD_NOVOUS_STEPS)
+# How the builder shows them (the same words as squads/pipeline_model.js NOVOUS_STEPS).
+NOVOUS_STEP_INFO = {
+    "questionnaire": ("Ask the user", "Novous step: asks the user the questions the Lead writes in its task "
+                                      "(one per line) in a pop-up and passes the answers on."),
+    "rag-retriever": ("Knowledge search", "Novous step: searches the knowledge base with the Lead’s task text "
+                                         "as the query and passes the matching passages on."),
+}
 from squads.logic_squad_folders import (
     DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
 )
@@ -379,8 +392,10 @@ class SquadArchitect:
         }
 
     def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
-        if agent_id in PROGRAMMATIC_SQUAD_STEPS:
-            return {"id": agent_id, "kind": "programmatic", "name": agent_id, "in_folder": False}
+        if agent_id in NOVOUS_STEP_IDS:
+            name, role = NOVOUS_STEP_INFO.get(agent_id, (agent_id, ""))
+            return {"id": agent_id, "kind": "programmatic", "name": name, "in_folder": False,
+                    "description": role}
         node = self._describe_or_none(agent_id)
         if node is None:
             return {"id": agent_id, "missing": True}
@@ -413,10 +428,17 @@ class SquadArchitect:
             if definition_path.exists():
                 backups[definition_path] = definition_path.read_bytes()
             with library_sources.prefer_folder(folder):
-                for kind, agent, path, exists in plan:
+                for kind, agent, path, exists, source in plan:
                     if exists:
                         backups[path] = path.read_bytes()
                         self._update_agent_file(kind, path, agent)
+                    elif source is not None:
+                        # A renamed agent: its file is copied to the new id with every setting it has,
+                        # then updated; the old file moves to the trash once squad.json is saved.
+                        with path.open("xb") as handle:
+                            created.append(path)
+                            handle.write(source.read_bytes())
+                        self._update_agent_file(kind, path, agent, set_id=True)
                     else:
                         self._create_agent_file(kind, path, agent)
                         created.append(path)
@@ -433,6 +455,7 @@ class SquadArchitect:
                 "lead": draft.lead.agent_id,
                 "members": member_ids,
                 "pipeline": pipeline,
+                **({"knowledge_branch": draft.knowledge_branch.strip()} if draft.knowledge_branch.strip() else {}),
             })
         except Exception:
             for path, content in backups.items():
@@ -465,11 +488,7 @@ class SquadArchitect:
         if not removed:
             return []
         builtin = squad_id in squad_manager.builtin_ids()
-        users: dict[str, str] = {}
-        for squad in squad_registry.list_squads():
-            if squad["squad_id"] != squad_id:
-                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
-                    users.setdefault(agent_id, squad["squad_id"])
+        users = self._other_squad_users(squad_id)
         results = []
         for agent_id in removed:
             for path in (folder / f"{agent_id}.md", folder / f"{agent_id}.yaml"):
@@ -488,6 +507,34 @@ class SquadArchitect:
                 results.append(entry)
         return results
 
+    @staticmethod
+    def _other_squad_users(squad_id: str) -> dict[str, str]:
+        """Agent id -> the first other squad that uses it, as Lead or member."""
+        users: dict[str, str] = {}
+        for squad in squad_registry.list_squads():
+            if squad["squad_id"] != squad_id:
+                for agent_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
+                    users.setdefault(agent_id, squad["squad_id"])
+        return users
+
+    def _rename_source(self, folder: Path, kind: str, agent: FolderAgentDraft, ids: list[str]) -> tuple[Path | None, str]:
+        """The saved file a renamed agent comes from, or why it cannot be renamed."""
+        old_id = agent.renamed_from or ""
+        squad_id = folder.name
+        if not agent_management._ID_PATTERN.match(old_id):
+            return None, f"'{old_id}' is not a valid agent id to rename from."
+        source = folder / f"{old_id}{'.md' if kind == 'prompt' else '.yaml'}"
+        if not source.is_file():
+            return None, f"'{old_id}' has no file in this squad's folder, so it cannot be renamed here."
+        if squad_id in squad_manager.builtin_ids():
+            return None, "built-in squads keep their agent ids."
+        if old_id in ids:
+            return None, f"'{old_id}' is still an agent in this squad, so its file cannot be renamed."
+        user = self._other_squad_users(squad_id).get(old_id)
+        if user:
+            return None, f"squad '{user}' also uses '{old_id}', so it keeps its id."
+        return source, ""
+
     def _plan_folder_save(self, folder: Path, draft: SquadFolderSave) -> tuple[list[tuple], dict[str, Any]]:
         """Check the whole draft before anything is written; every problem is reported at once."""
         errors: list[str] = []
@@ -499,6 +546,7 @@ class SquadArchitect:
         if not draft.name.strip():
             errors.append("Squad name is required.")
         plan = []
+        renamed: set[str] = set()
         for kind, agent in agents:
             label = "Lead" if kind == "prompt" else f"Member '{agent.agent_id}'"
             if not agent_management._ID_PATTERN.match(agent.agent_id):
@@ -517,11 +565,20 @@ class SquadArchitect:
             unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
             if unknown:
                 errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
-            if kind == "subagent" and agent.agent_id in PROGRAMMATIC_SQUAD_STEPS:
+            if kind == "subagent" and agent.agent_id in NOVOUS_STEP_IDS:
                 if agent.tools:
                     errors.append(f"{label} is a programmatic step and takes no tools.")
                 continue
             local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
+            source = None
+            if agent.renamed_from and agent.renamed_from != agent.agent_id:
+                source, problem = self._rename_source(folder, kind, agent, ids)
+                if not problem and agent.renamed_from in renamed:
+                    problem = f"'{agent.renamed_from}' is renamed twice in this save."
+                if problem:
+                    errors.append(f"{label}: {problem}")
+                    continue
+                renamed.add(agent.renamed_from)
             other = (agent_library.find_subagent_file if kind == "prompt" else agent_library.find_library_file)(agent.agent_id)
             if other is not None:
                 wanted = "an agent (.md)" if kind == "prompt" else "a sub-agent (.yaml)"
@@ -529,15 +586,18 @@ class SquadArchitect:
                               f"it must be {wanted}.")
                 continue
             exists = local.is_file()
+            if exists and source is not None:
+                errors.append(f"{label}: '{agent.agent_id}' already has a file in this squad's folder; choose another id.")
+                continue
             if not exists:
                 elsewhere = (agent_library.find_library_file if kind == "prompt" else agent_library.find_subagent_file)(agent.agent_id)
                 if elsewhere is not None:
                     errors.append(f"{label}: id '{agent.agent_id}' is already used by "
                                   f"{agent_library.display_path(elsewhere)}; choose another id.")
                     continue
-                if not (agent.prompt or "").strip():
+                if source is None and not (agent.prompt or "").strip():
                     errors.append(f"{label}: a new agent needs a prompt.")
-            plan.append((kind, agent, local, exists))
+            plan.append((kind, agent, local, exists, source))
         member_ids = [member.agent_id for member in draft.members]
         raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
         pipeline = normalize_pipeline(raw)
@@ -565,7 +625,8 @@ class SquadArchitect:
         with path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(text)
 
-    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft) -> None:
+    def _update_agent_file(self, kind: str, path: Path, agent: FolderAgentDraft, set_id: bool = False) -> None:
+        """Update name, description, model and prompt (and the id, for a renamed agent's copied file)."""
         name, description = " ".join(agent.name.split()), " ".join(agent.description.split())
         text = path.read_text(encoding="utf-8")
         if kind == "subagent":
@@ -581,6 +642,9 @@ class SquadArchitect:
             return
         newline = "\r\n" if "\r\n" in text else "\n"
         lines = text.splitlines()
+        if set_id:
+            start, end = agent_library._yaml_bounds("prompt", lines)
+            lines = agent_library._replace_top_level_key(lines, start, end, "id", [f"id: {agent.agent_id}"])
         fields = [("name", name), ("description", description)] + ([("model", agent.model)] if agent.model else [])
         for key, value in fields:
             start, end = agent_library._yaml_bounds("prompt", lines)
