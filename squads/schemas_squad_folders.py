@@ -27,6 +27,12 @@ class FolderAgentDraft(BaseModel):
         default=None, max_length=100_000,
         description="Prompt body; None keeps an existing agent's prompt and is not allowed for a new agent",
     )
+    # Tool-use settings for a sub-agent (None keeps what its file has): the reminder appended to its
+    # message every turn, and require_tool_call (a reply without a tool call gets a correction, then a
+    # fresh retry, then the task fails).
+    remind_every_turn: Optional[bool] = None
+    tool_reminder: Optional[str] = Field(default=None, max_length=2000)
+    require_tool_call: Optional[bool] = None
     renamed_from: Optional[str] = Field(
         default=None, max_length=64,
         description="The saved id this agent had: its file in this squad's folder is renamed to agent_id "

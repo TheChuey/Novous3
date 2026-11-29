@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "id": "literature-review",
+  "name": "Literature Review",
+  "description": "Searches free factual sources, reads the pages, writes an APA-cited literature review and saves it as a .txt file.",
+  "objective": "Write a short literature review on the user's topic with APA 7 citations and save it as a plain-text .txt file.",
+  "pattern": "lead",
+  "lead": "lead_literature_review",
+  "members": [
+    "source_finder",
+    "url_finder",
+    "page_reader",
+    "review_writer",
+    "check-citations",
+    "save-file"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "source_finder"
+      },
+      {
+        "agent": "url_finder"
+      },
+      {
+        "agent": "page_reader",
+        "timeout_s": 300
+      },
+      {
+        "agent": "review_writer",
+        "max_calls": 3,
+        "timeout_s": 600
+      },
+      {
+        "agent": "check-citations",
+        "max_calls": 3
+      },
+      {
+        "agent": "save-file"
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "source_finder"
+      ],
+      [
+        "source_finder",
+        "url_finder"
+      ],
+      [
+        "url_finder",
+        "page_reader"
+      ],
+      [
+        "page_reader",
+        "review_writer"
+      ],
+      [
+        "review_writer",
+        "check-citations"
+      ],
+      [
+        "check-citations",
+        "review_writer"
+      ],
+      [
+        "check-citations",
+        "save-file"
+      ],
+      [
+        "save-file",
+        "FINISH"
+      ]
+    ],
+    "limits": {
+      "max_cycles": 14
+    },
+    "layout": {
+      "lead_literature_review": {
+        "x": 450.0,
+        "y": 60.0
+      },
+      "START": {
+        "x": 60.0,
+        "y": 290.0
+      },
+      "source_finder": {
+        "x": 169.0,
+        "y": 195.0
+      },
+      "url_finder": {
+        "x": 322.0,
+        "y": 409.0
+      },
+      "page_reader": {
+        "x": 357.0,
+        "y": 182.0
+      },
+      "review_writer": {
+        "x": 494.0,
+        "y": 290.0
+      },
+      "check-citations": {
+        "x": 615.0,
+        "y": 170.0
+      },
+      "save-file": {
+        "x": 700.0,
+        "y": 395.0
+      },
+      "FINISH": {
+        "x": 820.0,
+        "y": 290.0
+      }
+    }
+  }
+}

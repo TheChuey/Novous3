@@ -589,10 +589,32 @@ export function createSquadStarter(host, hooks) {
           <button class="btn btn-sm" type="button" data-ss-act="new-tool" title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></div>
         <div class="ss-chips">${chips}</div>
         ${lead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}</div>
+      ${lead ? '' : toolUseHtml(current.tools.length > 0)}
       ${checksHtml()}
       <div class="ss-setup-actions">
         <button class="btn btn-primary" type="button" data-ss-act="start-build">Start building</button>
         <span class="small text-muted">Writes the remaining sections one at a time, each building on the ones before it.</span></div>`;
+  }
+
+  /** A sub-agent's tool-use settings: the reminder added to its message every turn, and whether a
+   * reply without a tool call is corrected, retried once in a fresh turn and then failed. */
+  function toolUseHtml(hasTools) {
+    const agent = agentOf() || {};
+    const remind = Boolean(agent.remindEveryTurn);
+    const require = Boolean(agent.requireToolCall) && hasTools;
+    return `<fieldset class="ss-field ss-tool-use">
+        <legend class="small">Tool use</legend>
+        <label class="small"><input type="checkbox" data-ss-tooluse="remindEveryTurn" ${remind ? 'checked' : ''}>
+          Remind every turn</label>
+        <textarea class="form-input" rows="2" maxlength="2000" data-ss-tooluse="toolReminder" ${remind ? '' : 'disabled'}
+          aria-label="Reminder text"
+          placeholder="e.g. Call factual_lookup now before you write anything. Report only what the tool returned.">${esc(agent.toolReminder || '')}</textarea>
+        <label class="small"><input type="checkbox" data-ss-tooluse="requireToolCall" ${require ? 'checked' : ''} ${hasTools ? '' : 'disabled'}>
+          Require a tool call</label>
+        <p class="small text-muted">${hasTools
+          ? 'A reply without a tool call gets one correction (ending with the reminder above), then one fresh try; after that the task fails and the reply is thrown away, so nothing made up reaches the next step.'
+          : 'Add a tool first: an agent with no tools cannot be required to call one.'}</p>
+      </fieldset>`;
   }
 
   /** Every section of the prompt with where it stands in the build. */
@@ -743,6 +765,8 @@ export function createSquadStarter(host, hooks) {
       leadRole: current.kind === 'subagent' && d.lead ? readSection(d.lead.prompt, 'Role') : '',
       pipeline: current.kind === 'lead' ? pipelineText(d) : '',
       askStep: d.members.some(member => member.agent_id === 'questionnaire'),
+      saveStep: d.members.some(member => member.agent_id === 'save-file'),
+      checkStep: d.members.some(member => member.agent_id === 'check-citations'),
       ...extra,
     };
   }
@@ -1406,6 +1430,8 @@ export function createSquadStarter(host, hooks) {
     } else if (target.dataset.ssSection) {
       const heading = target.dataset.ssSection;
       setText(writeSection(currentText(), heading, target.value.trim() ? target.value : `[${placeholderName(heading)}]`));
+    } else if (target.dataset.ssTooluse === 'toolReminder') {
+      change({ toolReminder: target.value });
     } else if (target.dataset.ssSquad) {
       hooks.onSquadChange?.({ [target.dataset.ssSquad]: target.value });
     } else if (target.dataset.ssBuild) {
@@ -1424,6 +1450,13 @@ export function createSquadStarter(host, hooks) {
     if (target === modelSelect) { prefs.model = modelSelect.value; savePrefs(); return; }
     if (target.dataset.ssOut === 'type' || target.dataset.ssOut === 'format') { onFormatPick(target); return; }
     if (target.matches('[data-ss-id]')) { renameFromSetup(target); return; }
+    if (target.dataset.ssTooluse === 'remindEveryTurn' || target.dataset.ssTooluse === 'requireToolCall') {
+      change({ [target.dataset.ssTooluse]: target.checked }, { now: true });
+      const text = panel.querySelector('[data-ss-tooluse="toolReminder"]');
+      if (text && target.dataset.ssTooluse === 'remindEveryTurn') text.disabled = !target.checked;
+      return;
+    }
+    if (target.dataset.ssTooluse === 'toolReminder') { flush(); return; }
     if (target.dataset.ssTool) {
       const tools = new Set(design().tools);
       if (target.checked) tools.add(target.dataset.ssTool);

@@ -114,6 +114,30 @@ Planner run where three things went wrong:
   - members are told the knowledge branches;
   - per-turn tool reminders work in squad runs.
 
+### Backup checks for local models
+
+Reminders lower the chance that a small model skips its tool, but they cannot stop it: in the
+Literature Review runs a member invented its whole result with the reminder on and its context window
+only about 11% full, and the run still reported success. Two checks catch it in code:
+
+- **Require a tool call** (`require_tool_call: true`; a checkbox under *Tool use* in the Squad Starter
+  Setup tab, and next to *Remind every turn* in the Prompt Starter):
+  1. A reply that called none of the agent's own tools gets one correction, ending with its reminder text.
+  2. Still none: Novous runs the agent once more in a fresh turn (prompt, task and reminder only).
+  3. Still none: the task fails and the reply is thrown away, so nothing made up reaches the next step.
+     The Lead sees why and can send the agent again.
+- **Save to file** (**+ Novous step**): put it after the agent whose result you want kept. Novous saves
+  that result word for word in `squad_reports/` inside the file-manager folder, named from your request
+  and the date (for example `literature_review_effects_microplastics_human_health_2026-11-29.txt`), and
+  never overwrites an older file. No model is involved, so it cannot claim a save that did not happen.
+  If the squad's objective or the save task says "plain text", Markdown heading marks are removed.
+- **Check citations** (**+ Novous step**), an agent-to-agent loop: put it between the writer and Save to
+  file, with an edge from it back to the writer. It compares every reference's DOI or URL with the raw
+  results the tools returned in this run. A reference that no tool returned, or one with no DOI or URL,
+  fails the check; the Lead then sends the writer back, and the writer is shown the list of problems.
+  The writer's `max_calls` bounds the loop. A writer can call its tool and still invent references
+  (seen in a run), so this catches what *Require a tool call* cannot.
+
 ## 8. Test loop
 
 1. Run the squad once, with **Test run** on Squad folders.
@@ -121,7 +145,9 @@ Planner run where three things went wrong:
    - Check each member's result: is it real content, or a `report_success` blob?
    - In the Context window, check what each call was given (tools, the knowledge section).
 3. Check the run's agent stats (`GET /api/orchestration/runs/<trace>` → `agent_stats`). The knowledge
-   agent's `tool_calls` should be above 0, and `unknown_tool` should be 0.
+   agent's `tool_calls` should be above 0, and `unknown_tool` should be 0. A `no_tool_calls` flag means a
+   member needed the correction or the fresh retry; a run status of success alone does not prove the
+   tools were used.
 4. Fix what the Checks show, then run again.
 
 ## 9. Model notes

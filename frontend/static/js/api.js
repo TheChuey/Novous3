@@ -92,9 +92,11 @@ export const Api = {
     return send('PUT', `/api/agent-tools/${encodeURIComponent(kind)}/${encodeURIComponent(agentId)}`, { tools, mode, subagents });
   },
 
-  async setAgentReminder(kind, agentId, remindEveryTurn, toolReminder = '') {
+  async setAgentReminder(kind, agentId, remindEveryTurn, toolReminder = '', requireToolCall = null) {
+    // requireToolCall null leaves the agent's require_tool_call setting as it is.
     return send('PUT', `/api/agent-reminder/${encodeURIComponent(kind)}/${encodeURIComponent(agentId)}`,
-      { remind_every_turn: remindEveryTurn, tool_reminder: toolReminder });
+      { remind_every_turn: remindEveryTurn, tool_reminder: toolReminder,
+        ...(requireToolCall === null ? {} : { require_tool_call: Boolean(requireToolCall) }) });
   },
 
   async getCodeBuilderAgents() {

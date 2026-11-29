@@ -159,6 +159,7 @@ def parse_prompt_starter_agent(content: str) -> dict:
         raise ValueError("Unregistered tools: " + ", ".join(missing_tools))
 
     remind_every_turn = bool(metadata.get("remind_every_turn", False))
+    require_tool_call = bool(metadata.get("require_tool_call", False))
     tool_reminder = metadata.get("tool_reminder", "") or ""
     if not isinstance(tool_reminder, str):
         raise ValueError("tool_reminder must be text.")
@@ -174,6 +175,7 @@ def parse_prompt_starter_agent(content: str) -> dict:
         "tools": tools,
         "remind_every_turn": remind_every_turn,
         "tool_reminder": tool_reminder.strip(),
+        "require_tool_call": require_tool_call,
         "prompt": prompt,
     }
 

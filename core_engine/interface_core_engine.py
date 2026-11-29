@@ -132,7 +132,8 @@ def api_set_agent_tools(kind: AgentDefinitionKind, agent_id: str, req: AgentTool
 @router.put("/api/agent-reminder/{kind}/{agent_id}")
 def api_set_agent_reminder(kind: AgentDefinitionKind, agent_id: str, req: AgentReminderRequest):
     try:
-        return agent_library.set_agent_reminder(kind, agent_id, req.remind_every_turn, req.tool_reminder)
+        return agent_library.set_agent_reminder(kind, agent_id, req.remind_every_turn, req.tool_reminder,
+                                                req.require_tool_call)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

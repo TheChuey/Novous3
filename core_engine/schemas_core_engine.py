@@ -1,7 +1,7 @@
 """Core-engine data contracts: agent profiles, chat/session requests and tool metadata."""
 
 from dataclasses import dataclass, field
-from typing import Callable, List, Literal, TypedDict
+from typing import Callable, List, Literal, Optional, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -71,6 +71,8 @@ class AgentToolsRequest(BaseModel):
 class AgentReminderRequest(BaseModel):
     remind_every_turn: bool = False
     tool_reminder: str = Field(default="", max_length=2000)
+    # None leaves the agent's require_tool_call setting as it is.
+    require_tool_call: Optional[bool] = None
 
 
 class ChatRequest(BaseModel):

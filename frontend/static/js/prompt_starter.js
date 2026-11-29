@@ -180,6 +180,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
               </label>
               <textarea class="form-input" rows="2" data-starter="identity-reminder-text" disabled
                         placeholder="Leave blank to generate automatically via chain-fill"></textarea>
+              <label class="small sd-agent-setup-checkbox-row" title="A reply without a tool call gets one correction (ending with the reminder); in squads it then gets one fresh try, and after that the task fails and the reply is thrown away">
+                <input type="checkbox" data-starter="identity-require"> Require a tool call
+              </label>
             </div>
             <div class="sd-agent-setup-row">
               <button type="button" class="btn btn-primary" data-starter="identity-start"
@@ -259,6 +262,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
             </label>
             <textarea class="form-input" rows="2" data-starter="setup-reminder-text" disabled
                       placeholder="Leave blank to generate automatically once the rest of the prompt is written"></textarea>
+            <label class="small sd-agent-setup-checkbox-row" title="A reply without a tool call gets one correction (ending with the reminder); in squads it then gets one fresh try, and after that the task fails and the reply is thrown away">
+              <input type="checkbox" data-starter="setup-require"> Require a tool call
+            </label>
           </div>
           <p class="small text-danger" role="alert" data-starter="setup-error"></p>
         </div>
@@ -485,6 +491,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const setupReminderRow = dialog.querySelector('[data-starter="setup-reminder-row"]');
   const setupRemindCheckbox = dialog.querySelector('[data-starter="setup-remind"]');
   const setupReminderInput = dialog.querySelector('[data-starter="setup-reminder-text"]');
+  const setupRequireCheckbox = dialog.querySelector('[data-starter="setup-require"]');
   const setupError = dialog.querySelector('[data-starter="setup-error"]');
   const aiDialog = dialog.querySelector('[data-starter="ai-dialog"]');
   const aiRequestPane = dialog.querySelector('[data-starter="ai-request"]');
@@ -505,6 +512,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const identityReminderRow = dialog.querySelector('[data-starter="identity-reminder-row"]');
   const identityRemindCheckbox = dialog.querySelector('[data-starter="identity-remind"]');
   const identityReminderInput = dialog.querySelector('[data-starter="identity-reminder-text"]');
+  const identityRequireCheckbox = dialog.querySelector('[data-starter="identity-require"]');
   const aiContextIdentityWrap = dialog.querySelector('[data-starter="ai-context-identity-wrap"]');
   const aiContextIdentityList = dialog.querySelector('[data-starter="ai-context-identity"]');
   const aiContextToolsWrap = dialog.querySelector('[data-starter="ai-context-tools-wrap"]');
@@ -1054,6 +1062,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     setupRemindCheckbox.checked = false;
     setupReminderInput.value = '';
     setupReminderInput.disabled = true;
+    setupRequireCheckbox.checked = false;
     pendingToolReminder = false;
     toolPickerSelection = new Set();
     renderSetupToolChips();
@@ -1099,6 +1108,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           // step, once Execution Instructions exists to condense it from.
           pendingToolReminder = setupRemindCheckbox.checked && toolPickerSelection.size > 0;
         }
+        if (setupRequireCheckbox.checked) updated = setFrontmatterFields(updated, [['require_tool_call', 'true']]);
         renderEditor(updated);
       } catch (err) {
         setupError.textContent = err.message || String(err);
@@ -1196,6 +1206,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     identityRemindCheckbox.checked = remindRaw === 'true';
     identityReminderInput.value = reminderText;
     identityReminderInput.disabled = !identityRemindCheckbox.checked;
+    identityRequireCheckbox.checked = readFrontmatterField(editorText(), 'require_tool_call') === 'true';
   }
   function applyIdentityName() {
     const nameVariable = currentKind() === 'subagent' ? 'SUB-AGENT NAME' : 'AGENT NAME';
@@ -1220,6 +1231,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
         if (!text) return;
         renderEditor(setFrontmatterFields(editorText(), [['remind_every_turn', 'true'], ['tool_reminder', JSON.stringify(text)]]));
       }
+      renderFields();
+    } catch (err) { showError(err); }
+  }
+  function applyIdentityRequire() {
+    try {
+      renderEditor(setFrontmatterFields(editorText(), [['require_tool_call', identityRequireCheckbox.checked ? 'true' : 'false']]));
       renderFields();
     } catch (err) { showError(err); }
   }
@@ -2006,6 +2023,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     else applyIdentityReminder();
   });
   identityReminderInput.addEventListener('change', applyIdentityReminder);
+  identityRequireCheckbox.addEventListener('change', applyIdentityRequire);
   renderIdentityPanel();
   toolPicker.addEventListener('cancel', event => {
     event.preventDefault();
@@ -2451,6 +2469,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
         let agentToolMode = null;
         let remindEveryTurn = false;
         let toolReminder = '';
+        let requireToolCall = null;
         if (promptText.startsWith('---')) {
           const definition = await Api.parseStarterAgentDefinition(promptText);
           promptToSave = definition.prompt;
@@ -2458,13 +2477,15 @@ export function createPromptStarter(container, { embed = false } = {}) {
           agentToolMode = definition.mode;
           remindEveryTurn = Boolean(definition.remind_every_turn);
           toolReminder = definition.tool_reminder || '';
+          // Only when the frontmatter states it, so agents without the key keep what their file has.
+          if (/^require_tool_call:/m.test(promptText)) requireToolCall = Boolean(definition.require_tool_call);
         }
         await Api.setAgentPrompt(applyTarget.agentId, promptToSave);
         if (agentTools !== null && agentTools.length) {
           await Api.setAgentTools('prompt', applyTarget.agentId, agentTools, agentToolMode);
         }
-        if (remindEveryTurn && toolReminder) {
-          await Api.setAgentReminder('prompt', applyTarget.agentId, remindEveryTurn, toolReminder);
+        if ((remindEveryTurn && toolReminder) || requireToolCall !== null) {
+          await Api.setAgentReminder('prompt', applyTarget.agentId, remindEveryTurn, toolReminder, requireToolCall);
         }
         status.textContent = '';
         closeHost();
@@ -2624,6 +2645,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
         let agentToolMode = null;
         let remindEveryTurn = false;
         let toolReminder = '';
+        let requireToolCall = null;
         if (kind === 'agent' && promptText.startsWith('---')) {
           createStatus.textContent = 'Validating agent definition…';
           const definition = await Api.parseStarterAgentDefinition(promptText);
@@ -2636,6 +2658,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           agentToolMode = definition.mode;
           remindEveryTurn = Boolean(definition.remind_every_turn);
           toolReminder = definition.tool_reminder || '';
+          if (/^require_tool_call:/m.test(promptText)) requireToolCall = Boolean(definition.require_tool_call);
         }
         if (mode === 'squad') {
           createStatus.textContent = 'Creating squad…';
@@ -2647,9 +2670,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
           createStatus.textContent = 'Saving selected tools…';
           await Api.setAgentTools('prompt', agentId, agentTools, agentToolMode);
         }
-        if (remindEveryTurn && toolReminder) {
+        if ((remindEveryTurn && toolReminder) || requireToolCall !== null) {
           createStatus.textContent = 'Saving reminder…';
-          await Api.setAgentReminder('prompt', agentId, remindEveryTurn, toolReminder);
+          await Api.setAgentReminder('prompt', agentId, remindEveryTurn, toolReminder, requireToolCall);
         }
         createStatus.textContent = 'Setting prompt…';
         await Api.setAgentPrompt(agentId, promptToSave);

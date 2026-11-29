@@ -56,6 +56,11 @@ function agentFromNode(agentId, node, fallbackName) {
     exists: !missing,
     inFolder: Boolean(node?.in_folder),
     programmatic: node?.kind === 'programmatic',
+    // Tool-use settings (sub-agents): the reminder added to its message every turn, and whether a
+    // reply without a tool call is corrected, retried and then failed.
+    remindEveryTurn: !missing && Boolean(node.remind_every_turn),
+    toolReminder: missing ? '' : String(node.tool_reminder || ''),
+    requireToolCall: !missing && Boolean(node.require_tool_call),
   };
 }
 
@@ -63,6 +68,7 @@ function newAgent(agentId, name) {
   return {
     agent_id: agentId, name, description: '', model: '', tools: [], prompt: '',
     exists: false, inFolder: false, programmatic: false, max_calls: null, timeout_s: null,
+    remindEveryTurn: false, toolReminder: '', requireToolCall: false,
   };
 }
 
@@ -228,6 +234,14 @@ export const NOVOUS_STEPS = {
   'rag-retriever': {
     name: 'Knowledge search',
     role: 'Novous step: searches the knowledge base with the Lead’s task text as the query and passes the matching passages on.',
+  },
+  'save-file': {
+    name: 'Save to file',
+    role: 'Novous step: saves the previous step’s full result as a .txt file in squad_reports/, named from the user’s request and today’s date.',
+  },
+  'check-citations': {
+    name: 'Check citations',
+    role: 'Novous step: checks that every reference in the latest result carries a DOI or URL a tool returned in this run; on a failure the writer is sent back with the problems.',
   },
 };
 
@@ -590,6 +604,16 @@ export function fillTemplate(template, draft, agent) {
 
 /** The body for PUT /api/squads/{id}. */
 export function savePayload(draft) {
+  // A sub-agent's tool-use settings, sent once they are on or were changed (so untouched agents' files
+  // keep their keys as they are); the Lead and Novous steps never send them.
+  const toolSettings = item => (item.programmatic || item === draft.lead
+    || !(item.remindEveryTurn || String(item.toolReminder || '').trim() || item.requireToolCall || item.toolSettingsTouched))
+    ? {}
+    : {
+      remind_every_turn: Boolean(item.remindEveryTurn),
+      tool_reminder: String(item.toolReminder || '').trim(),
+      require_tool_call: Boolean(item.requireToolCall),
+    };
   const agent = item => ({
     agent_id: item.agent_id,
     name: String(item.name || item.agent_id).trim(),
@@ -598,6 +622,7 @@ export function savePayload(draft) {
     tools: item.programmatic ? [] : [...(item.tools || [])],
     prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
     ...(item.exists && item.renamedFrom && item.renamedFrom !== item.agent_id ? { renamed_from: item.renamedFrom } : {}),
+    ...toolSettings(item),
   });
   const limits = Object.fromEntries(Object.entries(draft.limits || {})
     .filter(([, value]) => Number.isInteger(value)));

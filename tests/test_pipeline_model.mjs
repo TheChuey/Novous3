@@ -333,7 +333,10 @@ test('Novous steps and the squad knowledge branch go into the draft and the save
   addNovousStep(draft, 'rag-retriever');
   assert.throws(() => addNovousStep(draft, 'questionnaire'), /already has the Ask the user step/);
   assert.throws(() => addNovousStep(draft, 'nope'), /Unknown Novous step/);
-  assert.deepEqual(Object.keys(NOVOUS_STEPS), ['questionnaire', 'rag-retriever']);
+  assert.deepEqual(Object.keys(NOVOUS_STEPS), ['questionnaire', 'rag-retriever', 'save-file', 'check-citations']);
+  const save = addNovousStep(draft, 'save-file');
+  assert.deepEqual([save.name, save.programmatic, save.tools], ['Save to file', true, []]);
+  assert.match(save.description, /saves the previous step’s full result as a \.txt file/);
   assert.ok(!checkDraft(draft).errors.some(error => /prompt/.test(error)), 'Novous steps need no prompt');
   assert.match(squadAgentsText(draft), /- \*\*Ask the user\*\* \(`questionnaire`\): Novous step: asks the user/);
 
@@ -343,4 +346,28 @@ test('Novous steps and the squad knowledge branch go into the draft and the save
   assert.deepEqual([step.tools, step.prompt], [[], null]);
   const restored = draftFromStored(detail(), { saved_at: 'now', base: 'x', data: { ...storedDraftData(draft), knowledgeBranch: 'def456' } });
   assert.equal(restored.knowledgeBranch, 'def456');
+});
+
+test('tool-use settings load from the nodes and are saved for sub-agents once set or changed', () => {
+  const base = detail();
+  base.nodes.researcher = { ...base.nodes.researcher, remind_every_turn: true, tool_reminder: 'Call read_file now.',
+    require_tool_call: true };
+  const draft = draftFromDetail(base);
+  const researcher = draft.members.find(member => member.agent_id === 'researcher');
+  assert.deepEqual([researcher.remindEveryTurn, researcher.toolReminder, researcher.requireToolCall],
+    [true, 'Call read_file now.', true]);
+  const body = savePayload(draft);
+  const saved = body.members.find(member => member.agent_id === 'researcher');
+  assert.deepEqual([saved.remind_every_turn, saved.tool_reminder, saved.require_tool_call], [true, 'Call read_file now.', true]);
+  // An untouched agent with everything off sends nothing, so its file keeps its keys as they are.
+  const writer = body.members.find(member => member.agent_id === 'writer');
+  assert.ok(!('remind_every_turn' in writer) && !('require_tool_call' in writer) && !('tool_reminder' in writer));
+  // Turning a setting off is sent once it was changed.
+  const writerDraft = draft.members.find(member => member.agent_id === 'writer');
+  writerDraft.toolSettingsTouched = true;
+  const off = savePayload(draft).members.find(member => member.agent_id === 'writer');
+  assert.deepEqual([off.remind_every_turn, off.tool_reminder, off.require_tool_call], [false, '', false]);
+  // The Lead never sends them.
+  draft.lead.requireToolCall = true;
+  assert.ok(!('require_tool_call' in savePayload(draft).lead));
 });

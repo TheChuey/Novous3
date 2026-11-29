@@ -356,6 +356,14 @@ function leadRules(ctx) {
     rules.push('To ask the user something, the Lead delegates to the Ask the user step and writes the questions in its '
       + 'task, one per line.');
   }
+  if (ctx.checkStep) {
+    rules.push('After the writer, the Lead delegates to the Check citations step. When the check fails, the Lead '
+      + 'sends the writer back to fix the listed references; when it passes, the Lead moves on.');
+  }
+  if (ctx.saveStep) {
+    rules.push('To keep a result as a file, the Lead delegates to the Save to file step right after the agent that '
+      + 'wrote it, with a short task such as "Save the review"; Novous names and saves the file itself.');
+  }
   return rules;
 }
 

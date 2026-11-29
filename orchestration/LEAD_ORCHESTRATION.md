@@ -991,6 +991,23 @@ field of `RUN_STARTED` also accepts `lead`.
     (`Agent.correct_fake_calls`);
   - notes a member writes during its task are appended to its result (`_task_notes`);
   - `remind_every_turn` / `tool_reminder` apply in squad runs.
+- **Backup checks (added after the Literature Review runs):**
+  - `require_tool_call: true` on a member: a reply without a call to one of its own listed tools gets one
+    correction ending with its `tool_reminder` (`Agent._tool_call_correction`). A second miss sets
+    `Agent.missed_required_tool`; `SubAgentRunner.run_agent_turn` then runs one fresh turn, and if that
+    misses too it raises `RequiredToolNotCalled`. The task fails, the reply is discarded and the position
+    stays, so the Lead can send the member again. Counted as `no_tool_call` failures with a
+    `no_tool_calls` flag in `agent_stats`.
+  - The member's context snapshot in the notepad shows the reminder appended to its message.
+  - `save-file` (Save to file) Novous step: writes the previous task's own output (`_LeadState.outputs`,
+    without the notes block) to `squad_reports/<squad>_<topic words>_<date>.txt` in the file-manager
+    folder (`LeadPattern.report_file_name`), never over an existing file (`-2`, `-3`), and reads it back.
+    It fails when the step before it did not finish. It saves the last agent result (`LeadPattern.last_work`),
+    past a passed citation check, and removes Markdown heading marks when "plain text" was asked for.
+  - `check-citations` (Check citations) Novous step: `LeadPattern.citation_problems` checks every REFERENCES
+    entry's DOI or URL against the run's raw tool results (`record_tool_evidence` in `run_agent_turn`,
+    read with `tool_evidence`). A failed check still moves the position, so a pipeline edge back to the
+    writer opens a loop; `member_sections` shows the writer the problems.
 - **Builder:** readiness checks (`squads/readiness_model.js`) in the checks list and the Squad Starter
   Setup; tool-aware Build rules; the Lead's Build gets the pipeline order.
 - See [../app_documentation/AGENT_TOOLS_GUIDE.md](../app_documentation/AGENT_TOOLS_GUIDE.md).

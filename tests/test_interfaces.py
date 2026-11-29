@@ -1346,6 +1346,9 @@ class TestToolsInterface(unittest.TestCase):
                 "list_knowledge_branch_documents",
                 "read_knowledge_branch_document",
                 "ask_user_window",  # promoted custom tool in tools/promoted_tools.py
+                "internet_Search_URL_finder",  # tools/web_tools.py
+                "scrape_urls",
+                "factual_lookup",
             },
         )
         self.assertGreater(len(tool_catalog.list_tools()), len(names))

@@ -477,6 +477,7 @@ class AgentLibrary:
                 **({"pinned_tools": [str(tool) for tool in meta["pinned_tools"]]} if meta.get("pinned_tools") else {}),
                 **({"remind_every_turn": bool(meta["remind_every_turn"])} if "remind_every_turn" in meta else {}),
                 **({"tool_reminder": str(meta["tool_reminder"])} if "tool_reminder" in meta else {}),
+                **({"require_tool_call": True} if meta.get("require_tool_call") else {}),
             },
         )
 
@@ -882,10 +883,12 @@ class AgentLibrary:
         return self.get_agent_tools(kind, agent_id)
 
     def set_agent_reminder(self, kind: str, agent_id: str, remind_every_turn: bool,
-                           tool_reminder: str = "") -> dict:
-        """Rewrite the ``remind_every_turn``/``tool_reminder`` keys, leaving the rest of the file
-        intact. ``prepare_agent_message`` appends ``tool_reminder`` to the end of the agent's user
-        message every turn when ``remind_every_turn`` is set and a reminder is present."""
+                           tool_reminder: str = "", require_tool_call: bool | None = None) -> dict:
+        """Rewrite the ``remind_every_turn``/``tool_reminder`` keys (and ``require_tool_call`` unless
+        it is None), leaving the rest of the file intact. ``prepare_agent_message`` appends
+        ``tool_reminder`` to the end of the agent's user message every turn when
+        ``remind_every_turn`` is set and a reminder is present; ``require_tool_call`` makes a reply
+        without a tool call get a correction (and, in squads, a fresh retry and then a failed task)."""
         path = self._definition_file(kind, agent_id)
         agent_id = path.stem
         text = path.read_text(encoding="utf-8")
@@ -900,18 +903,26 @@ class AgentLibrary:
         reminder_block = yaml.safe_dump({"tool_reminder": reminder}, default_flow_style=False,
                                         sort_keys=False, allow_unicode=True).rstrip("\n").split("\n") if reminder else []
         lines = self._replace_top_level_key(lines, start, end, "tool_reminder", reminder_block)
+        if require_tool_call is not None:
+            start, end = self._yaml_bounds(kind, lines)
+            lines = self._replace_top_level_key(lines, start, end, "require_tool_call",
+                                                [f"require_tool_call: {'true' if require_tool_call else 'false'}"])
         updated = newline.join(lines) + (newline if text.endswith(("\n", "\r")) else "")
 
         # Never write a file whose YAML no longer parses to exactly what was requested.
         before = self._load_definition_yaml(kind, text)
         data = self._load_definition_yaml(kind, updated)
-        untouched = {key for key in before if key not in ("remind_every_turn", "tool_reminder")}
+        changed = ("remind_every_turn", "tool_reminder") + (("require_tool_call",) if require_tool_call is not None else ())
+        untouched = {key for key in before if key not in changed}
         if bool(data.get("remind_every_turn", False)) != remind_every_turn or (
             str(data.get("tool_reminder") or "") != reminder
-        ) or any(data.get(key) != before[key] for key in untouched):
+        ) or (require_tool_call is not None and bool(data.get("require_tool_call", False)) != require_tool_call) or (
+            any(data.get(key) != before[key] for key in untouched)
+        ):
             raise ValueError("Could not update the reminder without changing other YAML; edit the file directly.")
         path.write_text(updated, encoding="utf-8", newline="")
-        return {"agent_id": agent_id, "remind_every_turn": remind_every_turn, "tool_reminder": reminder}
+        return {"agent_id": agent_id, "remind_every_turn": remind_every_turn, "tool_reminder": reminder,
+                "require_tool_call": bool(data.get("require_tool_call", False))}
 
 
 # --- Runtime -----------------------------------------------------------------------
@@ -966,6 +977,17 @@ class Agent:
         # have (small models reply {"name": "report_success", ...} after writing their work into a
         # note) gets one correction asking for the result itself, instead of becoming the result.
         self.correct_fake_calls = False
+        # `require_tool_call: true` in the agent's definition: a final reply in a turn that called
+        # none of the required tools gets one correction (ending with the agent's own tool_reminder);
+        # a second such reply sets missed_required_tool, and the caller decides what happens to it
+        # (squad runs retry once in a fresh turn, then fail the task and discard the reply).
+        extras = profile.extras if isinstance(profile.extras, dict) else {}
+        self.require_tool_call = bool(extras.get("require_tool_call", False))
+        self.tool_reminder = str(extras.get("tool_reminder") or "").strip()
+        # The tools that count (squad runs: the agent's own listed tools, not the notepad tools
+        # Novous adds); None means any tool the agent has.
+        self.required_tool_names: set[str] | None = None
+        self.missed_required_tool = False
 
     def _partial_reply(self) -> str:
         return next((str(m.get("content") or "") for m in reversed(self.messages)
@@ -1008,12 +1030,16 @@ class Agent:
         tool_failures = sum(self.failures.get(kind, 0) for kind in self.TOOL_FAILURE_KINDS)
         rounds_exhausted = self.failures.get("rounds_exhausted", 0) > 0
         model_error = self.failures.get("model_error", 0) > 0
+        # Only agents with require_tool_call record this: they replied without calling their tools.
+        no_tool_call = self.failures.get("no_tool_call", 0) > 0
 
         window_level, flags = context_window.window_status(percent_peak)
         if tool_failures:
             flags.append("tool_failures")
         if self.failures.get("unknown_tool", 0):
             flags.append("unknown_tool")
+        if no_tool_call:
+            flags.append("no_tool_calls")
         if rounds_exhausted:
             flags.append("rounds_exhausted")
         if model_error:
@@ -1026,7 +1052,7 @@ class Agent:
 
         if window_level == "crit" or rounds_exhausted or model_error:
             level = "crit"
-        elif window_level == "warn" or tool_failures or self.tools_dropped or self.tools_missing:
+        elif window_level == "warn" or tool_failures or no_tool_call or self.tools_dropped or self.tools_missing:
             level = "warn"
         else:
             level = "ok"
@@ -1127,6 +1153,22 @@ class Agent:
         tools = ", ".join(sorted(self.tools)) or "none"
         return (f"There is no tool named {missing}. Your tools are: {tools}. If your work is done, reply "
                 "with the result itself, the full content, as plain text. Do not write a function call.")
+
+    def _active_required_tools(self) -> set[str]:
+        """The required tools this agent can actually call; empty turns the check off (nothing to call)."""
+        if not self.require_tool_call:
+            return set()
+        wanted = set(self.tools) if self.required_tool_names is None else set(self.required_tool_names)
+        return wanted & set(self.tools)
+
+    def _tool_call_correction(self, required: set[str]) -> str:
+        """The one message an agent with require_tool_call gets after replying without its tools.
+        It ends with the agent's own tool_reminder, so that wording is the last thing it reads."""
+        tools = ", ".join(sorted(required))
+        text = (f"You replied without calling any of your tools, so your answer is not based on real data. "
+                f"Your tools are: {tools}. Call the tool now, then reply based only on what it returns. "
+                "Do not write the result from memory.")
+        return f"{text}\n\n[Reminder] {self.tool_reminder}" if self.tool_reminder else text
 
     def _extract_text_tool_calls(self, content: str) -> List[dict]:
         text = (content or "").strip()
@@ -1383,6 +1425,9 @@ class Agent:
             return reply
 
         corrected = False
+        required = self._active_required_tools()
+        called_required, nudged = False, False
+        self.missed_required_tool = False
         for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
             res = self._guarded_chat(
@@ -1408,8 +1453,19 @@ class Agent:
                     corrected = True
                     self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
                     continue
+                if required and not called_required:
+                    if not nudged and round_index < self.max_tool_rounds:
+                        # Once per turn: send it back to its tools, repeating its own reminder last.
+                        nudged = True
+                        self.note_failure("no_tool_call", "", "Replied without calling any of its tools.")
+                        self.messages.append({"role": "user", "content": self._tool_call_correction(required)})
+                        continue
+                    self.missed_required_tool = True
+                    self.note_failure("no_tool_call", "", "Replied again without calling any of its tools.")
                 return self._format_rag_presenter_reply(content)
 
+            if any(str((call.get("function") or {}).get("name") or "") in required for call in tool_calls):
+                called_required = True
             origin = "native" if native_calls else "text_json"
             for call in tool_calls:
                 tool_name = call["function"]["name"]
@@ -1577,6 +1633,12 @@ class ToolCatalog:
         "json_file_path": "Path to a JSON file in the workspace containing the questions.",
         "timeout_seconds": "How long to wait for an answer in seconds. Default 300.",
         "max_bytes": "Maximum number of bytes to read.",
+        "search_term": "The words to search the web for, for example: Hubble Space Telescope history.",
+        "search": "Which sites to search: factual (default), wikipedia, reference, news, data, science, or general.",
+        "max_results": "Maximum number of results to return, as a number. Default given in the tool.",
+        "urls": "The web links to read: a JSON list, the URL finder's result, or text containing http links. At most 5 are read.",
+        "max_chars_per_page": "Most characters of text to keep from each page, 500 to 5000. Default 2500.",
+        "source": "Where to look: wikipedia (default), wikidata, scholar, arxiv, pubmed, worldbank, books, or news.",
     }
 
     def _prompt_entries(self) -> dict[str, dict]:

@@ -717,7 +717,47 @@ class ToolWorkbench:
         from tools.logic_tools import tool_registry
 
         tool = tool_registry.get_tool_source(name)
-        return {**tool, "test_source": self.strip_tool_decorator(tool["source"])}
+        source = self.plugin_test_source(tool.get("path", ""), name) or tool["source"]
+        return {**tool, "test_source": self.strip_tool_decorator(source)}
+
+    def plugin_test_source(self, rel_path: str, name: str) -> str | None:
+        """For a tool that lives in its own plugin file (tools/<file>.py), the code it needs to run
+        alone: the file's imports, constants and helpers plus this tool's function. The file's other
+        @tool functions and the ``tool`` import (which the bare test interpreter cannot load) are
+        left out, so this tool is the first public function. None for any other tool."""
+        from core_engine.logic_core_engine import tool_catalog
+
+        path = (self.env.PROJECT_ROOT / rel_path).resolve()
+        tools_dir = tool_catalog.TOOLS_DIR.resolve()
+        if (path.parent != tools_dir or path.suffix != ".py" or path.name.startswith("_")
+                or path.name in tool_catalog.NON_PLUGIN_FILES or path.name == "promoted_tools.py"):
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError):
+            return None
+        lines = text.splitlines()
+
+        def is_tool(node) -> bool:
+            for decorator in getattr(node, "decorator_list", []):
+                target = decorator.func if isinstance(decorator, ast.Call) else decorator
+                if isinstance(target, ast.Name) and target.id == "tool":
+                    return True
+            return False
+
+        kept, found = [], False
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == "core_engine.logic_core_engine" \
+                    and all(alias.name == "tool" for alias in node.names):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_tool(node):
+                if node.name != name:
+                    continue
+                found = True
+            start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+            kept.append("\n".join(lines[start - 1:node.end_lineno]))
+        return "\n\n".join(kept) + "\n" if found else None
 
     def strip_tool_decorator(self, source: str) -> str:
         """Drop @tool decorators so the code runs in the bare test interpreter."""

@@ -877,7 +877,7 @@ class TestToolCatalog(unittest.TestCase):
         }
         for exp in expected:
             self.assertIn(exp, names)
-        self.assertEqual(len(tools), 32)  # core built-ins plus promoted custom tools
+        self.assertEqual(len(tools), 35)  # core built-ins, promoted custom tools and the 3 web tools
 
     def test_tools_directory_contains_only_the_soc_modules_and_promoted_module(self):
         # allowed_paths.json is private local configuration and may be absent.
@@ -890,6 +890,7 @@ class TestToolCatalog(unittest.TestCase):
                 "logic_tools.py",
                 "promoted_tools.py",
                 "schemas_tools.py",
+                "web_tools.py",  # web research tools (search, scrape, factual lookup)
             },
         )
 

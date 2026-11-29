@@ -9,11 +9,13 @@ const STATE_LABEL = { idle: 'Waiting', running: 'Running', success: 'Done', erro
 const LEVEL_LABEL = { ok: 'OK', warn: 'Watch', crit: 'Limit', unknown: 'Unknown' };
 const LEVEL_RANK = { ok: 0, warn: 1, crit: 2 };
 const FAILURE_LABEL = {
-  unknown_tool: 'unknown tool', bad_arguments: 'bad arguments', tool_error: 'tool error', model_error: 'model error'
+  unknown_tool: 'unknown tool', bad_arguments: 'bad arguments', tool_error: 'tool error', model_error: 'model error',
+  no_tool_call: 'reply without a tool call'
 };
 const FLAG_LABEL = {
   context_full: 'context full', context_filling: 'context filling', rounds_exhausted: 'out of tool rounds',
-  tool_failures: 'tool failures', unknown_tool: 'unknown tool', model_error: 'model error'
+  tool_failures: 'tool failures', unknown_tool: 'unknown tool', model_error: 'model error',
+  no_tool_calls: 'no tool calls'
 };
 const CRITICAL_FLAGS = new Set(['context_full', 'rounds_exhausted', 'model_error']);
 

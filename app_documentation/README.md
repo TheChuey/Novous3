@@ -105,8 +105,9 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
     optionally with a structure such as the built-in Universal Agent Handoff or one you saved.
   - **Tidy format** converts sections written earlier into that style.
   - **Making agents use their tools:** see [AGENT_TOOLS_GUIDE.md](AGENT_TOOLS_GUIDE.md). It covers the Checks
-    (builder and Squad Starter), **+ Novous step** (Ask the user, Knowledge search), the squad's **Knowledge
-    branch**, tool-aware Build, and what Novous fixes at run time.
+    (builder and Squad Starter), **+ Novous step** (Ask the user, Knowledge search, Save to file), the squad's
+    **Knowledge branch**, the **Tool use** settings (Remind every turn, Require a tool call), tool-aware
+    Build, and what Novous fixes at run time.
   - Names and descriptions turn straight quotes into “ ” and line breaks into spaces as you type,
     because the save refuses them.
   - **What it remembers:** every edit goes into the squad's draft as you type. It reopens on the agent,
@@ -184,11 +185,12 @@ hardcoded RAG-retrieval handoff that already worked the same way for
 `rag-presenter`/`knowledge`. Both chat entry points (`/api/chat` and
 `/api/chat/stream`) call this before every turn, and the agent definition is
 re-read from disk on every turn, so toggling the field in an agent's `.md`
-file takes effect on the next message with no restart. There is no settings
-UI for this yet; turn it on or off by hand-editing the agent's frontmatter,
-the same way `max_tool_rounds` is set today. It does not apply to sub-agents
-run through squads, which call `Agent.think` directly and bypass
-`prepare_agent_message`.
+file takes effect on the next message with no restart. The Prompt Starter's
+*Remind every turn* checkbox sets it, and squad members get it in the Squad
+Starter's *Tool use* settings; squad runs append it to each member's message
+themselves. `require_tool_call: true` adds a backup check: a reply without a
+tool call gets one correction ending with the reminder (and in squads, one
+fresh turn, then a failed task). See AGENT_TOOLS_GUIDE.md.
 
 ## Knowledge
 

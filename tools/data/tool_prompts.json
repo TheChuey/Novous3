@@ -5,5 +5,8 @@
   "read_knowledge_branch_document": "Read the full text of one indexed document. Pass document_path exactly as a search result or list_knowledge_branch_documents shows it; knowledge_branch_id is optional (empty = the default branch).",
   "get_knowledge_catalog": "List the knowledge branches with their names, ids and document counts. Only needed to search a branch other than the default one.",
   "write_squad_scratchpad": "Save an extra note for later steps of this squad run, under your agent name and a title. Your reply is saved for the Lead automatically, so use this only for additional material, never instead of replying with your result.",
-  "read_squad_scratchpad": "Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content."
+  "read_squad_scratchpad": "Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content.",
+  "internet_Search_URL_finder": "Search the web for pages about a phrase, preferring free factual sites (search: factual, wikipedia, reference, news, data, science or general). Returns titles and URLs only; pass the URLs to scrape_urls to read them. Never invent URLs.",
+  "scrape_urls": "Read up to 5 web pages and get each page's main text with its URL. Pass the links exactly as you received them (the URL finder's result works as is). Pages that fail are listed under failed; use only the text returned.",
+  "factual_lookup": "Look up facts in free public databases with no web search needed: wikipedia (default), wikidata (dates, population, capital), scholar, arxiv, pubmed, worldbank (e.g. 'GDP per capita Mexico'), books, news. Each result has a URL to cite."
 }

@@ -86,6 +86,11 @@ class AgentOutputValidationError(RuntimeError):
     """Raised when a squad agent omits a required scratchpad handoff."""
 
 
+class RequiredToolNotCalled(RuntimeError):
+    """Raised when a squad member with ``require_tool_call`` kept replying without calling its tools,
+    after its in-turn correction and one fresh retry; the reply is discarded and the task fails."""
+
+
 class PipelineCancelled(Exception):
     """Raised inside the code-squad pipeline when the user stops the run."""
 
@@ -122,7 +127,8 @@ _EVENT_DATA_KEYS = {
     "AGENT_USAGE": {
         "agent_id", "model", "num_ctx", "prompt_tokens", "peak_prompt_tokens", "completion_tokens",
         "calls", "tool_calls", "tool_errors", "tools_active", "tools_total", "fail_unknown_tool",
-        "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted", "level", "flags",
+        "fail_bad_arguments", "fail_tool_error", "fail_model_error", "fail_no_tool_call", "rounds_exhausted",
+        "level", "flags",
     },
     "SCRATCHPAD_HANDOFF": {"status", "subagent_id", "result_count", "direction"},
     "ERROR": {"error", "status"},
@@ -163,8 +169,8 @@ _MULTILINE_LIMITS = {
 _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
-    "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
-    "cycle", "round", "estimated_tokens", "version",
+    "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "fail_no_tool_call",
+    "rounds_exhausted", "cycle", "round", "estimated_tokens", "version",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
@@ -452,7 +458,7 @@ class TelemetryBus:
 
 
 _LEVEL_RANK = {"ok": 0, "warn": 1, "crit": 2}
-_FAILURE_KEYS = ("unknown_tool", "bad_arguments", "tool_error", "model_error")
+_FAILURE_KEYS = ("unknown_tool", "bad_arguments", "tool_error", "model_error", "no_tool_call")
 
 
 def usage_event_data(agent_id: str, stats: dict[str, Any]) -> dict[str, Any]:
@@ -1524,6 +1530,29 @@ class CodeHandoffNormalizer:
 
 # --- Sub-agent runner ------------------------------------------------------------------
 
+# The raw text every tool returned in each squad run (a few recent runs): the evidence the Check
+# citations step compares references against, since a member's reply can misquote what its tool said.
+TOOL_EVIDENCE: "OrderedDict[str, list[str]]" = OrderedDict()
+TOOL_EVIDENCE_RUNS = 20
+_tool_evidence_lock = threading.Lock()
+
+
+def record_tool_evidence(trace_id: str | None, texts: list[str]) -> None:
+    if not trace_id:
+        return
+    with _tool_evidence_lock:
+        found = TOOL_EVIDENCE.setdefault(trace_id, [])
+        found.extend(str(text) for text in texts if str(text or "").strip())
+        TOOL_EVIDENCE.move_to_end(trace_id)
+        while len(TOOL_EVIDENCE) > TOOL_EVIDENCE_RUNS:
+            TOOL_EVIDENCE.popitem(last=False)
+
+
+def tool_evidence(trace_id: str) -> str:
+    with _tool_evidence_lock:
+        return "\n".join(TOOL_EVIDENCE.get(trace_id, []))
+
+
 class SubAgentRunner:
     """Runs one turn of a library agent (Markdown) or a background sub-agent (YAML)."""
 
@@ -1548,6 +1577,7 @@ class SubAgentRunner:
                 "max_tool_rounds": profile.extras.get("max_tool_rounds"),
                 "remind_every_turn": profile.extras.get("remind_every_turn", False),
                 "tool_reminder": profile.extras.get("tool_reminder", ""),
+                "require_tool_call": profile.extras.get("require_tool_call", False),
             }
             return meta, profile.system_prompt
 
@@ -1577,6 +1607,9 @@ class SubAgentRunner:
         prompt = body
         if mode == "agent" and tools:
             prompt = self._AVAILABLE_TOOLS_RE.sub("", body).rstrip()
+        reminder = str(meta.get("tool_reminder") or "").strip()
+        reminded = bool(meta.get("remind_every_turn")) and bool(reminder)
+        required = bool(meta.get("require_tool_call"))
         return AgentProfile(
             id=str(meta.get("id") or agent_id),
             name=str(meta.get("name") or agent_id),
@@ -1591,8 +1624,10 @@ class SubAgentRunner:
             extras={
                 **({"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {}),
                 # The agent's reminder, appended to its message every turn (see run_agent_turn).
-                **({"remind_every_turn": True, "tool_reminder": str(meta.get("tool_reminder") or "").strip()}
-                   if meta.get("remind_every_turn") and str(meta.get("tool_reminder") or "").strip() else {}),
+                **({"remind_every_turn": True} if reminded else {}),
+                # The reminder text also ends the correction a require_tool_call agent gets.
+                **({"tool_reminder": reminder} if reminder and (reminded or required) else {}),
+                **({"require_tool_call": True} if required else {}),
             },
         )
 
@@ -1763,31 +1798,59 @@ class SubAgentRunner:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
                 profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
-            agent_instance = Agent(model=model, tools=[], profile=profile)
-            if profile.mode == "agent" and profile.tools:
-                apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
-            else:
-                agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
-            agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
-            # A squad member's reply is its result: a fake call such as report_success gets one correction.
-            agent_instance.correct_fake_calls = bool(squad_run)
+            # The tools this agent lists itself: only calls to these satisfy require_tool_call.
+            listed_tools = set(profile.tools)
+
+            def new_agent() -> Agent:
+                agent_instance = Agent(model=model, tools=[], profile=profile)
+                if profile.mode == "agent" and profile.tools:
+                    apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
+                else:
+                    agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
+                agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
+                # A squad member's reply is its result: a fake call such as report_success gets one correction.
+                agent_instance.correct_fake_calls = bool(squad_run)
+                agent_instance.required_tool_names = listed_tools
+                return agent_instance
+
             reminder = profile.extras.get("tool_reminder") if profile.extras.get("remind_every_turn") else ""
             if reminder:
                 prompt_input = f"{prompt_input}\n\n[Reminder] {reminder}"
-            try:
-                reply = str(agent_instance.think(prompt_input))
-            except AgentTurnStopped:
+            # require_tool_call in a squad: a turn that still skipped the tools after its in-turn
+            # correction is retried once in a fresh conversation; if that misses too, the reply is
+            # discarded and the task fails, so nothing made up reaches the next step.
+            attempts = 2 if squad_run and profile.extras.get("require_tool_call") else 1
+            misses = 0
+            for attempt in range(1, attempts + 1):
+                agent_instance = new_agent()
+                try:
+                    reply = str(agent_instance.think(prompt_input))
+                except AgentTurnStopped:
+                    self._emit_usage(trace_id, agent_id, agent_instance)
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "cancelled")
+                    raise
+                except Exception as exc:
+                    agent_instance.note_failure("model_error", "", str(exc))
+                    self._emit_usage(trace_id, agent_id, agent_instance)
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "error")
+                    raise
                 self._emit_usage(trace_id, agent_id, agent_instance)
-                if auto_started and trace_id:
-                    squad_scratchpad.finish(trace_id, "cancelled")
-                raise
-            except Exception as exc:
-                agent_instance.note_failure("model_error", "", str(exc))
-                self._emit_usage(trace_id, agent_id, agent_instance)
-                if auto_started and trace_id:
-                    squad_scratchpad.finish(trace_id, "error")
-                raise
-            self._emit_usage(trace_id, agent_id, agent_instance)
+                record_tool_evidence(trace_id, [m.get("content") for m in getattr(agent_instance, "messages", [])
+                                                if isinstance(m, dict) and m.get("role") == "tool"])
+                if not (squad_run and getattr(agent_instance, "missed_required_tool", False)):
+                    break
+                misses += agent_instance.failures.get("no_tool_call", 0)
+                if attempt == attempts:
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "error")
+                    tools = ", ".join(sorted(agent_instance._active_required_tools())) or "none"
+                    raise RequiredToolNotCalled(
+                        f"{agent_id} replied {misses} times without calling its tools ({tools}); its reply "
+                        "was discarded so nothing made up reaches the next step."
+                    )
+                _print_trace(f"[SQUAD RUN] {agent_id} skipped its tools twice; retrying in a fresh turn")
             try:
                 reply = self._validate_agent_output(agent_id, trace_id, reply)
             except AgentOutputValidationError:
@@ -2272,7 +2335,24 @@ LEAD_NOVOUS_STEPS = {
                      "in a pop-up and returns their answers",
     RAG_RETRIEVER_ID: "Novous step: searches the knowledge base with your task text as the query and "
                       "returns the matching passages",
+    "save-file": "Novous step: saves the previous step's full result as a .txt file named from the user's "
+                 "request and today's date; a short task such as 'Save the review' is enough",
+    "check-citations": "Novous step: checks that every reference in the latest result carries a DOI or URL a tool "
+                       "returned in this run; when it fails, send the writer back (it is shown the problems), "
+                       "when it passes, move on",
 }
+SAVE_FILE_STEP = "save-file"
+CHECK_CITATIONS_STEP = "check-citations"
+# Steps that act on another step's work: save-file and check-citations look past them to the last
+# agent result.
+WORK_CHECK_STEPS = (SAVE_FILE_STEP, CHECK_CITATIONS_STEP)
+# Where the Save to file step writes, inside the active file-manager folder.
+SAVE_FILE_FOLDER = "squad_reports"
+# Words left out of a saved report's name, so it is named after the topic of the request.
+SAVE_FILE_FILLER = frozenset((
+    "a", "an", "the", "on", "of", "about", "and", "for", "to", "in", "into", "with", "me", "my", "i", "you",
+    "please", "write", "create", "make", "give", "can", "could", "would", "literature", "review",
+))
 # Tools that read the knowledge base; a member with any of them is told which branches exist.
 KNOWLEDGE_TOOLS = ("search_knowledge_branch", "list_knowledge_branch_documents",
                    "read_knowledge_branch_document", "get_knowledge_catalog")
@@ -2334,6 +2414,8 @@ class _LeadState:
         self.position = LEAD_START
         self.tasks: list[dict[str, Any]] = []
         self.results: dict[str, str] = {}
+        # Each finished task's own output, without the notes block results may add (what save-file writes).
+        self.outputs: dict[str, str] = {}
         self.notes: list[str] = []
         self.cycle = 0
         self.outcome = ""
@@ -2342,6 +2424,7 @@ class _LeadState:
         self.final_failed = False  # consolidation did not produce the Lead's answer
         self.previous_sections: dict[str, str] = {}
         self.knowledge_branch = str(squad.get("knowledge_branch") or "")
+        self.squad_objective = str(squad.get("objective") or "")  # squad.json's objective (save-file reads it)
         self.knowledge_text: str | None = None  # the branches, listed once per run (knowledge_section)
 
         meta, body = subagent_runner.load_agent(self.lead)
@@ -2353,6 +2436,8 @@ class _LeadState:
         self.tools: dict[str, list[str]] = {}
         self.member_prompts: dict[str, str] = {}
         self.member_models: dict[str, str] = {}
+        # The reminder run_agent_turn appends to each member's message, shown in its context snapshot.
+        self.reminders: dict[str, str] = {}
         for agent in self.members:
             if agent in LEAD_NOVOUS_STEPS:
                 self.roles[agent], self.tools[agent] = LEAD_NOVOUS_STEPS[agent], []
@@ -2366,6 +2451,8 @@ class _LeadState:
             member = subagent_runner._build_profile(agent, meta, body)
             self.member_prompts[agent] = member.system_prompt + SQUAD_RUN_CONSTRAINT
             self.member_models[agent] = member.model or LEAD_DEFAULT_MODEL
+            if member.extras.get("remind_every_turn") and member.extras.get("tool_reminder"):
+                self.reminders[agent] = str(member.extras["tool_reminder"])
 
     def max_calls(self, agent: str) -> int:
         return int(self.nodes.get(agent, {}).get("max_calls") or LEAD_NODE_DEFAULTS["max_calls"])
@@ -2796,6 +2883,7 @@ class LeadPattern(BasePattern):
         task["ended_at"] = _now()
         if error is None:
             task["status"], text = "done", output
+            state.outputs[task["id"]] = str(output)
             state.position = agent
         elif isinstance(error, AgentTurnStopped):
             # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
@@ -2806,6 +2894,9 @@ class LeadPattern(BasePattern):
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
+            if agent == CHECK_CITATIONS_STEP:
+                # The check ran and found problems: from here the Lead can send the writer back.
+                state.position = agent
         if notes:
             # What the member put in notes is part of its work: the Lead and the final answer see it too.
             text = f"{text}\n\nNotes saved during this task:\n{notes}"
@@ -2823,6 +2914,10 @@ class LeadPattern(BasePattern):
             return self._ask_user(state, task, previous)
         if agent == RAG_RETRIEVER_ID:
             return self._search_knowledge(state, task)
+        if agent == SAVE_FILE_STEP:
+            return self._save_file(state, previous, task)
+        if agent == CHECK_CITATIONS_STEP:
+            return self._check_citations(state)
         handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
         if handler:
             error = getattr(SequentialPattern, handler)(run)
@@ -2833,8 +2928,11 @@ class LeadPattern(BasePattern):
         sections = self.member_sections(state, task, previous)
         prompt = task["task"] if agent == RAG_RETRIEVER_ID else _render_sections(sections, heading="")
         model = state.member_models[agent]
+        # The snapshot shows the reminder run_agent_turn adds to the end of the message, so it can be checked.
+        shown = sections + ([("Reminder (added to the end of the message)", state.reminders[agent])]
+                            if agent in state.reminders else [])
         self._post_context(state, agent=agent, title=f"{task['id']} member context", task_id=task["id"],
-                           system=state.member_prompts[agent], sections=sections, model=model,
+                           system=state.member_prompts[agent], sections=shown, model=model,
                            num_ctx=model_profiles.effective(model)["num_ctx"], track_changes=False, tools=None)
         timeout_s = float(state.nodes.get(agent, {}).get("timeout_s") or LEAD_NODE_DEFAULTS["timeout_s"])
         trace_id = run.trace_id
@@ -2954,6 +3052,126 @@ class LeadPattern(BasePattern):
         return self.passages_text(raw)
 
     @staticmethod
+    def report_file_name(squad_id: str, request: str, day: str | None = None) -> str:
+        """A saved report's name: the squad id, the topic words of the user's request (filler words
+        and the squad's own words left out, at most 6 words and 60 characters) and the date, e.g.
+        literature_review_effects_microplastics_human_health_2026-11-29.txt."""
+        prefix_words = re.findall(r"[a-z0-9]+", str(squad_id or "").lower()) or ["squad"]
+        skip = SAVE_FILE_FILLER | set(prefix_words)
+        topic = ""
+        for word in [w for w in re.findall(r"[a-z0-9]+", str(request or "").lower()) if w not in skip][:6]:
+            candidate = f"{topic}_{word}" if topic else word
+            if len(candidate) > 60:
+                break
+            topic = candidate
+        day = day or datetime.now().strftime("%Y-%m-%d")
+        return "_".join(["_".join(prefix_words), *([topic] if topic else []), day]) + ".txt"
+
+    @staticmethod
+    def last_work(state: _LeadState) -> dict[str, Any] | None:
+        """The last finished task that was an agent's work, not a check or a save of it."""
+        return next((task for task in reversed(state.tasks)
+                     if task["status"] == "done" and task["agent"] not in WORK_CHECK_STEPS), None)
+
+    _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>()\[\]]+", re.IGNORECASE)
+    _URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+
+    @staticmethod
+    def _plain_url(url: str) -> str:
+        url = re.sub(r"^https?://(www\.)?", "", url.strip().lower())
+        return url.rstrip(".,;:/")
+
+    @classmethod
+    def citation_problems(cls, text: str, evidence: str) -> tuple[list[str], int]:
+        """(problems, references checked): each reference in the REFERENCES section needs a DOI or URL
+        found in the evidence (the tools' raw results). A reference with neither cannot be checked."""
+        parts = re.split(r"(?im)^[ \t#*]*references[ \t*:]*$", text, maxsplit=1)
+        if len(parts) < 2:
+            return ["There is no REFERENCES section to check."], 0
+        tail = parts[1]
+        # One reference per paragraph when the list has blank lines between them, else one per line.
+        body = tail.strip()
+        blocks = re.split(r"\n\s*\n", body) if re.search(r"\n\s*\n", body) else body.splitlines()
+        entries = [" ".join(block.split()) for block in blocks if block.strip()]
+        plain_evidence = re.sub(r"https?://(www\.)?", "", evidence.lower())
+        problems = []
+        for entry in entries:
+            dois = [d.rstrip(".,;:").lower() for d in cls._DOI_RE.findall(entry)]
+            urls = [cls._plain_url(u) for u in cls._URL_RE.findall(entry) if "doi.org/" not in u.lower()]
+            label = entry[:110] + ("…" if len(entry) > 110 else "")
+            if not dois and not urls:
+                problems.append(f"- {label}: has no DOI or URL, so it cannot be checked; remove it or use a listed source.")
+                continue
+            unknown = [d for d in dois if d not in plain_evidence] + [u for u in urls if u not in plain_evidence]
+            if unknown:
+                problems.append(f"- {label}: {', '.join(unknown)} was not returned by any tool in this run; "
+                                "this reference is not one the earlier steps found.")
+        return problems, len(entries)
+
+    def _check_citations(self, state: _LeadState) -> tuple[str | None, Exception | None]:
+        """Check citations: every reference in the last agent result must carry a DOI or URL that a
+        tool returned in this run. No model is involved."""
+        work = self.last_work(state)
+        if work is None:
+            return None, RuntimeError("There is no result to check yet.")
+        evidence = tool_evidence(state.run.trace_id)
+        if not evidence.strip():
+            return None, RuntimeError("No tool results were recorded in this run, so the references cannot be checked.")
+        problems, checked = self.citation_problems(state.outputs.get(work["id"], ""), evidence)
+        if problems:
+            return None, RuntimeError(f"{len(problems)} of {checked or 'the'} references in {work['id']} "
+                                      f"({work['agent']}) could not be verified:\n" + "\n".join(problems))
+        return (f"Citation check passed: all {checked} references in {work['id']} ({work['agent']}) carry a DOI or "
+                "URL that a tool returned in this run."), None
+
+    @staticmethod
+    def plain_text(text: str) -> str:
+        """Markdown heading marks taken off the start of lines ("## TITLE" -> "TITLE"), for squads that
+        asked for plain text: small models add them even when told not to."""
+        return re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", text)
+
+    def _save_file(self, state: _LeadState, previous: dict[str, Any] | None,
+                   task: dict[str, Any] | None = None) -> tuple[str | None, Exception | None]:
+        """Save to file: write the previous step's own output to squad_reports/ in the file-manager
+        folder, named automatically, never over an existing file, and check it by reading it back.
+        When the save task or the squad's objective asks for plain text, heading marks are removed."""
+        from file_manager.logic_file_manager import file_backend
+
+        before = state.tasks[-2] if len(state.tasks) >= 2 else None  # the task just before this save
+        if before is not None and before["status"] != "done":
+            return None, RuntimeError(f"The last step ({before['id']} {before['agent']}) did not finish, so there "
+                                      "is no new result to save. Run it again first.")
+        if previous is None:
+            return None, RuntimeError("There is nothing to save yet: no step has finished.")
+        if previous["agent"] == SAVE_FILE_STEP:
+            return None, RuntimeError("The latest result was already saved.")
+        previous = self.last_work(state) or previous
+        text = state.outputs.get(previous["id"])
+        if text is None:
+            text = state.results.get(previous["id"], "")
+        if not text.strip():
+            return None, RuntimeError(f"{previous['id']} ({previous['agent']}) has no text to save.")
+        wants_plain = re.search(r"plain[\s-]text", f"{(task or {}).get('task', '')} {state.squad_objective}", re.IGNORECASE)
+        if wants_plain:
+            text = self.plain_text(text)
+        name = self.report_file_name(state.run.request.squad_id or "squad", state.objective)
+        stem, suffix = name[:-4], name[-4:]
+        path, number = f"{SAVE_FILE_FOLDER}/{name}", 2
+        try:
+            while file_backend.resolve_workspace_path(path).exists():
+                path, number = f"{SAVE_FILE_FOLDER}/{stem}-{number}{suffix}", number + 1
+                if number > 1000:
+                    raise RuntimeError("too many files with this name already")
+            result = file_backend.write_file(path, text)
+            saved = file_backend.resolve_workspace_path(result["path"]).read_text(encoding="utf-8")
+            if saved.replace("\r\n", "\n") != text.replace("\r\n", "\n"):
+                raise RuntimeError("the file read back does not match what was written")
+        except Exception as exc:
+            return None, RuntimeError(f"The file could not be saved: {exc}")
+        return (f"Saved {len(text)} characters from {previous['id']} ({previous['agent']}) to {result['path']} "
+                "in the file manager folder."), None
+
+    @staticmethod
     def _task_notes(run_id: str, agent: str, since_seq: int, reply: str) -> str:
         """The notes a member wrote with write_squad_scratchpad during its task, oldest first, apart
         from any whose text its reply already holds; '' when there are none."""
@@ -2981,6 +3199,11 @@ class LeadPattern(BasePattern):
         if previous:
             sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
                              _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
+        before = state.tasks[-2] if len(state.tasks) >= 2 and state.tasks[-1] is task else None
+        if before is not None and before["agent"] == CHECK_CITATIONS_STEP and before["status"] == "failed":
+            sections.append((f"Problems the citation check found in your last result ({before['id']}); fix exactly "
+                             "these, using only sources the earlier steps found:",
+                             _lead_cap(state.results.get(before["id"]), LEAD_CAPS["latest"])))
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))

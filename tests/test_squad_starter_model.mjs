@@ -367,4 +367,7 @@ test('the Lead\'s requests follow the pipeline and know it only delegates or fin
   assert.match(request, /Order of execution \(the pipeline the Lead must follow\):\nSTART → Ask the user \(questionnaire\) → Researcher \(researcher\) → FINISH/);
   const plain = sectionPrompt(d.lead.prompt, step, { kind: 'lead', squad: { name: 'Research' }, agent: { name: 'L', tools: [] } });
   assert.ok(!/Order of execution/.test(plain) && !/Ask the user step/.test(plain));
+  const saving = sectionPrompt(d.lead.prompt, step, { kind: 'lead', squad: { name: 'Research' }, agent: { name: 'L', tools: [] }, saveStep: true });
+  assert.match(saving, /delegates to the Save to file step right after the agent that wrote it/);
+  assert.ok(!/Save to file step/.test(plain));
 });

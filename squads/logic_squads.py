@@ -34,6 +34,11 @@ NOVOUS_STEP_INFO = {
                                       "(one per line) in a pop-up and passes the answers on."),
     "rag-retriever": ("Knowledge search", "Novous step: searches the knowledge base with the Lead’s task text "
                                          "as the query and passes the matching passages on."),
+    "save-file": ("Save to file", "Novous step: saves the previous step’s full result as a .txt file in "
+                                  "squad_reports/, named from the user’s request and today’s date."),
+    "check-citations": ("Check citations", "Novous step: checks that every reference in the latest result carries "
+                                           "a DOI or URL a tool returned in this run; on a failure the writer is "
+                                           "sent back with the problems."),
 }
 from squads.logic_squad_folders import (
     DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
@@ -402,12 +407,18 @@ class SquadArchitect:
         kind = agent_library.definition_kind(agent_id)
         path = agent_library._definition_file(kind, agent_id)
         if kind == "prompt":
-            model = agent_library.load_agent_definition_from_md(path).model
+            extras = agent_library.load_agent_definition_from_md(path)
+            model, settings = extras.model, extras.extras
         else:
-            model = str(agent_library.parse_subagent_yaml(agent_id)[0].get("model") or "")
+            settings = agent_library.parse_subagent_yaml(agent_id)[0]
+            model = str(settings.get("model") or "")
         return {
             **node, "model": model, "prompt": self.get_agent_prompt(agent_id) or "",
             "in_folder": path.parent.resolve() == folder.resolve(),
+            # Tool-use settings, shown and edited in the Squad Prompt Starter's Setup tab.
+            "remind_every_turn": bool(settings.get("remind_every_turn", False)),
+            "tool_reminder": str(settings.get("tool_reminder") or ""),
+            "require_tool_call": bool(settings.get("require_tool_call", False)),
         }
 
     def save_folder(self, squad_id: str, draft: SquadFolderSave) -> dict[str, Any]:
@@ -565,10 +576,17 @@ class SquadArchitect:
             unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
             if unknown:
                 errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
+            wants_reminder = bool(agent.remind_every_turn) or bool((agent.tool_reminder or "").strip())
             if kind == "subagent" and agent.agent_id in NOVOUS_STEP_IDS:
                 if agent.tools:
                     errors.append(f"{label} is a programmatic step and takes no tools.")
+                if wants_reminder or agent.require_tool_call:
+                    errors.append(f"{label} is a programmatic step and takes no reminder or tool settings.")
                 continue
+            if agent.require_tool_call and kind == "prompt":
+                errors.append(f"{label}: the Lead has no tools, so it cannot require a tool call.")
+            elif agent.require_tool_call and not agent.tools:
+                errors.append(f"{label}: 'Require a tool call' needs at least one tool.")
             local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
             source = None
             if agent.renamed_from and agent.renamed_from != agent.agent_id:
@@ -618,10 +636,10 @@ class SquadArchitect:
                 "", body, "",
             ])
         else:
-            text = self._render_subagent({
+            text = self._render_subagent(self._with_tool_settings({
                 "id": agent.agent_id, "name": name, "description": description, "type": "subagent",
                 "mode": "agent", "model": model, "environment": "workspace", "version": 1, "tools": [],
-            }, body)
+            }, agent), body)
         with path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(text)
 
@@ -637,6 +655,7 @@ class SquadArchitect:
             data.update({"id": agent.agent_id, "name": name, "description": description})
             if agent.model:
                 data["model"] = agent.model
+            data = self._with_tool_settings(data, agent)
             prompt = body if agent.prompt is None else agent.prompt.strip("\n")
             path.write_text(self._render_subagent(data, prompt), encoding="utf-8", newline="")
             return
@@ -653,6 +672,22 @@ class SquadArchitect:
             prefix, _, layout = agent_library._split_prompt_body("prompt", lines)
             lines = agent_library._join_prompt_body(prefix, ["", *agent.prompt.strip("\n").splitlines()], layout)
         path.write_text(newline.join(lines) + newline, encoding="utf-8", newline="")
+
+    @staticmethod
+    def _with_tool_settings(data: dict[str, Any], agent: FolderAgentDraft) -> dict[str, Any]:
+        """A sub-agent's YAML with the draft's tool-use settings; a setting left as None is kept."""
+        data = dict(data)
+        if agent.remind_every_turn is not None:
+            data["remind_every_turn"] = bool(agent.remind_every_turn)
+        if agent.tool_reminder is not None:
+            reminder = agent.tool_reminder.strip()
+            if reminder:
+                data["tool_reminder"] = reminder
+            else:
+                data.pop("tool_reminder", None)
+        if agent.require_tool_call is not None:
+            data["require_tool_call"] = bool(agent.require_tool_call)
+        return data
 
     @staticmethod
     def _render_subagent(meta: dict[str, Any], body: str) -> str:

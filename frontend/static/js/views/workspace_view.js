@@ -117,7 +117,7 @@ export function renderWorkspaceView(container, payload = null) {
             <span class="sf-spacer"></span>
             <button class="btn btn-sm" type="button" data-act="add-member" title="Add a sub-agent to the squad">+ Sub-agent</button>
             <select class="form-select sf-novous-step" data-role="novous-step" aria-label="Add a Novous step"
-                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, or search the knowledge base">
+                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, search the knowledge base, check a result’s citations, or save the previous result to a file">
               <option value="">+ Novous step…</option>
               ${Object.entries(NOVOUS_STEPS).map(([id, step]) => `<option value="${id}">${esc(step.name)}</option>`).join('')}
             </select>
@@ -1094,6 +1094,13 @@ export function renderWorkspaceView(container, payload = null) {
           + '(it waits up to 5 minutes) and the next step gets your answers. Put it early in the pipeline.',
         'rag-retriever': 'The Lead’s task text is the search query. It searches the squad’s knowledge branch (in the squad '
           + 'settings), else the branch selected in Knowledge, and passes the matching passages to the next step.',
+        'save-file': 'Put it after the agent whose result should be kept (for example the writer). It saves that '
+          + 'result word for word as a .txt file in squad_reports/ inside the file manager folder, named from your '
+          + 'request and today’s date, and never overwrites an older file. No model is involved, so it cannot skip the save.',
+        'check-citations': 'Put it between the writer and Save to file, and add an edge from it back to the writer. It '
+          + 'compares every reference’s DOI or URL with what the tools really returned in this run. If any is not '
+          + 'there (made up, or with no DOI or URL), the task fails and the Lead can send the writer back: the writer '
+          + 'is shown the list of problems. No model is involved.',
       }[agent.agent_id];
       return `${inspectorHead(step ? step.name : agent.agent_id, agent, false)}
         <p class="small text-muted">${step ? esc(step.role) : 'A programmatic step: Novous runs it itself, so it has no prompt or tools.'}</p>
@@ -1402,8 +1409,19 @@ export function renderWorkspaceView(container, payload = null) {
         changed.push('tools');
       }
     }
+    // Tool-use settings (sub-agents only): remembered as touched so the save writes them, even when off.
+    if (!isLead) {
+      const settings = [['remindEveryTurn', 'boolean'], ['toolReminder', 'string'], ['requireToolCall', 'boolean']];
+      for (const [key, type] of settings) {
+        if (typeof fields[key] === type && fields[key] !== agent[key]) {
+          agent[key] = fields[key];
+          agent.toolSettingsTouched = true;
+          if (!changed.includes('tool-use')) changed.push('tool-use');
+        }
+      }
+    }
     if (!changed.length) return changed;
-    if (!isLead && changed.some(field => field !== 'prompt')) syncAgentList();
+    if (!isLead && changed.some(field => field !== 'prompt' && field !== 'tool-use')) syncAgentList();
     renderCanvas();
     const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
     if (showing && !inspector.contains(document.activeElement)) renderInspector();
