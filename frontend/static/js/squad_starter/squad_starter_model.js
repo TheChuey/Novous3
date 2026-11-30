@@ -356,9 +356,15 @@ function leadRules(ctx) {
     rules.push('To ask the user something, the Lead delegates to the Ask the user step and writes the questions in its '
       + 'task, one per line.');
   }
+  if (ctx.buildStep) {
+    rules.push('After the writer, the Lead delegates to the Build references step: Novous writes the reference list '
+      + 'from the tools’ data, so the Lead never asks the writer for one. When the step fails, the Lead sends the '
+      + 'writer back to fix the listed problems.');
+  }
   if (ctx.checkStep) {
-    rules.push('After the writer, the Lead delegates to the Check citations step. When the check fails, the Lead '
-      + 'sends the writer back to fix the listed references; when it passes, the Lead moves on.');
+    rules.push(`After ${ctx.buildStep ? 'Build references' : 'the writer'}, the Lead delegates to the Check citations `
+      + 'step. When the check fails, the Lead sends the writer back to fix the listed citations; when it passes, the '
+      + 'Lead moves on.');
   }
   if (ctx.saveStep) {
     rules.push('To keep a result as a file, the Lead delegates to the Save to file step right after the agent that '
@@ -684,4 +690,60 @@ export function squadDesignMarkdown(draft) {
       field('Description', design.description), field('Tools', design.tools.join(', ') || 'none'), '');
   });
   return lines.join('\n');
+}
+
+// --- Micro agents: the "## Micro Agents" section Novous keeps in a sub-agent's prompt ------------
+const MICRO_HEADING = /^micro agents$/i;
+export const ASK_MICRO_TOOL = 'ask_micro_agent';
+export const ASK_MICRO_PER_TASK = 2;
+
+/**
+ * The section that tells a sub-agent who checks its result: one line per attached micro agent
+ * (`entries` are micro ids; `defs` maps id -> { name, role, focus }), how to pass, and how to ask
+ * one to check a draft first with ask_micro_agent. '' when it has no micro agents.
+ */
+export function microSectionText(entries, defs = {}) {
+  const ids = (entries || []).filter(entry => typeof entry === 'string');
+  if (!ids.length) return '';
+  const lines = ids.map(id => {
+    const d = defs[id];
+    return `- **${d?.name || id}** (\`${id}\`${d?.role ? `, ${d.role}` : ''})${d?.focus ? `: ${String(d.focus).trim()}` : '.'}`;
+  });
+  return ['## Micro Agents',
+    'After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.',
+    ...lines,
+    'To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.',
+    `Before you reply you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have it checked first `
+      + `(at most ${ASK_MICRO_PER_TASK} times per task).`].join('\n');
+}
+
+/** The prompt's "## Micro Agents" section, or ''. */
+export function microSectionOf(prompt) {
+  const text = lf(prompt);
+  const found = promptSections(text).find(item => MICRO_HEADING.test(String(item.heading || '').trim()));
+  return found ? text.slice(found.start, found.end).trim() : '';
+}
+
+/**
+ * Put `section` into the prompt as its "## Micro Agents" section: replaced in place, else placed just
+ * before "## Available Tools" (or at the end), and removed when `section` is empty.
+ */
+export function applyMicroSection(prompt, section) {
+  return withEol(prompt, text => {
+    const value = lf(section).trim();
+    const sections = promptSections(text);
+    const found = sections.find(item => MICRO_HEADING.test(String(item.heading || '').trim()));
+    if (found) {
+      const before = text.slice(0, found.start).replace(/\s+$/, '');
+      const after = text.slice(found.end).trim();
+      return `${[before, value, after].filter(Boolean).join('\n\n')}\n`;
+    }
+    if (!value) return text;
+    const tools = sections.find(item => isToolsHeading(item.heading));
+    if (tools) {
+      const before = text.slice(0, tools.start).replace(/\s+$/, '');
+      return `${[before, value, text.slice(tools.start).trim()].filter(Boolean).join('\n\n')}\n`;
+    }
+    return `${[text.replace(/\s+$/, ''), value].filter(Boolean).join('\n\n')}\n`;
+  });
 }

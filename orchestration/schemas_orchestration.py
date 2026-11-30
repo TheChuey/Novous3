@@ -114,3 +114,45 @@ class CodeSquadRunContext:
     @property
     def query(self) -> str:
         return self.request.user_query
+
+
+class MicroExpectation(BaseModel):
+    """A test condition's expected input and output. Every field is optional."""
+
+    tool: Optional[str] = Field(default=None, max_length=80, description="The tool the micro agent should call")
+    args: dict[str, str] = Field(default_factory=dict, description="Each argument should contain this text")
+    answer_contains: List[str] = Field(default_factory=list, max_length=20, description="Each should be in the answer")
+    status: Optional[Literal["pass", "fail", "error"]] = Field(default=None, description="The verdict it should end with")
+
+
+class MicroToolCheckRequest(BaseModel):
+    """Run one micro agent tool check (novous_steps bridge) for development."""
+
+    task: str = Field(..., min_length=1, max_length=2000, description="What the micro agent should find out")
+    tools: List[str] = Field(..., min_length=1, max_length=8, description="Tool names it may call")
+    model: Optional[str] = Field(default=None, max_length=120, description="Ollama model; Novous's default if empty")
+    expect: Optional[MicroExpectation] = Field(default=None, description="Compare the run with this test condition")
+
+
+class MicroTestCase(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    task: str = Field(..., min_length=1, max_length=2000)
+    tools: List[str] = Field(..., min_length=1, max_length=8)
+    expect: MicroExpectation = Field(default_factory=MicroExpectation)
+
+
+class MicroTestCases(BaseModel):
+    cases: List[MicroTestCase] = Field(default_factory=list, max_length=100)
+
+
+class MicroAgentText(BaseModel):
+    yaml: str = Field(..., min_length=1, max_length=20_000, description="A micro agent definition in YAML")
+    squad_id: Optional[str] = Field(default=None, max_length=64, description="Save in this squad's micro/ folder")
+
+
+class MicroAgentTest(BaseModel):
+    micro_id: Optional[str] = Field(default=None, max_length=64)
+    yaml: Optional[str] = Field(default=None, max_length=20_000, description="Test unsaved YAML instead of a saved one")
+    squad_id: Optional[str] = Field(default=None, max_length=64)
+    work: str = Field(default="", max_length=20_000, description="A result to check (what a sub-agent would reply)")
+    task: str = Field(default="", max_length=2000)

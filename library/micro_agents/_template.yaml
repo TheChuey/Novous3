@@ -1,0 +1,52 @@
+# The generic micro agent. Copy it, change the fields marked "edit", and save it under its id.
+# A micro agent does ONE small job, one item at a time, with at most two tools of its own.
+# Python checks every answer: a checker must quote the item or its evidence; an editor may not add
+# links or numbers; a finder's tool call and answer go through the tool checks.
+id: my-micro-agent            # edit: lower-case letters, digits and dashes
+name: My micro agent          # edit
+role: checker                 # checker (judges) | editor (rewrites) | finder (finds with a tool)
+focus: >-                     # edit: its ONE job, in one sentence
+  Check that each factual claim is supported by a source.
+model: qwen2.5-coder:14b
+tools: [factual_lookup, verify_numbers, check_links]   # edit: its own tools, 0-5
+always_run: [verify_numbers, check_links]  # micro tools Python runs on every item before it answers:
+                              #   only the ones that serve its one job. Micro tool categories:
+                              #   Tool calls: audit_tool_calls, check_claimed_tools, check_result_counts
+                              #   Evidence: search_evidence, verify_quotes, verify_numbers, check_links
+                              #   Citations: check_citations, list_citable_sources
+                              #   Code: check_python_syntax, check_imports, list_undefined_names
+                              #   Text and editing: diff_facts, check_required_sections, text_stats
+input: claims                 # what Novous hands it, one item at a time:
+                              #   work        the sub-agent's whole result
+                              #   claims      each sentence that states a fact
+                              #   tool_calls  the result with each tool result it was given
+                              #   code        each code block
+                              #   task        the task itself (finders)
+max_items: 6
+policy: {attempts: 2, on_exhausted: error}
+example: |                    # edit: one worked example in the answer shape
+  Item: "The transistor was invented in 1950."
+  Evidence: "...a point-contact transistor invented in 1947 by John Bardeen..."
+  Answer: {"verdict": "fail", "reason": "the source says 1947, not 1950", "quotes": ["invented in 1947"]}
+# prompt: leave it out to use the generic prompt below; write your own with the same {slots} if needed.
+prompt: |
+  # {name}
+
+  ## Your one job
+  {focus}
+
+  ## What you receive
+  One item at a time: {input_description}. {tools_line}
+
+  ## Rules
+  - Do only your one job. Ignore everything else in the item.
+  - Use only the item and your tool results, never your own memory.
+  - Quote the exact words your answer rests on.
+  - If you cannot decide from the evidence, answer "unclear". Never guess.
+  - Keep your reason to one sentence.
+
+  ## Example
+  {example}
+
+  ## Answer
+  Reply with JSON only, in this shape: {answer_shape}

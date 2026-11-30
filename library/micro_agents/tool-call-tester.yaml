@@ -1,0 +1,14 @@
+id: tool-call-tester
+name: Tool-call tester
+role: checker
+focus: >-
+  Check that the result reports this tool result faithfully: nothing invented, nothing misquoted.
+tools: [audit_tool_calls, check_claimed_tools, check_result_counts, verify_quotes]
+always_run: [audit_tool_calls, check_claimed_tools, check_result_counts, verify_quotes]
+input: tool_calls
+max_items: 6
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "factual_lookup returned 5 papers, including Smith (2020)."
+  Evidence: {"results": [{"title": "Sleep and memory", "url": "https://doi.org/10.1/a"}]}
+  Answer: {"verdict": "fail", "reason": "the tool returned one paper and no Smith (2020)", "quotes": ["Sleep and memory"]}

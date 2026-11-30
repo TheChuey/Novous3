@@ -32,6 +32,7 @@ import yaml
 from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
+    TOOL_RESULT_HOOKS,
     Agent,
     AgentTurnStopped,
     agent_library,
@@ -41,6 +42,8 @@ from core_engine.logic_core_engine import (
     set_current_session_id,
     tool_catalog,
 )
+from novous_steps import interface as novous_steps
+from micro_agents import interface as micro_agents
 from modelProfiles.logic_modelProfiles import model_profiles
 from core_engine.schemas_core_engine import AgentProfile
 from orchestration.schemas_orchestration import (
@@ -1530,27 +1533,420 @@ class CodeHandoffNormalizer:
 
 # --- Sub-agent runner ------------------------------------------------------------------
 
-# The raw text every tool returned in each squad run (a few recent runs): the evidence the Check
-# citations step compares references against, since a member's reply can misquote what its tool said.
-TOOL_EVIDENCE: "OrderedDict[str, list[str]]" = OrderedDict()
+# What every tool returned in each squad run (a few recent runs), with the tool's name: the evidence
+# the Novous steps (novous_steps/) build references from and check them against, since a member's
+# reply can misquote what its tool said.
+TOOL_EVIDENCE: "OrderedDict[str, list[novous_steps.ToolResult]]" = OrderedDict()
 TOOL_EVIDENCE_RUNS = 20
 _tool_evidence_lock = threading.Lock()
 
 
-def record_tool_evidence(trace_id: str | None, texts: list[str]) -> None:
+def record_tool_evidence(trace_id: str | None, results: list) -> None:
+    """Keep a run's tool results: (tool name, content) pairs, or plain texts (no tool name)."""
     if not trace_id:
         return
     with _tool_evidence_lock:
         found = TOOL_EVIDENCE.setdefault(trace_id, [])
-        found.extend(str(text) for text in texts if str(text or "").strip())
+        for item in results:
+            tool, content = item if isinstance(item, (tuple, list)) else ("", item)
+            if str(content or "").strip():
+                found.append(novous_steps.ToolResult(str(tool or ""), str(content)))
         TOOL_EVIDENCE.move_to_end(trace_id)
         while len(TOOL_EVIDENCE) > TOOL_EVIDENCE_RUNS:
             TOOL_EVIDENCE.popitem(last=False)
 
 
-def tool_evidence(trace_id: str) -> str:
+NOT_EVIDENCE_TOOLS = frozenset({"ask_micro_agent"})
+
+
+def record_live_tool_result(trace_id: str, agent: str, tool: str, args: Any, content: str) -> None:
+    """Agent.act's hook: keep each tool result as it happens, with its arguments and the agent."""
+    if not trace_id or not str(content or "").strip() or tool in NOT_EVIDENCE_TOOLS:
+        return
+    try:
+        args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        args_text = str(args)
     with _tool_evidence_lock:
-        return "\n".join(TOOL_EVIDENCE.get(trace_id, []))
+        TOOL_EVIDENCE.setdefault(trace_id, []).append(
+            novous_steps.ToolResult(str(tool or ""), str(content), args_text, str(agent or "")))
+        TOOL_EVIDENCE.move_to_end(trace_id)
+        while len(TOOL_EVIDENCE) > TOOL_EVIDENCE_RUNS:
+            TOOL_EVIDENCE.popitem(last=False)
+
+
+TOOL_RESULT_HOOKS.append(record_live_tool_result)
+
+
+def tool_results(trace_id: str) -> tuple[novous_steps.ToolResult, ...]:
+    with _tool_evidence_lock:
+        return tuple(TOOL_EVIDENCE.get(trace_id, []))
+
+
+def tool_evidence(trace_id: str) -> str:
+    """The tools' raw text in a run, without squad notepad reads (models wrote those)."""
+    return "\n".join(result.content for result in tool_results(trace_id) if "scratchpad" not in result.tool)
+
+
+class StepsHost:
+    """Novous's side of the novous_steps component: it gives the component a model call (ask), a
+    tool call (call_tool) and each tool's docstring and signature. The component never imports Novous."""
+
+    DEFAULT_MODEL = "qwen2.5-coder:14b"
+    NUM_CTX = 4096
+    TIMEOUT_S = 120
+
+    @staticmethod
+    def tool_function(name: str) -> Callable | None:
+        found = tool_catalog.get_tools([name]) if name else []
+        return found[0] if found else None
+
+    def spec(self, name: str) -> "novous_steps.ToolSpec | None":
+        import inspect
+
+        func = self.tool_function(name)
+        if func is None:
+            return None
+        params = [(param, info.default is inspect.Parameter.empty)
+                  for param, info in inspect.signature(func).parameters.items()]
+        return novous_steps.tool_spec(name, inspect.getdoc(func) or "", params)
+
+    def ask_with(self, model: str) -> Callable[[list[dict[str, str]], dict[str, Any]], dict[str, Any]]:
+        def ask(messages: list[dict[str, str]], schema: dict[str, Any]) -> dict[str, Any]:
+            result = serialized_ollama_chat(model=model, messages=messages, format=schema, timeout=self.TIMEOUT_S,
+                                            options={"num_ctx": self.NUM_CTX, "temperature": 0})
+            text = str(context_window.read_field(context_window.read_field(result, "message"), "content") or "")
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(str(exc)) from exc
+            if not isinstance(data, dict):
+                raise ValueError("the reply is not a JSON object")
+            return data
+        return ask
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        func = self.tool_function(name)
+        if func is None:
+            raise RuntimeError(f"Tool '{name}' is not registered.")
+        return str(func(**args))
+
+    def spec_detail(self, name: str) -> dict[str, Any]:
+        """A tool's real docstring and signature next to what the component read from them."""
+        import inspect
+        from dataclasses import asdict
+
+        func = self.tool_function(name)
+        spec = self.spec(name)
+        if func is None or spec is None:
+            raise ValueError(f"Unknown tool: {name}.")
+        return {"name": name, "signature": f"{name}{inspect.signature(func)}", "docstring": inspect.getdoc(func) or "",
+                "summary": spec.summary, "params": spec.params,
+                "returns": {key: asdict(field) for key, field in spec.returns.items()} if spec.returns else None}
+
+    def micro_tool_check(self, task: str, tools: list[str], model: str | None = None,
+                         expect: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One micro agent run through the bridge: its verdict, answer, tool call, step-by-step trace,
+        and (with ``expect``, a test condition) how the run compares with what was expected."""
+        from dataclasses import asdict
+
+        specs = {name: self.spec(name) for name in dict.fromkeys(tools)}
+        missing = [name for name, spec in specs.items() if spec is None]
+        if missing:
+            raise ValueError(f"Unknown tool{'s' if len(missing) != 1 else ''}: {', '.join(missing)}.")
+        model = (model or "").strip() or self.DEFAULT_MODEL
+        started = time.perf_counter()
+        run = novous_steps.run_micro_tool(task, specs, self.ask_with(model), self.call_tool)
+        result = {"task": task, "tools": list(specs), "model": model, "policy": dict(novous_steps.POLICY),
+                  "status": run.verdict.status, "problems": run.verdict.problems, "attempts": run.verdict.attempts,
+                  "answer": run.answer, "quotes": run.quotes, "call": asdict(run.call) if run.call else None,
+                  "trace": run.trace, "seconds": round(time.perf_counter() - started, 1), "expect": expect or None,
+                  "expectation": None}
+        if expect:
+            verdict = novous_steps.check_expectations(expect, run.verdict.status, run.call.tool if run.call else "",
+                                                      run.call.args if run.call else None, run.answer)
+            result["expectation"] = {"status": verdict.status, "problems": verdict.problems}
+        return result
+
+    # --- Test conditions: saved tasks with their expected input and output, one file per tool ---
+    TESTS_DIR = Path(__file__).resolve().parent.parent / "library" / "micro_tests"
+    TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+
+    def _tests_path(self, tool: str) -> Path:
+        if not self.TOOL_NAME_RE.match(str(tool or "")):
+            raise ValueError("A tool name has letters, digits and underscores only.")
+        return self.TESTS_DIR / f"{tool}.json"
+
+    def test_conditions(self, tool: str) -> list[dict[str, Any]]:
+        path = self._tests_path(tool)
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data.get("cases", []) if isinstance(data, dict) else []
+
+    def save_test_conditions(self, tool: str, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        path = self._tests_path(tool)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tool": tool, "cases": cases}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return cases
+
+
+steps_host = StepsHost()
+
+
+class MicroAgentsHost:
+    """Novous's side of the micro_agents component: model calls, tools and tool specs (through
+    steps_host), and where definitions live: library/micro_agents/ (shared) and
+    library/squads/<id>/micro/ (one squad's own, which win over shared ones with the same id)."""
+
+    LIBRARY = Path(__file__).resolve().parent.parent / "library" / "micro_agents"
+    SQUADS = Path(__file__).resolve().parent.parent / "library" / "squads"
+    SQUAD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    @property
+    def default_model(self) -> str:
+        return StepsHost.DEFAULT_MODEL
+
+    def ask_for(self, model: str):
+        return steps_host.ask_with(model)
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name in micro_agents.MICRO_TOOLS:  # outside a run (a test): no evidence yet
+            return micro_agents.call_micro_tool(name, args, self.context([], []))
+        return steps_host.call_tool(name, args)
+
+    def context(self, turn: list, run: list) -> Any:
+        """What a micro tool may look at: this turn's and the run's tool results, specs, tool names."""
+        return micro_agents.ToolContext(turn=list(turn), run=list(run), tool_spec=steps_host.spec,
+                                        known_tools=self.known_tools())
+
+    def tool_spec(self, name: str):
+        return micro_agents.micro_tool_spec(name) if name in micro_agents.MICRO_TOOLS else steps_host.spec(name)
+
+    def tool_exists(self, name: str) -> bool:
+        return name in micro_agents.MICRO_TOOLS or steps_host.tool_function(name) is not None
+
+    def for_run(self, trace_id: str, agent: str, turn: list) -> "_RunMicroHost":
+        """A host bound to one sub-agent's turn: its micro tools see that turn and the whole run."""
+        return _RunMicroHost(self, trace_id, agent, list(turn))
+
+    @staticmethod
+    def known_tools() -> list[str]:
+        return [tool["name"] for tool in tool_catalog.list_tools()]
+
+    def root(self, squad_id: str | None = None) -> Path:
+        if not squad_id:
+            return self.LIBRARY
+        if not self.SQUAD_ID_RE.match(squad_id):
+            raise ValueError("Unknown squad id.")
+        return self.SQUADS / squad_id / "micro"
+
+    def roots(self, squad_id: str | None = None) -> list[Path]:
+        return [self.LIBRARY] + ([self.root(squad_id)] if squad_id else [])
+
+    def definitions(self, squad_id: str | None = None) -> dict[str, Any]:
+        return micro_agents.load(self.roots(squad_id), self.tool_exists)
+
+    def detail(self, defn: Any) -> dict[str, Any]:
+        path = Path(defn.path) if defn.path else None
+        return {"id": defn.id, "name": defn.name, "role": defn.role, "focus": defn.focus,
+                "model": defn.model or self.default_model, "tools": defn.tools, "input": defn.input,
+                "max_items": defn.max_items, "policy": {**novous_steps.POLICY, **defn.policy},
+                "always_run": list(defn.always_run),
+                "scope": "library" if path and path.parent == self.LIBRARY else "squad",
+                "yaml": path.read_text(encoding="utf-8") if path and path.is_file() else micro_agents.to_yaml(defn)}
+
+    def list(self, squad_id: str | None = None) -> list[dict[str, Any]]:
+        return [self.detail(defn) for defn in self.definitions(squad_id).values()]
+
+    def prompt_of(self, defn: Any) -> str:
+        return micro_agents.build_prompt(defn, {tool: self.tool_spec(tool) for tool in defn.tools})
+
+    def validate(self, text: str) -> dict[str, Any]:
+        result = micro_agents.validate_text(text, self.tool_exists)
+        defn = result.pop("definition")
+        result["prompt"] = self.prompt_of(defn) if defn else ""
+        result["tools"] = [{"name": tool, "micro": tool in micro_agents.MICRO_TOOLS,
+                            "category": micro_agents.MICRO_TOOLS[tool].category if tool in micro_agents.MICRO_TOOLS else "",
+                            "always_run": tool in defn.always_run} for tool in defn.tools] if defn else []
+        return result
+
+    def save(self, micro_id: str, text: str, squad_id: str | None = None) -> dict[str, Any]:
+        result = micro_agents.validate_text(text, self.tool_exists)
+        if result["ok"] and result["definition"].id != micro_id:
+            raise ValueError(f"The YAML's id is '{result['definition'].id}', not '{micro_id}'.")
+        defn, warnings = micro_agents.save_text(text, self.root(squad_id), self.tool_exists)
+        return {**self.detail(defn), "warnings": warnings}
+
+    def delete(self, micro_id: str, squad_id: str | None = None) -> bool:
+        return micro_agents.delete(micro_id, self.root(squad_id))
+
+    def usage(self) -> dict[str, list[dict[str, Any]]]:
+        """Where each micro agent is attached: {micro id: [{squad, squad_name, target, pair}]}, from
+        every library/squads/<id>/squad.json's pipeline.micro."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        if not self.SQUADS.is_dir():
+            return found
+        for path in sorted(self.SQUADS.glob("*/squad.json")):
+            try:
+                squad = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            micro = (squad.get("pipeline") or {}).get("micro") or {}
+            if not isinstance(micro, dict):
+                continue
+            for target, entries in micro.items():
+                for entry in entries if isinstance(entries, list) else []:
+                    pair = isinstance(entry, list)
+                    for micro_id in (entry if pair else [entry]):
+                        found.setdefault(str(micro_id), []).append({
+                            "squad": path.parent.name, "squad_name": squad.get("name") or path.parent.name,
+                            "target": target, "pair": pair})
+        return found
+
+    def inventory(self) -> dict[str, Any]:
+        """The Inventory's Micro agents section: every definition (with its tools and where it is
+        attached) and every micro tool (its docstring, what Python reads from it, who uses it)."""
+        import inspect
+        from dataclasses import asdict
+
+        usage = self.usage()
+        defs = self.definitions(None)
+        agents = [{**self.detail(defn), "used_in": usage.get(defn.id, []),
+                   "micro_tools": [tool for tool in defn.tools if tool in micro_agents.MICRO_TOOLS]}
+                  for defn in defs.values()]
+        tools = []
+        for name, tool in micro_agents.MICRO_TOOLS.items():
+            spec = micro_agents.micro_tool_spec(name)
+            tools.append({
+                "name": name, "category": tool.category, "summary": spec.summary,
+                "docstring": inspect.getdoc(tool.function) or "", "signature": micro_agents.micro_tool_signature(name),
+                "params": spec.params, "can_auto_run": tool.can_auto_run,
+                "returns": {key: asdict(field) for key, field in spec.returns.items()} if spec.returns else None,
+                "used_by": [defn.id for defn in defs.values() if name in defn.tools],
+                "always_run_by": [defn.id for defn in defs.values() if name in defn.always_run],
+            })
+        return {"micro_agents": agents, "micro_tools": tools, "categories": list(micro_agents.MICRO_TOOL_CATEGORIES)}
+
+    @staticmethod
+    def tool_code(name: str) -> dict[str, Any]:
+        """For "View Python code": a micro tool's own function first, then its whole category module."""
+        tool = micro_agents.MICRO_TOOLS.get(name)
+        if tool is None:
+            raise ValueError(f"Unknown micro tool: {name}.")
+        return {"name": name, "category": tool.category, "files": micro_agents.micro_tool_source(name),
+                "note": "A self-contained micro tool: standard library and novous_steps only. Novous gives it the run's "
+                        "evidence (ctx); the model passes only the other arguments."}
+
+    def test(self, work: str = "", task: str = "", micro_id: str | None = None, text: str | None = None,
+             squad_id: str | None = None) -> dict[str, Any]:
+        """Run one micro agent (saved, or unsaved YAML) on a pasted result or task, with its trace."""
+        from dataclasses import asdict
+
+        if text:
+            result = micro_agents.validate_text(text, self.tool_exists)
+            if not result["ok"]:
+                raise ValueError("\n".join(result["problems"]))
+            defn = result["definition"]
+        else:
+            defn = self.definitions(squad_id).get(str(micro_id or ""))
+            if defn is None:
+                raise ValueError(f"Unknown micro agent: {micro_id}.")
+        items = micro_agents.items_for(defn, work, task, [], self.known_tools())
+        if not items:
+            raise ValueError(f"Nothing to check: its input is '{defn.input}' and the pasted text has none.")
+        result = micro_agents.run_micro(defn, items, self, task)
+        return {**asdict(result), "definition": self.detail(defn), "prompt": self.prompt_of(defn)}
+
+
+def tools_text(item: dict[str, Any]) -> list[str]:
+    """'audit_tool_calls (Python)', 'factual_lookup (model, failed)': the tools one micro agent item used."""
+    return [f"{use['tool']} ({'Python' if use['by'] == 'python' else 'model'}{'' if use.get('ok', True) else ', failed'})"
+            for use in item.get("tools_used") or []]
+
+
+class _RunMicroHost:
+    """MicroAgentsHost for one run and one sub-agent's turn (passed to the micro agents, so the
+    parallel threads need no context variables)."""
+
+    def __init__(self, base: MicroAgentsHost, trace_id: str, agent: str, turn: list):
+        self.base, self.trace_id, self.agent, self.turn = base, trace_id, agent, turn
+
+    @property
+    def default_model(self) -> str:
+        return self.base.default_model
+
+    def ask_for(self, model: str):
+        return self.base.ask_for(model)
+
+    def tool_spec(self, name: str):
+        return self.base.tool_spec(name)
+
+    def tool_exists(self, name: str) -> bool:
+        return self.base.tool_exists(name)
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name in micro_agents.MICRO_TOOLS:
+            return micro_agents.call_micro_tool(name, args, self.base.context(self.turn, tool_results(self.trace_id)))
+        return self.base.call_tool(name, args)
+
+
+micro_host = MicroAgentsHost()
+
+# Squad runs whose sub-agents have micro agents: what ask_micro_agent may use, by trace id.
+# {trace_id: {"squad_id", "micro": {agent: [ids]}, "asked": {task id: count}, "task": {agent: task id}}}
+ACTIVE_MICRO: dict[str, dict[str, Any]] = {}
+ASK_MICRO_PER_TASK = 2
+
+
+@tool_catalog.builtin(provider="micro_agents")
+def ask_micro_agent(micro_id: str, draft: str) -> str:
+    """Ask one of the micro agents attached to you to check a draft before you reply.
+
+    micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists
+    them); draft is the text you want checked. At most two calls per task. Returns JSON:
+    {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+    """
+    from dataclasses import asdict  # noqa: F401  (kept local: the tool runs inside an agent turn)
+
+    out: dict[str, Any] = {"micro_id": str(micro_id or ""), "status": "error", "findings": []}
+    context = telemetry_bus.current_context()
+    trace_id, agent = context if context else ("", "")
+    active = ACTIVE_MICRO.get(trace_id)
+    if not active:
+        out["error"] = "ask_micro_agent works only inside a squad run whose agent has micro agents."
+        return json.dumps(out, ensure_ascii=False)
+    attached = [m for m in active["micro"].get(agent, []) if isinstance(m, str)]
+    if out["micro_id"] not in attached:
+        out["error"] = (f"'{micro_id}' is not one of your micro agents; yours are: {', '.join(attached) or 'none'}.")
+        return json.dumps(out, ensure_ascii=False)
+    task_id = active["task"].get(agent, "")
+    asked = active["asked"].get(task_id, 0)
+    if asked >= ASK_MICRO_PER_TASK:
+        out["error"] = f"You already asked {asked} times in this task; reply with your result now."
+        return json.dumps(out, ensure_ascii=False)
+    active["asked"][task_id] = asked + 1
+    defn = micro_host.definitions(active["squad_id"] or None).get(out["micro_id"])
+    if defn is None:
+        out["error"] = f"There is no micro agent definition '{micro_id}'."
+        return json.dumps(out, ensure_ascii=False)
+    started = active["evidence_at"].get(agent, 0)
+    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
+    items = micro_agents.items_for(defn, str(draft or ""), "", [(r.tool, r.content) for r in turn], micro_host.known_tools())
+    if not items:
+        out["error"] = f"Nothing in the draft for it to check (it checks: {defn.input})."
+        return json.dumps(out, ensure_ascii=False)
+    result = micro_agents.run_micro(defn, items, micro_host.for_run(trace_id, agent, turn))
+    out.update(status=result.status, findings=[
+        {"item": item["label"], "status": item["status"], "reason": item.get("reason") or "; ".join(item.get("problems") or []),
+         "quotes": item.get("quotes") or []} for item in result.items])
+    squad_scratchpad.post(trace_id, defn.id, "check", f"{task_id} {agent} asked {defn.name}: {result.status} ({result.seconds}s)",
+                          "\n".join(f"{f['item']}: {f['status']} — {f['reason']}" for f in out["findings"]) or "(no findings)")
+    out["tools_used"] = sorted({use for item in result.items for use in tools_text(item)})
+    return json.dumps(out, ensure_ascii=False)
 
 
 class SubAgentRunner:
@@ -1823,6 +2219,7 @@ class SubAgentRunner:
             misses = 0
             for attempt in range(1, attempts + 1):
                 agent_instance = new_agent()
+                evidence_before = len(tool_results(trace_id)) if trace_id else 0
                 try:
                     reply = str(agent_instance.think(prompt_input))
                 except AgentTurnStopped:
@@ -1837,8 +2234,12 @@ class SubAgentRunner:
                         squad_scratchpad.finish(trace_id, "error")
                     raise
                 self._emit_usage(trace_id, agent_id, agent_instance)
-                record_tool_evidence(trace_id, [m.get("content") for m in getattr(agent_instance, "messages", [])
-                                                if isinstance(m, dict) and m.get("role") == "tool"])
+                # Tool results are kept live by Agent.act's hook (with their arguments). Only when
+                # none were kept for this turn (no trace context) are its tool messages kept here.
+                if trace_id and len(tool_results(trace_id)) == evidence_before:
+                    record_tool_evidence(trace_id, [(m.get("name"), m.get("content"))
+                                                    for m in getattr(agent_instance, "messages", [])
+                                                    if isinstance(m, dict) and m.get("role") == "tool"])
                 if not (squad_run and getattr(agent_instance, "missed_required_tool", False)):
                     break
                 misses += agent_instance.failures.get("no_tool_call", 0)
@@ -2337,15 +2738,13 @@ LEAD_NOVOUS_STEPS = {
                       "returns the matching passages",
     "save-file": "Novous step: saves the previous step's full result as a .txt file named from the user's "
                  "request and today's date; a short task such as 'Save the review' is enough",
-    "check-citations": "Novous step: checks that every reference in the latest result carries a DOI or URL a tool "
-                       "returned in this run; when it fails, send the writer back (it is shown the problems), "
-                       "when it passes, move on",
+    # The standalone steps in novous_steps/ (Build references, Check citations), by their own words.
+    **{step_id: module.ROLE for step_id, module in novous_steps.STEPS.items()},
 }
 SAVE_FILE_STEP = "save-file"
-CHECK_CITATIONS_STEP = "check-citations"
-# Steps that act on another step's work: save-file and check-citations look past them to the last
-# agent result.
-WORK_CHECK_STEPS = (SAVE_FILE_STEP, CHECK_CITATIONS_STEP)
+# Steps that act on another step's work without making a new version of it: they look past each
+# other to the last agent result (or the last version a rewrite step such as Build references made).
+WORK_CHECK_STEPS = (SAVE_FILE_STEP, *novous_steps.ids_of_kind("check"))
 # Where the Save to file step writes, inside the active file-manager folder.
 SAVE_FILE_FOLDER = "squad_reports"
 # Words left out of a saved report's name, so it is named after the topic of the request.
@@ -2411,11 +2810,17 @@ class _LeadState:
         self.edges = [tuple(edge) for edge in pipeline["edges"]]
         self.nodes = {node["agent"]: node for node in pipeline["nodes"]}
         self.limits = {**LEAD_DEFAULT_LIMITS, **(pipeline.get("limits") or {})}
+        # Micro agents from the diagram: {sub-agent: [micro id, ...], lead: [[id, id], ...]}.
+        self.micro: dict[str, list] = dict(pipeline.get("micro") or {})
+        self.squad_id = str(squad.get("id") or run.squad_id or "")
         self.position = LEAD_START
         self.tasks: list[dict[str, Any]] = []
         self.results: dict[str, str] = {}
         # Each finished task's own output, without the notes block results may add (what save-file writes).
         self.outputs: dict[str, str] = {}
+        # The new version of the work a rewrite step (novous_steps, KIND "rewrite") made, by task id,
+        # until _delegate stores it as that task's output.
+        self.work_texts: dict[str, str] = {}
         self.notes: list[str] = []
         self.cycle = 0
         self.outcome = ""
@@ -2520,6 +2925,9 @@ class LeadPattern(BasePattern):
             if squad is None:
                 raise ValueError("A Lead run needs a registered squad.")
             state = _LeadState(run, squad, self.pipeline_for(squad))
+            if any(isinstance(entry, str) for entries in state.micro.values() for entry in entries):
+                ACTIVE_MICRO[run.trace_id] = {"squad_id": state.squad_id, "micro": state.micro, "asked": {},
+                                              "task": {}, "evidence_at": {}}
             status, final_answer = self._run_cycles(state)
         except LeadDecisionsExhausted as exc:
             status, final_answer = "error", f"Workflow stopped (lead_invalid_decisions): {exc}"
@@ -2533,6 +2941,7 @@ class LeadPattern(BasePattern):
             "outcome": state.outcome if state else "",
             "cycles": state.cycle if state else 0,
         }
+        ACTIVE_MICRO.pop(run.trace_id, None)
         return self._finish(run, status, final_answer, payload, {})
 
     @staticmethod
@@ -2883,7 +3292,8 @@ class LeadPattern(BasePattern):
         task["ended_at"] = _now()
         if error is None:
             task["status"], text = "done", output
-            state.outputs[task["id"]] = str(output)
+            # A rewrite step's own output is the new version of the work; the Lead reads its message too.
+            state.outputs[task["id"]] = state.work_texts.pop(task["id"], str(output))
             state.position = agent
         elif isinstance(error, AgentTurnStopped):
             # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
@@ -2894,8 +3304,8 @@ class LeadPattern(BasePattern):
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
-            if agent == CHECK_CITATIONS_STEP:
-                # The check ran and found problems: from here the Lead can send the writer back.
+            if novous_steps.get(agent):
+                # The step ran and found problems: from here the Lead can send the writer back.
                 state.position = agent
         if notes:
             # What the member put in notes is part of its work: the Lead and the final answer see it too.
@@ -2916,8 +3326,8 @@ class LeadPattern(BasePattern):
             return self._search_knowledge(state, task)
         if agent == SAVE_FILE_STEP:
             return self._save_file(state, previous, task)
-        if agent == CHECK_CITATIONS_STEP:
-            return self._check_citations(state)
+        if novous_steps.get(agent):
+            return self._run_novous_step(state, task)
         handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
         if handler:
             error = getattr(SequentialPattern, handler)(run)
@@ -2941,6 +3351,10 @@ class LeadPattern(BasePattern):
             self._context_usage(state, agent, task["id"], int(info["round"]),
                                 int(info["estimated_tokens"]), int(info["num_ctx"]))
 
+        evidence_before = len(tool_results(trace_id))
+        if trace_id in ACTIVE_MICRO:
+            ACTIVE_MICRO[trace_id]["task"][agent] = task["id"]
+            ACTIVE_MICRO[trace_id]["evidence_at"][agent] = evidence_before
         try:
             with rag.default_branch(state.knowledge_branch):  # the squad's branch, when it has one
                 output = subagent_runner.run_agent_turn(
@@ -2953,7 +3367,59 @@ class LeadPattern(BasePattern):
             return None, exc
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
-        return str(output), None
+        turn_results = list(tool_results(trace_id)[evidence_before:])
+        return self._run_micro_agents(state, task, str(output), turn_results)
+
+    # --- Micro agents (micro_agents component): a sub-agent's group and the Lead's pairs ----
+
+    def _run_micro_agents(self, state: _LeadState, task: dict[str, Any], output: str,
+                          turn: list) -> tuple[str | None, Exception | None]:
+        """After a sub-agent's turn: its micro agents run in parallel on the result. A checker's fail
+        fails the task with the exact reasons (the Lead can send the sub-agent back; it is shown
+        them); an editor's checked edit becomes the work. Then the Lead's micro pairs run on the
+        result, and both answers go into the Lead's notes."""
+        agent, run = task["agent"], state.run
+        attached = [entry for entry in state.micro.get(agent, []) if isinstance(entry, str)]
+        pairs = [entry for entry in state.micro.get(state.lead, []) if isinstance(entry, list) and len(entry) == 2]
+        if not attached and not pairs:
+            return output, None
+        defs = micro_host.definitions(state.squad_id or None)
+        known = micro_host.known_tools()
+        host = micro_host.for_run(run.trace_id, agent, turn)  # micro tools see this turn and the run
+        turn_results = [(result.tool, result.content) for result in turn]
+        if attached:
+            missing = [micro_id for micro_id in attached if micro_id not in defs]
+            group = micro_agents.run_group([defs[m] for m in attached if m in defs], host, output, task["task"],
+                                           turn_results, known)
+            for result in group.results:
+                lines = [f"{item['label']}: {item['status']}"
+                         + (f" — {item.get('reason')}" if item.get("reason") else "")
+                         + (f" (quotes: {'; '.join(item['quotes'])})" if item.get("quotes") else "")
+                         + (f" [{'; '.join(item['problems'])}]" if item.get("problems") else "")
+                         + (f" · Tools: {', '.join(tools_text(item))}" if item.get("tools_used") else "")
+                         for item in result.items] or ["(nothing to check in this result)"]
+                squad_scratchpad.post(run.trace_id, result.micro_id, "check",
+                                      f"{task['id']} {result.name}: {result.status} ({result.seconds}s)", "\n".join(lines))
+            notes = group.notes + [f"[{m}] skipped: no micro agent with this id." for m in missing]
+            if group.status == micro_agents.FAIL:
+                task["micro_problems"] = "\n".join(f"- {line}" for line in group.problems)
+                return None, RuntimeError(f"The micro agents found {len(group.problems)} problem"
+                                          f"{'s' if len(group.problems) != 1 else ''} in the result:\n"
+                                          + task["micro_problems"])
+            if group.text:
+                state.work_texts[task["id"]] = group.text
+                output = group.text
+            if notes:
+                output = f"{output}\n\nMicro agent notes:\n" + "\n".join(f"- {note}" for note in notes)
+        for first, second in pairs:
+            if first not in defs or second not in defs:
+                state.notes.append(f"{task['id']} micro pair {first} + {second}: skipped, unknown micro agent.")
+                continue
+            pair = micro_agents.run_pair([defs[first], defs[second]], host, task["task"], output, turn_results, known)
+            squad_scratchpad.post(run.trace_id, state.lead, "check", f"{task['id']} micro pair {first} + {second}",
+                                  pair.summary)
+            state.notes.append(f"{task['id']} ({agent}) {pair.summary}")
+        return output, None
 
     # --- Novous steps: asking the user and searching the knowledge base -------------------
 
@@ -3073,56 +3539,29 @@ class LeadPattern(BasePattern):
         return next((task for task in reversed(state.tasks)
                      if task["status"] == "done" and task["agent"] not in WORK_CHECK_STEPS), None)
 
-    _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>()\[\]]+", re.IGNORECASE)
-    _URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
-
     @staticmethod
-    def _plain_url(url: str) -> str:
-        url = re.sub(r"^https?://(www\.)?", "", url.strip().lower())
-        return url.rstrip(".,;:/")
+    def step_input(state: _LeadState, task: dict[str, Any]) -> novous_steps.StepInput:
+        """What a standalone Novous step is given: the Lead's task, the user's request, the last
+        agent result (or the last version a rewrite step made) and every tool result of the run."""
+        work = LeadPattern.last_work(state)
+        return novous_steps.StepInput(
+            task=str(task.get("task") or ""), request=state.objective,
+            work_text=state.outputs.get(work["id"], "") if work else "",
+            work_label=f"{work['id']} ({work['agent']})" if work else "",
+            tool_results=tool_results(state.run.trace_id),
+        )
 
-    @classmethod
-    def citation_problems(cls, text: str, evidence: str) -> tuple[list[str], int]:
-        """(problems, references checked): each reference in the REFERENCES section needs a DOI or URL
-        found in the evidence (the tools' raw results). A reference with neither cannot be checked."""
-        parts = re.split(r"(?im)^[ \t#*]*references[ \t*:]*$", text, maxsplit=1)
-        if len(parts) < 2:
-            return ["There is no REFERENCES section to check."], 0
-        tail = parts[1]
-        # One reference per paragraph when the list has blank lines between them, else one per line.
-        body = tail.strip()
-        blocks = re.split(r"\n\s*\n", body) if re.search(r"\n\s*\n", body) else body.splitlines()
-        entries = [" ".join(block.split()) for block in blocks if block.strip()]
-        plain_evidence = re.sub(r"https?://(www\.)?", "", evidence.lower())
-        problems = []
-        for entry in entries:
-            dois = [d.rstrip(".,;:").lower() for d in cls._DOI_RE.findall(entry)]
-            urls = [cls._plain_url(u) for u in cls._URL_RE.findall(entry) if "doi.org/" not in u.lower()]
-            label = entry[:110] + ("…" if len(entry) > 110 else "")
-            if not dois and not urls:
-                problems.append(f"- {label}: has no DOI or URL, so it cannot be checked; remove it or use a listed source.")
-                continue
-            unknown = [d for d in dois if d not in plain_evidence] + [u for u in urls if u not in plain_evidence]
-            if unknown:
-                problems.append(f"- {label}: {', '.join(unknown)} was not returned by any tool in this run; "
-                                "this reference is not one the earlier steps found.")
-        return problems, len(entries)
-
-    def _check_citations(self, state: _LeadState) -> tuple[str | None, Exception | None]:
-        """Check citations: every reference in the last agent result must carry a DOI or URL that a
-        tool returned in this run. No model is involved."""
-        work = self.last_work(state)
-        if work is None:
-            return None, RuntimeError("There is no result to check yet.")
-        evidence = tool_evidence(state.run.trace_id)
-        if not evidence.strip():
-            return None, RuntimeError("No tool results were recorded in this run, so the references cannot be checked.")
-        problems, checked = self.citation_problems(state.outputs.get(work["id"], ""), evidence)
-        if problems:
-            return None, RuntimeError(f"{len(problems)} of {checked or 'the'} references in {work['id']} "
-                                      f"({work['agent']}) could not be verified:\n" + "\n".join(problems))
-        return (f"Citation check passed: all {checked} references in {work['id']} ({work['agent']}) carry a DOI or "
-                "URL that a tool returned in this run."), None
+    def _run_novous_step(self, state: _LeadState, task: dict[str, Any]) -> tuple[str | None, Exception | None]:
+        """Run a step from novous_steps/ (plain Python, no model): a failed StepOutput fails the task;
+        a rewrite step's new text becomes the work later steps act on and Save to file saves. The
+        component's error policy retries a step that raised and then reports the error."""
+        out = novous_steps.run_step(task["agent"], self.step_input(state, task))
+        if not out.ok:
+            return None, RuntimeError(out.message)
+        if out.text is None:
+            return out.message, None
+        state.work_texts[task["id"]] = out.text
+        return f"{out.message}\n\n{out.text}", None
 
     @staticmethod
     def plain_text(text: str) -> str:
@@ -3200,10 +3639,22 @@ class LeadPattern(BasePattern):
             sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
                              _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
         before = state.tasks[-2] if len(state.tasks) >= 2 and state.tasks[-1] is task else None
-        if before is not None and before["agent"] == CHECK_CITATIONS_STEP and before["status"] == "failed":
-            sections.append((f"Problems the citation check found in your last result ({before['id']}); fix exactly "
-                             "these, using only sources the earlier steps found:",
+        if before is not None and before["status"] == "failed" and before.get("micro_problems") \
+                and before["agent"] == task["agent"]:
+            sections.append((f"Problems your micro agents found in your last result ({before['id']}); fix exactly these, "
+                             "using only what your tools returned:", before["micro_problems"]))
+        sent_back = novous_steps.get(before["agent"]) if before is not None and before["status"] == "failed" else None
+        if sent_back is not None:
+            title = getattr(sent_back, "PROBLEMS_TITLE", f"Problems the {sent_back.NAME} step found in your last result")
+            sections.append((f"{title} ({before['id']}); fix exactly these, using only sources the earlier steps found:",
                              _lead_cap(state.results.get(before["id"]), LEAD_CAPS["latest"])))
+        # A step this member's result goes to next can brief it, e.g. Build references lists the
+        # sources the writer may cite, each with the in-text citation to use.
+        for step_id, step in novous_steps.STEPS.items():
+            if hasattr(step, "brief") and (task["agent"], step_id) in state.edges:
+                brief = step.brief(tool_results(state.run.trace_id))
+                if brief:
+                    sections.append((step.BRIEF_TITLE, brief))
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))

@@ -1,0 +1,14 @@
+id: citation-checker
+name: Citation checker
+role: checker
+focus: >-
+  Check that every reference and in-text citation in the result comes from a source the tools returned.
+tools: [check_citations, list_citable_sources, verify_quotes]
+always_run: [check_citations, list_citable_sources, verify_quotes]
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "...plastic in blood (Smith, 2019). REFERENCES Smith, J. (2019). Blood. https://doi.org/10.9/x"
+  Evidence: check_citations: {"problems": ["- Smith, J. (2019)...: 10.9/x was not returned by any tool in this run"]}
+  Answer: {"verdict": "fail", "reason": "Smith (2019) is not a source the tools returned", "quotes": ["10.9/x was not returned by any tool"]}

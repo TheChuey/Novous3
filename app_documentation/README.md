@@ -11,6 +11,8 @@ interfaces, schemas, and service logic.
 | `core_engine/` | Agent runtime, tools, model integration, and core APIs |
 | `orchestration/` | Squad runs (ordered and Lead-driven), the CodeBuilder pipeline, and telemetry |
 | `squads/` | Squad definitions, squad folders (`library/squads/<id>/squad.json`) and the builder's save |
+| `novous_steps/` | Python checks on what models produce: tool specs read from docstrings, input/output/claims checks, the micro agent ↔ Python bridge, and the built-in pipeline steps (Check citations, Build references). Standard library only; Novous imports `novous_steps.interface` |
+| `micro_agents/` | Micro agents: small one-job LLM helpers (YAML definitions in `library/micro_agents/`) attached to sub-agents and the Lead, and the micro tools in `micro_agents/micro_tools/`. Novous imports `micro_agents.interface` |
 | `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders |
 | `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): knowledge functions and `/api/rag/*` forwarded to its daemon |
 | `mcpServers/` | MCP client: tools found on MCP servers (such as RAG-Memory's) join the tool catalog |
@@ -48,6 +50,17 @@ A squad runs in one of two patterns.
   prompt only describes its job: Novous gives it its input and saves its reply.
 - **Limits:** max cycles, calls per agent, retries for invalid decisions, timeouts for the Lead, each
   agent and the whole run, and cancel. All have defaults and can be set per squad.
+- **Micro agents:** after a sub-agent's turn, the micro agents attached to it check its result in
+  parallel.
+  - A checker's fail fails the task with the exact reasons. The Lead can send the sub-agent back, and
+    the sub-agent is shown the reasons.
+  - An editor's checked edit becomes the work.
+  - The Lead's micro pairs run on every result, and both answers go into the Lead's notes.
+  - Every result is posted to the squad scratchpad as kind `check`, with the tools that ran.
+  - See [Micro agents](#micro-agents) below.
+- **Live evidence:** every tool call's result is kept as it happens, with its arguments and the agent,
+  in `TOOL_EVIDENCE`. The Novous steps and micro agents check against it, never against what a model
+  says it found.
 - **The spec:** [../orchestration/LEAD_ORCHESTRATION.md](../orchestration/LEAD_ORCHESTRATION.md)
   covers the decision format, the controls and the builder.
 
@@ -87,6 +100,11 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
 - **Squad Prompt Starter:** clicking an agent (or the toolbar's **Squad Starter**) opens a pop-up for
   designing the Lead and its sub-agents, with the prompt in the Monaco editor.
   - **Roster:** the Lead, then the sub-agents that report to it. Clicking one switches to it.
+    - **Micro agents are nested** under the agent they belong to, each on a branch line in its own
+      colour. The Lead's pairs appear under the Lead, shown as "A ∥ B".
+    - Clicking a micro agent puts its **YAML** in the editor. The panel shows what it is attached to,
+      its job and tools, whether it is valid (re-checked as you type), and **the exact prompt it gets**.
+    - **Save micro agent** writes the YAML; it is separate from Save squad. **Test…** opens the maker.
   - **Setup** follows the squad pattern: name, role, description, the squad objective and
     responsibilities (the Lead) or reports to (a sub-agent), and tools. Role and Responsibilities are the prompt's own sections.
     **Draft with AI** suggests text for them and for the description.
@@ -130,12 +148,63 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
   - **Squad Entries** and **Context Window** open the squad scratchpad on the open squad's newest run,
     in its Entries or Context window view. A squad with no runs yet gets a note, and the newest run
     is shown instead.
+- **Micro agents:** **+ Micro agent…** in the toolbar, or the **Micro agents** section of a sub-agent's
+  inspector, attaches one (see [Micro agents](#micro-agents)).
+- **Test micro agent** (toolbar): runs one micro agent on one tool and shows each step. Python checks the
+  call against the tool's docstring and the answer against the real result.
+  - **Test conditions:** saved tasks with an expected tool, arguments, answer and verdict, in
+    `library/micro_tests/<tool>.json`. **Run all** compares every run with its condition.
+  - **Flow:** what Python sent the micro agent, what it replied, and each check. **Compare runs:** every
+    run in one table. **Docstrings:** each tool's docstring next to what Python reads from it.
 - **Layout:** the page uses the whole window. Drag the bars between the squad list, the canvas and the
   inspector to resize them.
 
 Squad members that have `read_squad_scratchpad` or `write_squad_scratchpad` get a **Squad notepad**
 section in each task. It lists the entries they can read, with the exact agent and title, and says
 that their reply is already saved, so their prompts never have to explain the notepad.
+
+## Micro agents
+
+A micro agent is a small LLM helper with **one job** and up to five tools of its own. It looks at one
+item at a time and replies in a fixed JSON shape, and **Python checks every answer** before it counts.
+The code is the `micro_agents/` component; its README covers the details.
+
+- **Definitions** are YAML files: shared ones in `library/micro_agents/<id>.yaml`, a squad's own in
+  `library/squads/<id>/micro/`. New ones start from `_template.yaml`, the generic micro agent prompt.
+  - **Roles:** `checker` (pass, fail or unclear, with exact quotes), `editor` (a rewrite that may not
+    add facts) and `finder` (finds something with a tool).
+  - **Built-ins:** tool-call tester, fact checker, citation checker, code reviewer, editor.
+  - A failed check is sent back once; after two tries the item ends in error.
+- **In a squad:**
+  - Attached to a **sub-agent**, up to 4 run in parallel on its result after every turn. They show as
+    coloured chips under it on the canvas, joined by straight lines, each in its own colour.
+  - Attached to the **Lead**, they come in **pairs** (up to 3). Both run on every sub-agent result, and
+    the Lead receives both answers and whether they agree.
+  - Saved in `squad.json` as `pipeline.micro`; `validate_pipeline` checks the targets and ids.
+  - **Parallel, honestly:** tool calls run in parallel, but local model calls take turns behind the
+    model lock.
+- **The sub-agent knows about them:**
+  - the builder keeps a **`## Micro Agents`** section in its prompt: who checks its result, how to pass,
+    and how to ask first;
+  - it gets the **`ask_micro_agent`** tool, to have one of its micro agents check a draft mid-turn, at
+    most twice per task. Small models often skip this optional call.
+- **Micro tools** (`micro_agents/micro_tools/`): self-contained Python checks over what the run's tools
+  really returned, shaped like any Novous tool, in five categories:
+
+  | Category | Tools |
+  | --- | --- |
+  | Tool calls | `audit_tool_calls`, `check_claimed_tools`, `check_result_counts` |
+  | Evidence | `search_evidence`, `verify_quotes`, `verify_numbers`, `check_links` |
+  | Citations | `check_citations`, `list_citable_sources` |
+  | Code | `check_python_syntax`, `check_imports`, `list_undefined_names` |
+  | Text and editing | `diff_facts`, `check_required_sections`, `text_stats` |
+
+  - A micro agent's **`always_run`** list names the micro tools Python runs on every item before it
+    answers; their outputs are part of its evidence. The model may pick one of its other tools.
+  - Novous gives each micro tool the run's evidence (`ctx`); the model passes only the other arguments.
+- **Maker:** **New micro agent…** (canvas menu or Inventory) opens a YAML editor with **Validate**, the
+  prompt it gets, its tools with **View Python code**, **Test** on pasted text, and **Save** to the
+  shared library or to the squad.
 
 ## Memory and context
 
@@ -271,15 +340,22 @@ drive the "new since last sync" markers.
 ## Inventory
 
 The Inventory (the **Inventory** tab, or the standalone `/inventory` page;
-`?section=tools|toollib|library|subagent|sources` opens a section) brings
+`?section=tools|toollib|library|subagent|micro|sources` opens a section) brings
 together:
 
-- **Tools**: the tool catalog with who uses each tool, an **Attach to…**
+- **Tools**: the tool catalog with who uses each tool (including micro agents), an **Attach to…**
   picker, and View/Edit, Test in Workbench and Remove for library tools.
 - **Tool library**: the Registered Tool Library list (formerly at the bottom of
   the Tool Workbench) with Edit/View, Load and Remove.
 - **Agents** and **Sub-agents**: every definition with its folder, source, tools
   and a copies badge.
+- **Micro agents**:
+  - **Micro tools,** grouped by category. Each has its signature, an *auto* or *model picks* badge, its
+    docstring next to what Python reads from it, the micro agents that use it, and **View Python
+    code** (the tool's own function first, then its module).
+  - **Micro agents:** each with its role, job, tools (*runs every time* marks `always_run`), and the
+    squads and agents it is attached to. **View / edit YAML**, **Test…** and **New micro agent…** open
+    the maker.
 - **Sources**: the built-in library, shown folder by folder, and the extra
   library sources, which can be added or removed.
 

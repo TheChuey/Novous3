@@ -13,10 +13,16 @@ from orchestration.logic_orchestration import (
     pipeline_registry,
     run_results,
     run_service,
+    micro_host,
     squad_registry,
+    steps_host,
     telemetry_bus,
 )
 from orchestration.schemas_orchestration import (
+    MicroAgentTest,
+    MicroAgentText,
+    MicroTestCases,
+    MicroToolCheckRequest,
     OrchestrationRequest,
     OrchestrationResponse,
     SquadCreateRequest,
@@ -129,6 +135,121 @@ def start_orchestration_run(request: OrchestrationRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RunCapacityError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+
+@router.post("/micro/tool-check")
+def run_micro_tool_check(request: MicroToolCheckRequest):
+    """Development: one micro agent picks a tool, Python checks the call against the tool's docstring
+    and the answer against the real result (novous_steps bridge). Returns the verdict and the trace."""
+    try:
+        expect = request.expect.model_dump(exclude_none=True) if request.expect else None
+        return steps_host.micro_tool_check(request.task, request.tools, request.model, expect)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/tool-spec/{tool}")
+def get_micro_tool_spec(tool: str):
+    """A tool's real docstring and signature, next to what Python reads from them."""
+    try:
+        return steps_host.spec_detail(tool)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/micro/tests/{tool}")
+def get_micro_test_conditions(tool: str):
+    try:
+        return {"tool": tool, "cases": steps_host.test_conditions(tool)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/micro/tests/{tool}")
+def save_micro_test_conditions(tool: str, request: MicroTestCases):
+    """Replace a tool's saved test conditions (library/micro_tests/<tool>.json)."""
+    try:
+        cases = steps_host.save_test_conditions(tool, [case.model_dump(exclude_none=True) for case in request.cases])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"tool": tool, "cases": cases}
+
+
+# --- Micro agents (micro_agents component): definitions in YAML, validated, previewed and tested ---
+
+@router.get("/micro/agents")
+def list_micro_agents(squad_id: str | None = None):
+    try:
+        return {"micro_agents": micro_host.list(squad_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/inventory")
+def get_micro_inventory():
+    """Every micro agent (tools, where it is attached) and every micro tool, for the Inventory."""
+    return micro_host.inventory()
+
+
+@router.get("/micro/tools/{name}/code")
+def get_micro_tool_code(name: str):
+    """A micro tool's Python: its own function, then its category module (read-only)."""
+    try:
+        return micro_host.tool_code(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/micro/template")
+def get_micro_template():
+    """The generic micro agent definition (library/micro_agents/_template.yaml) new ones start from."""
+    from micro_agents import interface as micro_agents
+
+    return {"yaml": micro_agents.template_text(micro_host.LIBRARY)}
+
+
+@router.post("/micro/agents/validate")
+def validate_micro_agent(request: MicroAgentText):
+    """Problems, warnings and the filled prompt for YAML, without saving it."""
+    return micro_host.validate(request.yaml)
+
+
+@router.post("/micro/agents/test")
+def test_micro_agent(request: MicroAgentTest):
+    try:
+        return micro_host.test(request.work, request.task, request.micro_id, request.yaml, request.squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/agents/{micro_id}")
+def get_micro_agent(micro_id: str, squad_id: str | None = None):
+    try:
+        defn = micro_host.definitions(squad_id).get(micro_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if defn is None:
+        raise HTTPException(status_code=404, detail=f"Unknown micro agent: {micro_id}.")
+    return micro_host.detail(defn)
+
+
+@router.put("/micro/agents/{micro_id}")
+def save_micro_agent(micro_id: str, request: MicroAgentText):
+    try:
+        return micro_host.save(micro_id, request.yaml, request.squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/micro/agents/{micro_id}")
+def delete_micro_agent(micro_id: str, squad_id: str | None = None):
+    try:
+        deleted = micro_host.delete(micro_id, squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"No saved micro agent '{micro_id}' there.")
+    return {"deleted": True, "id": micro_id}
 
 
 @router.get("/runs/{trace_id}")

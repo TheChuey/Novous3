@@ -97,6 +97,8 @@ export function draftFromDetail(detail) {
     edges: (pipeline.edges || []).map(edge => [edge[0], edge[1]]),
     limits: { ...(pipeline.limits || {}) },
     layout: { ...(pipeline.layout || {}) },
+    // Micro agents in the diagram: { sub-agent id: [micro id, ...], lead id: [[id, id], ...] }.
+    micro: copyMicro(pipeline.micro),
     readOnly: Boolean(detail.dedicated_pipeline),
     convertible: !detail.has_definition && Boolean(squad.pattern) && squad.pattern !== 'lead' && !detail.dedicated_pipeline,
     hasDefinition: Boolean(detail.has_definition),
@@ -109,6 +111,61 @@ export function draftFromDetail(detail) {
   };
   autoLayout(draft);
   return draft;
+}
+
+function copyMicro(micro) {
+  return Object.fromEntries(Object.entries(micro || {}).filter(([, list]) => Array.isArray(list))
+    .map(([target, list]) => [target, list.map(entry => (Array.isArray(entry) ? [...entry] : entry))]));
+}
+
+// --- Micro agents attached in the diagram (micro_agents component) -------------------------------
+export const MICRO_PER_MEMBER = 4;
+export const MICRO_PAIRS_PER_LEAD = 3;
+
+/** Why a micro agent cannot be attached to a sub-agent ('' when it can). */
+export function microProblem(draft, target, microId) {
+  const member = draft.members.find(m => m.agent_id === target);
+  if (!member) return draft.lead?.agent_id === target ? 'The Lead takes micro agents in pairs.' : 'Select a sub-agent first.';
+  if (member.programmatic) return 'Novous steps take no micro agents.';
+  const list = draft.micro?.[target] || [];
+  if (list.includes(microId)) return 'It is already attached to this sub-agent.';
+  if (list.length >= MICRO_PER_MEMBER) return `A sub-agent can have at most ${MICRO_PER_MEMBER} micro agents.`;
+  return '';
+}
+
+/** Attach a micro agent to a sub-agent; it runs in parallel with the others on the sub-agent's turn. */
+export function attachMicro(draft, target, microId) {
+  const problem = microProblem(draft, target, microId);
+  if (problem) throw new Error(problem);
+  draft.micro ||= {};
+  draft.micro[target] = [...(draft.micro[target] || []), microId];
+}
+
+/** Give the Lead a micro pair: two micro agents that run in parallel, the Lead receiving both. */
+export function attachPair(draft, first, second) {
+  const lead = draft.lead?.agent_id;
+  if (!lead) throw new Error('The squad has no Lead.');
+  if (!first || !second) throw new Error('A micro pair needs two micro agents.');
+  const pairs = draft.micro?.[lead] || [];
+  if (pairs.length >= MICRO_PAIRS_PER_LEAD) throw new Error(`The Lead can have at most ${MICRO_PAIRS_PER_LEAD} micro pairs.`);
+  draft.micro ||= {};
+  draft.micro[lead] = [...pairs, [first, second]];
+}
+
+/** Remove the micro agent (or the Lead's pair) at ``index`` of ``target``. */
+export function detachMicro(draft, target, index) {
+  const list = draft.micro?.[target];
+  if (!list || index < 0 || index >= list.length) return;
+  list.splice(index, 1);
+  if (!list.length) delete draft.micro[target];
+}
+
+/** Every attachment as rows: { target, index, ids, pair } (for drawing and listing). */
+export function microRows(draft) {
+  const lead = draft.lead?.agent_id;
+  return Object.entries(draft.micro || {}).flatMap(([target, list]) => list.map((entry, index) => ({
+    target, index, pair: target === lead, ids: Array.isArray(entry) ? entry : [entry],
+  })));
 }
 
 /** What the builder keeps on the server as unsaved work: a plain copy of the draft. */
@@ -159,6 +216,7 @@ export function draftFromStored(detail, stored) {
     edges: Array.isArray(data.edges) ? data.edges.filter(Array.isArray).map(([from, to]) => [from, to]) : base.edges,
     limits: { ...(data.limits || base.limits) },
     layout: { ...base.layout, ...(data.layout || {}) },
+    micro: data.micro && typeof data.micro === 'object' ? copyMicro(data.micro) : base.micro,
     removed: Array.isArray(data.removed) ? data.removed.map(String) : [],
     leadSpot: data.leadSpot || null,
     convertible: base.convertible && data.convertible !== false,
@@ -239,9 +297,14 @@ export const NOVOUS_STEPS = {
     name: 'Save to file',
     role: 'Novous step: saves the previous step’s full result as a .txt file in squad_reports/, named from the user’s request and today’s date.',
   },
+  // The two below are standalone Python modules in novous_steps/ (their SUMMARY says the same).
+  'build-references': {
+    name: 'Build references',
+    role: 'Novous step: writes the REFERENCES list in code from the tools’ data (APA 7) and corrects the in-text citations to match it.',
+  },
   'check-citations': {
     name: 'Check citations',
-    role: 'Novous step: checks that every reference in the latest result carries a DOI or URL a tool returned in this run; on a failure the writer is sent back with the problems.',
+    role: 'Novous step: checks every reference’s DOI or URL against what the tools returned in this run, finds references listed twice and in-text citations with no reference; on a failure the writer is sent back with the problems.',
   },
 };
 
@@ -287,6 +350,7 @@ export function removeAgent(draft, agentId) {
     draft.members = draft.members.filter(member => member.agent_id !== agentId);
   }
   delete draft.layout[agentId];
+  if (draft.micro) delete draft.micro[agentId];
   return agent;
 }
 
@@ -307,6 +371,10 @@ export function renameAgent(draft, oldId, newId) {
   }
   agent.agent_id = newId;
   draft.edges = draft.edges.map(([from, to]) => [from === oldId ? newId : from, to === oldId ? newId : to]);
+  if (draft.micro?.[oldId]) {
+    draft.micro[newId] = draft.micro[oldId];
+    delete draft.micro[oldId];
+  }
   if (draft.layout[oldId]) {
     draft.layout[newId] = draft.layout[oldId];
     delete draft.layout[oldId];
@@ -646,6 +714,9 @@ export function savePayload(draft) {
       edges: draft.edges.map(([from, to]) => [from, to]),
       limits,
       layout,
+      micro: Object.fromEntries(Object.entries(copyMicro(draft.micro))
+        .filter(([target, list]) => list.length && (target === draft.lead?.agent_id
+          || draft.members.some(member => member.agent_id === target && !member.programmatic)))),
     },
   };
 }

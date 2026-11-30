@@ -1,0 +1,14 @@
+id: code-reviewer
+name: Code reviewer
+role: checker
+focus: >-
+  Check this code block for bugs that stop it doing what the task asks.
+tools: [check_python_syntax, check_imports, list_undefined_names]
+always_run: [check_python_syntax, check_imports, list_undefined_names]
+input: code
+max_items: 3
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "def average(xs): return sum(xs) / len(xs)"
+  Task: "Average a list that may be empty."
+  Answer: {"verdict": "fail", "reason": "an empty list divides by zero", "quotes": ["sum(xs) / len(xs)"]}

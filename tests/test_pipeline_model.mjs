@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  FINISH, START, addEdge, addLead, addMember, applyOrder, autoLayout, checkDraft, connectProblem, draftFromDetail,
+  FINISH, START, addEdge, attachMicro, attachPair, detachMicro, draftFromStored, microProblem, microRows, addLead, addMember, applyOrder, autoLayout, checkDraft, connectProblem, draftFromDetail,
   edgeShape, executionOrder, fillTemplate, insertIntoEdge, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeMember, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText, takeOut,
   toId, uniqueId,
@@ -333,7 +333,7 @@ test('Novous steps and the squad knowledge branch go into the draft and the save
   addNovousStep(draft, 'rag-retriever');
   assert.throws(() => addNovousStep(draft, 'questionnaire'), /already has the Ask the user step/);
   assert.throws(() => addNovousStep(draft, 'nope'), /Unknown Novous step/);
-  assert.deepEqual(Object.keys(NOVOUS_STEPS), ['questionnaire', 'rag-retriever', 'save-file', 'check-citations']);
+  assert.deepEqual(Object.keys(NOVOUS_STEPS), ['questionnaire', 'rag-retriever', 'save-file', 'build-references', 'check-citations']);
   const save = addNovousStep(draft, 'save-file');
   assert.deepEqual([save.name, save.programmatic, save.tools], ['Save to file', true, []]);
   assert.match(save.description, /saves the previous step’s full result as a \.txt file/);
@@ -370,4 +370,34 @@ test('tool-use settings load from the nodes and are saved for sub-agents once se
   // The Lead never sends them.
   draft.lead.requireToolCall = true;
   assert.ok(!('require_tool_call' in savePayload(draft).lead));
+});
+
+
+test('micro agents attach to sub-agents and in pairs to the Lead, follow renames and are saved', () => {
+  const draft = draftFromDetail(detail());
+  assert.deepEqual(draft.micro, {});
+  attachMicro(draft, 'writer', 'fact-checker');
+  attachMicro(draft, 'writer', 'tool-call-tester');
+  assert.equal(microProblem(draft, 'writer', 'fact-checker'), 'It is already attached to this sub-agent.');
+  assert.equal(microProblem(draft, 'research-lead', 'x'), 'The Lead takes micro agents in pairs.');
+  assert.throws(() => attachMicro(draft, 'nobody', 'x'), /Select a sub-agent first/);
+  attachPair(draft, 'fact-checker', 'editor');
+  assert.throws(() => attachPair(draft, 'a', ''), /needs two micro agents/);
+  assert.deepEqual(microRows(draft).map(row => [row.target, row.index, row.pair, row.ids.join('+')]), [
+    ['writer', 0, false, 'fact-checker'], ['writer', 1, false, 'tool-call-tester'],
+    ['research-lead', 0, true, 'fact-checker+editor']]);
+  renameAgent(draft, 'writer', 'author');
+  assert.deepEqual(draft.micro.author, ['fact-checker', 'tool-call-tester']);
+  assert.equal(draft.micro.writer, undefined);
+  detachMicro(draft, 'author', 0);
+  assert.deepEqual(savePayload(draft).pipeline.micro, {
+    author: ['tool-call-tester'], 'research-lead': [['fact-checker', 'editor']]});
+  const reloaded = draftFromDetail({ ...detail(), squad: { ...detail().squad, pipeline: {
+    ...detail().squad.pipeline, micro: { writer: ['editor'] } } } });
+  assert.deepEqual(reloaded.micro, { writer: ['editor'] });
+  assert.deepEqual(draftFromStored(detail(), { data: { micro: { writer: ['fact-checker'] } } }).micro, { writer: ['fact-checker'] });
+  removeAgent(draft, 'author');
+  assert.deepEqual(Object.keys(draft.micro), ['research-lead']);
+  for (let i = 0; i < 3; i += 1) if (i) attachPair(draft, 'a', 'b');
+  assert.throws(() => attachPair(draft, 'a', 'b'), /at most 3 micro pairs/);
 });

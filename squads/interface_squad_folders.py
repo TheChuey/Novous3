@@ -51,6 +51,12 @@ def api_delete_squad_draft(squad_id: str):
     return {"deleted": _invoke(squad_manager.delete_draft, squad_id)}
 
 
+@router.get("/api/novous-steps/{step_id}/code")
+def api_novous_step_code(step_id: str):
+    """The Python a Novous step runs (shown read-only in the Squad folders inspector)."""
+    return _invoke(squad_architect.step_code, step_id)
+
+
 @router.post("/api/squads/rename")
 def api_rename_squad(req: SquadRenameRequest):
     return _invoke(squad_manager.rename_squad, req.name, req.new_name)

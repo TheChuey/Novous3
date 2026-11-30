@@ -10,24 +10,37 @@ each concern; it never runs an LLM itself:
 - registered tools                 -> ``core_engine.tool_catalog``
 """
 
+import inspect
 import json
 import re
+import textwrap
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from novous_steps import interface as novous_steps
 from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
 from orchestration.logic_orchestration import (
-    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, squad_registry,
+    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, LeadPattern, SequentialPattern, squad_registry,
 )
 
 # Steps Novous runs itself (no agent file, no tools): programmatic steps and, in Lead squads,
 # the knowledge search.
 NOVOUS_STEP_IDS = frozenset(PROGRAMMATIC_SQUAD_STEPS) | frozenset(LEAD_NOVOUS_STEPS)
+
+
+def micro_ids(squad_id: str | None) -> list[str]:
+    """The micro agents a squad can attach: shared ones and the squad's own."""
+    from orchestration.logic_orchestration import micro_host
+
+    try:
+        return list(micro_host.definitions(squad_id or None))
+    except ValueError:
+        return list(micro_host.definitions(None))
 # How the builder shows them (the same words as squads/pipeline_model.js NOVOUS_STEPS).
 NOVOUS_STEP_INFO = {
     "questionnaire": ("Ask the user", "Novous step: asks the user the questions the Lead writes in its task "
@@ -36,10 +49,16 @@ NOVOUS_STEP_INFO = {
                                          "as the query and passes the matching passages on."),
     "save-file": ("Save to file", "Novous step: saves the previous step’s full result as a .txt file in "
                                   "squad_reports/, named from the user’s request and today’s date."),
-    "check-citations": ("Check citations", "Novous step: checks that every reference in the latest result carries "
-                                           "a DOI or URL a tool returned in this run; on a failure the writer is "
-                                           "sent back with the problems."),
+    # The standalone steps (novous_steps/) describe themselves.
+    **{step_id: (module.NAME, module.SUMMARY) for step_id, module in novous_steps.STEPS.items()},
 }
+# The Python behind the Novous steps that are still part of LeadPattern, for "View Python code".
+BUILT_IN_STEP_CODE = {
+    "questionnaire": ("_ask_user", "parse_questions", "questionnaire_window"),
+    "rag-retriever": ("_search_knowledge", "passages_text"),
+    "save-file": ("_save_file", "last_work", "report_file_name", "plain_text"),
+}
+REPO_ROOT = Path(__file__).resolve().parent.parent
 from squads.logic_squad_folders import (
     DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
 )
@@ -390,11 +409,38 @@ class SquadArchitect:
             "registered": registered is not None,
             "builtin": squad_id in squad_manager.builtin_ids(),
             "dedicated_pipeline": squad_id == CODE_SQUAD_ID,
-            "pipeline_errors": validate_pipeline(pipeline, lead, members) if (lead or members) else [],
+            "pipeline_errors": validate_pipeline(pipeline, lead, members, micro_ids(squad_id), NOVOUS_STEP_IDS)
+            if (lead or members) else [],
             "nodes": nodes,
             "version": squad_manager.definition_version(squad_id),
             "draft": squad_manager.read_draft(squad_id),
         }
+
+    def step_code(self, step_id: str) -> dict[str, Any]:
+        """The Python a Novous step runs, for the builder's "View Python code": a standalone step's
+        module and the package modules it uses, or the LeadPattern methods of a built-in one."""
+        step_id = str(step_id or "").strip()
+        name = NOVOUS_STEP_INFO.get(step_id, (step_id, ""))[0]
+        module = novous_steps.get(step_id)
+        if module is not None:
+            files = [{"path": path.relative_to(REPO_ROOT).as_posix(), "code": path.read_text(encoding="utf-8")}
+                     for path in novous_steps.source_files(step_id)]
+            return {"id": step_id, "name": name, "standalone": True, "files": files,
+                    "note": "Standalone module: standard library only, no Novous imports, so it can be copied "
+                            "out with the squad. Novous calls run() with the run's data."}
+        if step_id in BUILT_IN_STEP_CODE or step_id in PROGRAMMATIC_SQUAD_STEPS:
+            owner, names = (LeadPattern, BUILT_IN_STEP_CODE[step_id]) if step_id in BUILT_IN_STEP_CODE \
+                else (SequentialPattern, (PROGRAMMATIC_SQUAD_STEPS[step_id],))
+            parts = []
+            for method in names:
+                lines, start = inspect.getsourcelines(getattr(owner, method))
+                parts.append(f"# {owner.__name__}.{method} (line {start})\n{textwrap.dedent(''.join(lines)).rstrip()}")
+            path = Path(inspect.getsourcefile(owner)).resolve().relative_to(REPO_ROOT).as_posix()
+            return {"id": step_id, "name": name, "standalone": False,
+                    "files": [{"path": path, "code": "\n\n\n".join(parts) + "\n"}],
+                    "note": f"Built into Novous ({owner.__name__} in {path}); it uses Novous services, so it is "
+                            "not a standalone module yet."}
+        raise FileNotFoundError(f"No Python code is registered for the step '{step_id}'.")
 
     def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
         if agent_id in NOVOUS_STEP_IDS:
@@ -619,7 +665,8 @@ class SquadArchitect:
         member_ids = [member.agent_id for member in draft.members]
         raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
         pipeline = normalize_pipeline(raw)
-        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids))
+        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids, micro_ids(folder.name),
+                                        NOVOUS_STEP_IDS))
         if errors:
             raise ValueError("; ".join(dict.fromkeys(errors)))
         return plan, pipeline

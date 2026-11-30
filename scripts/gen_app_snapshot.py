@@ -27,6 +27,8 @@ with module-level singletons).
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
 - orchestration/: squad execution (ordered and Lead-driven: the LeadPattern decision cycle with schema-enforced JSON decisions, a per-squad pipeline graph, limits and timeouts), deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
 - squads/: squad definitions, squad folders (library/squads/<id>/squad.json is the definition) and the Squad folders builder's one-call save, trash and drafts
+- novous_steps/: standard-library-only checks on what models produce (tool specs read from docstrings, input/output/claims checks, the micro agent <-> Python bridge with one error policy) and the built-in pipeline steps (Check citations, Build references); Novous imports novous_steps.interface only
+- micro_agents/: micro agents - one-job LLM helpers defined in YAML (library/micro_agents/), attached to sub-agents (in parallel) and to the Lead (in pairs), every answer checked in Python - and the categorised micro tools (micro_agents/micro_tools/); Novous imports micro_agents.interface only
 - library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon

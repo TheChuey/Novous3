@@ -44,6 +44,9 @@ FORCED_RETRIEVAL_AGENTS = frozenset({"rag-presenter", "knowledge"})
 
 # The agent whose tool call is running, so shared tools can record who wrote what.
 _CURRENT_AGENT_ID: ContextVar[str] = ContextVar("current_agent_id", default="")
+# Called after every successful tool call with (trace_id, agent_id, tool, args, result_text), so a
+# squad run can keep live evidence of what each tool really returned (orchestration registers one).
+TOOL_RESULT_HOOKS: list[Callable[[str, str, str, Any, str], None]] = []
 # The chat session whose turn is running; chat scratchpad tools read and write under it.
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("current_session_id", default="")
 MODEL_INFERENCE_LOCK = threading.RLock()
@@ -1390,6 +1393,11 @@ class Agent:
         if getattr(tool_func, "display_output", False) and isinstance(result, str):
             event["display"] = result
         self.tool_events.append(event)
+        for hook in TOOL_RESULT_HOOKS:
+            try:
+                hook(trace_id, agent_id or self.profile.id, tool_name, args, result_text)
+            except Exception:  # evidence keeping must never break a tool call
+                pass
         if trace_context:
             log_tool_end("success", elapsed())
             if name in SCRATCHPAD_TOOLS:

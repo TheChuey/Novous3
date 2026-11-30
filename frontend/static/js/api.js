@@ -643,6 +643,52 @@ export const Api = {
   async deleteSquadDraft(squadId) {
     return send('DELETE', `/api/squads/${encodeURIComponent(squadId)}/draft`);
   },
+  // The Python a Novous step runs: { id, name, standalone, note, files: [{ path, code }] }.
+  async getNovousStepCode(stepId) {
+    return get(`/api/novous-steps/${encodeURIComponent(stepId)}/code`);
+  },
+  // One micro agent tool check: { task, tools, model? } -> { status, problems, answer, quotes, call, trace, ... }.
+  async runMicroToolCheck(body) {
+    return send('POST', '/api/orchestration/micro/tool-check', body);
+  },
+  // A tool's real docstring and signature next to what Python reads from them.
+  async getMicroToolSpec(tool) {
+    return get(`/api/orchestration/micro/tool-spec/${encodeURIComponent(tool)}`);
+  },
+  // Saved test conditions of a tool: { tool, cases: [{ name, task, tools, expect }] }.
+  async getMicroTests(tool) {
+    return get(`/api/orchestration/micro/tests/${encodeURIComponent(tool)}`);
+  },
+  async saveMicroTests(tool, cases) {
+    return send('PUT', `/api/orchestration/micro/tests/${encodeURIComponent(tool)}`, { cases });
+  },
+  // --- Micro agents (micro_agents component): YAML definitions ---
+  async listMicroAgents(squadId = '') {
+    return get(`/api/orchestration/micro/agents${squadId ? `?squad_id=${encodeURIComponent(squadId)}` : ''}`);
+  },
+  async getMicroAgent(microId, squadId = '') {
+    return get(`/api/orchestration/micro/agents/${encodeURIComponent(microId)}${squadId ? `?squad_id=${encodeURIComponent(squadId)}` : ''}`);
+  },
+  // The Inventory's Micro agents section: { micro_agents: [...with tools and used_in], micro_tools: [...] }.
+  async getMicroInventory() {
+    return get('/api/orchestration/micro/inventory');
+  },
+  // A micro tool's Python for "View Python code": { name, category, note, files: [{ path, code }] }.
+  async getMicroToolCode(name) {
+    return get(`/api/orchestration/micro/tools/${encodeURIComponent(name)}/code`);
+  },
+  async getMicroTemplate() {
+    return get('/api/orchestration/micro/template');
+  },
+  async validateMicroAgent(yaml) {
+    return send('POST', '/api/orchestration/micro/agents/validate', { yaml });
+  },
+  async saveMicroAgent(microId, yaml, squadId = null) {
+    return send('PUT', `/api/orchestration/micro/agents/${encodeURIComponent(microId)}`, { yaml, squad_id: squadId });
+  },
+  async testMicroAgent(body) {
+    return send('POST', '/api/orchestration/micro/agents/test', body);
+  },
 
   // --- Testing & Prompt Builder ---
 

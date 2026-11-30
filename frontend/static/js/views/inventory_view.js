@@ -4,12 +4,17 @@
  * and sub-agents (*.yaml) of the library/ folder and its subfolders in one searchable page, plus management of the
  * library sources: extra folders/files (listed in library_paths.json / subagent_paths.json)
  * whose .md files load as agents and .yaml files as sub-agents.
+ * The Micro agents section lists the micro agents (micro_agents component) with their tools and where
+ * they are attached, and the micro tools only micro agents get.
  * Rendered both as the "Inventory" tab and by the standalone /inventory page.
  */
 import { Api } from '../api.js';
 import { esc, navigate, openInEditor } from '../shell.js';
 import { openToolDialog } from '../tool_dialog.js';
 import { groupTools, toolCategory } from '../tool_categories.js';
+import { microColor } from '../micro/micro_colors.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
+import { openMicroToolCode } from '../micro/code_view.js';
 import {
   addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceLabel, sourceSummary,
 } from '../library_sources.js';
@@ -23,6 +28,7 @@ const SECTIONS = [
   ['toollib', 'Tool library'],
   ['library', 'Agents'],
   ['subagent', 'Sub-agents'],
+  ['micro', 'Micro agents'],
   ['sources', 'Sources'],
 ];
 
@@ -66,10 +72,11 @@ export function renderInventoryView(container, payload = null) {
   }
 
   async function load() {
-    const [catalog, library, sources] = await Promise.all([
+    const [catalog, library, sources, micro] = await Promise.all([
       Api.getTools(),
       Api.getToolLibrary(),
       loadLibrarySources(),
+      Api.getMicroInventory().catch(error => ({ micro_agents: [], micro_tools: [], error: error.message })),
     ]);
     data = {
       tools: catalog.tools || [],
@@ -80,6 +87,7 @@ export function renderInventoryView(container, payload = null) {
       sources: sources.sources,
       sourceErrors: sources.errors,
       configs: sources.configs,
+      micro,
     };
     render();
   }
@@ -132,6 +140,7 @@ export function renderInventoryView(container, payload = null) {
       toollib: data.libraryTools.size,
       library: data.library.count,
       subagent: data.subagent.count,
+      micro: data.micro.micro_agents.length,
       sources: data.sources.filter(source => !source.builtin).length,
     };
     stats.innerHTML = [
@@ -139,6 +148,7 @@ export function renderInventoryView(container, payload = null) {
       [data.tools.filter(tool => data.libraryTools.has(tool.name)).length, 'in tool library'],
       [data.library.count, 'agents'],
       [data.subagent.count, 'sub-agents'],
+      [data.micro.micro_agents.length, 'micro agents'],
       [counts.sources, 'extra paths'],
       [newCount, 'new since last sync'],
     ].map(([value, label]) => `<div class="inv-stat"><strong>${value}</strong><span>${label}</span></div>`).join('');
@@ -149,6 +159,7 @@ export function renderInventoryView(container, payload = null) {
     if (view.section === 'tools') body.innerHTML = renderTools();
     else if (view.section === 'toollib') body.innerHTML = renderToolLibrary();
     else if (view.section === 'sources') body.innerHTML = renderSources();
+    else if (view.section === 'micro') body.innerHTML = renderMicro();
     else body.innerHTML = renderDefinitions(view.section);
   }
 
@@ -170,6 +181,7 @@ export function renderInventoryView(container, payload = null) {
         ${items.map(tool => {
           const description = Array.isArray(tool.description) ? tool.description.join(' ') : tool.description || '';
           const usedBy = users.get(tool.name) || [];
+          const microUsers = data.micro.micro_agents.filter(agent => agent.tools.includes(tool.name));
           const registered = data.libraryTools.get(tool.name);
           const custom = Boolean(registered?.custom || tool.custom);
           return `
@@ -189,6 +201,8 @@ export function renderInventoryView(container, payload = null) {
               </div>
               <div class="sq-tool-users">
                 <span class="small text-muted">${usedBy.length ? `Used by ${esc(usedBy.map(entry => entry.name).join(', '))}` : 'Not used by any agent'}</span>
+                ${microUsers.length ? `<span class="small inv-micro-users">Micro agents: ${microUsers.map(agent =>
+                  `<span class="inv-micro-dot" style="background:${microColor(agent.id)}"></span>${esc(agent.name)}`).join(', ')}</span>` : ''}
                 <span class="sq-tool-add">
                   <select class="form-select" aria-label="Agent to attach ${esc(tool.name)} to">
                     <option value="">Attach to…</option>${attachableAgents(usedBy.map(entry => entry.id))}
@@ -213,6 +227,98 @@ export function renderInventoryView(container, payload = null) {
           Build new tools in <a href="${standalone ? '/?tab=tools' : '#'}" ${standalone ? '' : 'data-act="go-tools"'}>Tools</a>.</p>
         ${warnings}
         <div class="sq-tool-catalog">${groups || '<p class="text-muted small">No tools match.</p>'}</div>
+      </section>`;
+  }
+
+  /** Micro agents: the micro tools grouped by category (with their Python code), and every micro agent. */
+  function renderMicro() {
+    const micro = data.micro;
+    const toolNames = new Set(micro.micro_tools.map(tool => tool.name));
+    const nameOf = id => micro.micro_agents.find(agent => agent.id === id)?.name || id;
+    const tools = micro.micro_tools.filter(tool => matches(tool.name, tool.category, tool.summary, tool.docstring,
+      tool.used_by.map(nameOf)));
+    const agents = micro.micro_agents.filter(agent => matches(agent.id, agent.name, agent.role, agent.focus, agent.tools,
+      agent.used_in.map(use => `${use.squad_name} ${use.target}`)));
+    const shape = returns => (returns ? `<ul class="inv-shape">${Object.entries(returns).map(([key, field]) =>
+      `<li><code>${esc(key)}</code>${field.is_list ? ' list' : ''}${field.optional ? ' <span class="text-muted">optional</span>' : ''}${field.items
+        ? `<ul>${Object.entries(field.items).map(([k, f]) => `<li><code>${esc(k)}</code>${f.optional ? ' <span class="text-muted">optional</span>' : ''}</li>`).join('')}</ul>` : ''}</li>`).join('')}</ul>`
+      : '<p class="small text-muted">No documented return shape.</p>');
+    const toolRow = tool => `
+      <div class="sq-tool-item inv-micro-tool" data-micro-tool="${esc(tool.name)}">
+        <div>
+          <strong>${esc(tool.name)}</strong> <span class="badge badge-accent">micro tool</span>
+          ${tool.can_auto_run ? '<span class="badge" title="Python can fill its arguments, so a micro agent can list it in always_run">auto</span>'
+            : '<span class="badge" title="Needs arguments only the micro agent can give: it is the model\'s pick">model picks</span>'}
+          <p class="text-muted small">${esc(tool.summary)}</p>
+          <code class="small">${esc(tool.signature)}</code>
+          <div class="toolbar-row inv-tool-actions">
+            <button type="button" class="btn btn-sm" data-act="micro-code" data-tool-name="${esc(tool.name)}">View Python code</button>
+          </div>
+          <details class="inv-micro-doc"><summary class="small">Docstring and what Python reads from it</summary>
+            <div class="inv-micro-doc-cols">
+              <pre>${esc(tool.docstring)}</pre>
+              <div>
+                <table class="inv-micro-params"><tr><th>Argument</th><th></th><th>Allowed values</th></tr>
+                  ${Object.entries(tool.params).map(([name, info]) => `<tr><td><code>${esc(name)}</code></td>
+                    <td>${info.required ? 'required' : 'optional'}</td><td>${info.choices.length ? esc(info.choices.join(', ')) : '<span class="text-muted">any</span>'}</td></tr>`).join('')
+                    || '<tr><td colspan="3" class="text-muted">no arguments (Novous gives it the run\'s evidence)</td></tr>'}</table>
+                <span class="small text-muted">Output it must return</span>${shape(tool.returns)}
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="sq-tool-users"><span class="small text-muted">${tool.used_by.length
+          ? `Used by ${tool.used_by.map(id => `<span class="inv-micro-dot" style="background:${microColor(id)}"></span>${esc(nameOf(id))}${
+            tool.always_run_by.includes(id) ? ' <em>(runs every time)</em>' : ''}`).join(', ')}`
+          : 'Not used by any micro agent'}</span></div>
+      </div>`;
+    const categories = (micro.categories || [...new Set(tools.map(tool => tool.category))]).map(category => {
+      const items = tools.filter(tool => tool.category === category);
+      return items.length ? `<section class="sq-tool-category" aria-label="${esc(category)}">
+          <h4>${esc(category)} <span class="text-muted small">(${items.length})</span></h4>${items.map(toolRow).join('')}</section>` : '';
+    }).join('');
+    const agentRows = agents.map(agent => `
+      <div class="sq-tool-item inv-micro-agent" style="--micro:${microColor(agent.id)}">
+        <div>
+          <span class="inv-micro-dot" style="background:${microColor(agent.id)}"></span><strong>${esc(agent.name)}</strong>
+          <code class="small">${esc(agent.id)}</code> <span class="badge">${esc(agent.role)}</span>
+          <span class="badge${agent.scope === 'library' ? '' : ' badge-accent'}">${agent.scope === 'library' ? 'shared library' : 'one squad'}</span>
+          <p class="small">${esc(agent.focus)}</p>
+          <p class="small text-muted">Input: ${esc(agent.input)} (up to ${agent.max_items}) · Model: ${esc(agent.model)} ·
+            Policy: ${agent.policy.attempts} attempts, then ${esc(agent.policy.on_exhausted)}</p>
+          <div class="inv-micro-tools">${agent.tools.length ? agent.tools.map(tool => {
+            const always = (agent.always_run || []).includes(tool);
+            const label = `${esc(tool)}${always ? ' · runs every time' : ''}`;
+            return toolNames.has(tool)
+              ? `<button type="button" class="badge badge-accent inv-micro-toolbtn" data-act="micro-code" data-tool-name="${esc(tool)}"
+                  title="A micro tool${always ? ' Python runs on every item' : ' the model may pick'} · click for its Python code">${label}</button>`
+              : `<span class="badge" title="A tool from the catalog; the model may pick it">${label}</span>`;
+          }).join(' ') : '<span class="small text-muted">No tools: it decides from the item alone.</span>'}</div>
+          <div class="toolbar-row inv-tool-actions">
+            <button type="button" class="btn btn-sm" data-act="micro-edit" data-micro-id="${esc(agent.id)}">View / edit YAML</button>
+            <button type="button" class="btn btn-sm" data-act="micro-test" data-micro-id="${esc(agent.id)}">Test…</button>
+          </div>
+        </div>
+        <div class="sq-tool-users"><span class="small text-muted">${agent.used_in.length
+          ? `Attached in ${agent.used_in.map(use => `${esc(use.squad_name)} › ${esc(use.target)}${use.pair ? ' (Lead pair)' : ''}`).join('; ')}`
+          : 'Not attached to any squad'}</span></div>
+      </div>`).join('');
+    return `
+      ${micro.error ? `<div class="sq-msg sq-msg-warn">Micro agents could not be loaded: ${esc(micro.error)}</div>` : ''}
+      <section class="card">
+        <div class="card-head"><h3>Micro tools <span class="text-muted small">(${tools.length})</span></h3></div>
+        <p class="text-muted small">Self-contained Python checks over what a squad run's tools really returned, offered to micro agents only
+          (<code>micro_agents/micro_tools/</code>, one module per category). Each is shaped like any Novous tool: a docstring with its
+          arguments and "Returns JSON" shape, so every call and output is checked. Tools marked <strong>auto</strong> can run on every
+          item by themselves (a micro agent's <code>always_run</code>); the others are the model's pick.</p>
+        <div class="sq-tool-catalog">${categories || '<p class="text-muted small">No micro tools match.</p>'}</div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Micro agents <span class="text-muted small">(${agents.length})</span></h3>
+          <button type="button" class="btn btn-sm" data-act="micro-new">New micro agent…</button></div>
+        <p class="text-muted small">One job each, with up to 5 tools of their own; Python checks every answer. Attach them to a sub-agent
+          (or in pairs to the Lead) in Squad folders. Definitions are YAML files in <code>library/micro_agents/</code>.</p>
+        <div class="sq-tool-catalog">${agentRows || '<p class="text-muted small">No micro agents match.</p>'}</div>
       </section>`;
   }
 
@@ -441,6 +547,12 @@ export function renderInventoryView(container, payload = null) {
     const button = event.target.closest('button[data-act]');
     if (!button || !data) return;
     const act = button.dataset.act;
+    if (act === 'micro-code') { openMicroToolCode(container, button.dataset.toolName); return; }
+    if (act === 'micro-edit' || act === 'micro-test' || act === 'micro-new') {
+      openMicroMaker(container, { microId: button.dataset.microId || '', onSaved: () => load().catch(() => {}) });
+      if (act === 'micro-test') setTimeout(() => container.querySelector('.mm-dialog [data-tab="test"]')?.click(), 400);
+      return;
+    }
     if (act.endsWith('-tool')) {
       await toolAction(act, button);
     } else if (act === 'edit') {

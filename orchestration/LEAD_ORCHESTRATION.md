@@ -1004,10 +1004,76 @@ field of `RUN_STARTED` also accepts `lead`.
     folder (`LeadPattern.report_file_name`), never over an existing file (`-2`, `-3`), and reads it back.
     It fails when the step before it did not finish. It saves the last agent result (`LeadPattern.last_work`),
     past a passed citation check, and removes Markdown heading marks when "plain text" was asked for.
-  - `check-citations` (Check citations) Novous step: `LeadPattern.citation_problems` checks every REFERENCES
-    entry's DOI or URL against the run's raw tool results (`record_tool_evidence` in `run_agent_turn`,
-    read with `tool_evidence`). A failed check still moves the position, so a pipeline edge back to the
-    writer opens a loop; `member_sections` shows the writer the problems.
+  - `check-citations` (Check citations) Novous step, in `novous_steps/check_citations.py`. It checks every
+    REFERENCES entry's DOI or URL against the run's raw tool results. It also finds entries listed twice and
+    in-text citations with no entry. A failed check still moves the position, so a pipeline edge back to
+    the writer opens a loop; `member_sections` shows the writer the problems.
+- **Standalone Novous steps (`novous_steps/`):**
+  - Code that keeps models in check lives in its own package. It imports only the standard library, never
+    Novous, so it can later be copied out with the squads as a standalone system.
+    `tests/test_novous_steps.py` enforces this.
+  - The contract is in `novous_steps/contract.py`:
+    - each step module has `STEP_ID`, `NAME`, `ROLE` (what the Lead reads), `SUMMARY` (what the builder
+      shows) and `KIND`;
+    - `run(StepInput) -> StepOutput`;
+    - optionally `brief(tool_results)`, which is added to the task of the agent whose pipeline edge leads
+      to the step.
+  - `KIND` is either `check` or `rewrite`. A `check` step is looked past by later steps (`WORK_CHECK_STEPS`).
+    A `rewrite` step returns a new version of the work: it becomes that task's output, which later steps act
+    on and Save to file saves.
+  - The host is `LeadPattern._run_novous_step`. It builds the `StepInput` with `step_input`: the Lead's
+    task, the request, the last work and every tool result of the run.
+  - Tool results are recorded with the tool's name (`record_tool_evidence`, `tool_results`). Squad notepad
+    reads are not evidence, because models wrote them.
+  - `build-references` (Build references) is a `rewrite` step:
+    - Its `brief` gives the writer every source from `factual_lookup` and `scrape_urls`, each with the exact
+      in-text citation to use.
+    - It matches the writer's citations to those sources, corrects their form and writes the REFERENCES list
+      in APA 7 from the tool data (`novous_steps/citations.py`).
+    - The literature-review pipeline is writer → build-references → check-citations → save-file, with edges
+      from both steps back to the writer.
+  - **View Python code** in the builder's inspector shows a step's code (`GET /api/novous-steps/{id}/code`,
+    `SquadArchitect.step_code`). For a standalone step, that is its module and the package modules it uses.
+    For a built-in step, it is the `LeadPattern` methods.
 - **Builder:** readiness checks (`squads/readiness_model.js`) in the checks list and the Squad Starter
   Setup; tool-aware Build rules; the Lead's Build gets the pipeline order.
 - See [../app_documentation/AGENT_TOOLS_GUIDE.md](../app_documentation/AGENT_TOOLS_GUIDE.md).
+
+## Micro agents (micro_agents component)
+
+Micro agents are small LLM helpers with one job each. They are attached to a squad in the diagram and stored in `squad.json` under `pipeline.micro`:
+- `{sub-agent: [micro id, ...]}`, up to 4 per sub-agent;
+- `{lead: [[id, id], ...]}`, up to 3 pairs.
+
+`validate_pipeline` checks both. Definitions are YAML files in `library/micro_agents/` or `library/squads/<id>/micro/`. The details are in `micro_agents/README.md`.
+
+**After a sub-agent's turn:** `LeadPattern._run_micro_agents` runs the sub-agent's micro agents in parallel. They see its result and *that turn's* tool results, which is the slice of `TOOL_EVIDENCE` recorded during the turn.
+- **A checker fails:** the task fails with the exact reasons (`task["micro_problems"]`). If the Lead delegates to the same sub-agent again, `member_sections` shows the reasons under "Problems your micro agents found in your last result".
+- **An editor's edit passes:** the edit becomes the work, through `state.work_texts`.
+- **`unclear` or `error`:** adds a "Micro agent notes" line to the result.
+
+**The Lead's pairs:** after every sub-agent result, each pair runs in parallel on it. Python compares the two answers, and the summary ("they AGREE" or "they DISAGREE", with both answers) is added to the Lead's notes. Pairs are not pipeline nodes, so delegation is unchanged.
+
+**Logging:** every result is posted to the squad notepad as kind `check`.
+
+**Limits:** local model calls still take turns behind `MODEL_INFERENCE_LOCK`, and each result records its time.
+
+### Connecting a sub-agent and its micro agents
+
+- **The prompt section:** the builder keeps a "## Micro Agents" section in each sub-agent's prompt, placed before "## Available Tools", with `applyMicroSection` / `microSectionText` in `squad_starter_model.js`. The section lists:
+  - who checks the result, and what each micro agent checks;
+  - how to pass;
+  - that the sub-agent may ask one to check a draft first.
+
+  The builder also adds the `ask_micro_agent` tool exactly when the sub-agent has micro agents.
+- **`ask_micro_agent(micro_id, draft)`** is a built-in tool, provider `micro_agents`.
+  - It runs one attached micro agent on a draft, mid-turn, and returns `{micro_id, status, findings}`.
+  - The rules come from `ACTIVE_MICRO[trace_id]`, which `LeadPattern.execute` fills and clears: attached micro agents only, and at most 2 calls per task.
+  - It posts a `check` entry. It never fails the task; the check after the turn still runs.
+- **Live evidence:** `Agent.act` calls `TOOL_RESULT_HOOKS` after every successful tool call, so each result is kept in `TOOL_EVIDENCE` as it happens, with its arguments and agent (`ToolResult.args` / `.agent`).
+  - Results of `ask_micro_agent` are not evidence.
+  - The tool messages at the end of a turn are kept only when nothing was recorded live.
+- **Micro tools** (`micro_agents/tools.py`) are given only to micro agents, through `MicroAgentsHost.for_run(trace_id, agent, turn)`:
+  - `search_evidence` finds a phrase in this turn's or this run's tool results;
+  - `verify_quotes` checks that quotes appear in the run's tool results;
+  - `audit_tool_calls` lists the sub-agent's tool calls with their arguments, and the docstring input and output checks on each.

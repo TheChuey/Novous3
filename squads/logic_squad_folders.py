@@ -28,6 +28,9 @@ DRAFT_MAX_BYTES = 2_000_000
 
 # Ranges for per-node settings and run limits a pipeline may override.
 NODE_LIMITS = {"max_calls": (1, 20), "timeout_s": (10, 3600)}
+# Micro agents attached in the diagram (pipeline.micro): up to this many per sub-agent, run in
+# parallel on its turn, and up to this many pairs for the Lead.
+MICRO_PER_MEMBER, MICRO_PAIRS_PER_LEAD = 4, 3
 PIPELINE_LIMITS = {
     "max_cycles": (1, 50),
     "max_invalid_retries": (0, 5),
@@ -65,12 +68,18 @@ def normalize_pipeline(raw: dict[str, Any] | None) -> dict[str, Any]:
     edges = [list(edge) if isinstance(edge, (list, tuple)) else edge for edge in raw.get("edges") or []]
     limits = raw.get("limits") or {}
     layout = raw.get("layout") or {}
-    return {
+    shaped = {
         "nodes": nodes,
         "edges": edges,
         "limits": dict(limits) if isinstance(limits, dict) else limits,
         "layout": dict(layout) if isinstance(layout, dict) else layout,
     }
+    micro = raw.get("micro")
+    if micro:  # micro agents attached to sub-agents (lists of ids) and to the Lead (pairs)
+        shaped["micro"] = ({key: [list(entry) if isinstance(entry, (list, tuple)) else entry for entry in value]
+                            if isinstance(value, list) else value for key, value in micro.items()}
+                           if isinstance(micro, dict) else micro)
+    return shaped
 
 
 def _reachable(pairs: list[tuple[str, str]]) -> set[str]:
@@ -88,7 +97,53 @@ def _is_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str]) -> list[str]:
+def validate_micro(micro: Any, lead: str, members: list[str], micro_ids: Any = None,
+                   step_ids: Any = ()) -> list[str]:
+    """Rules for pipeline.micro: {sub-agent: [micro id, ...]} and {lead: [[id, id], ...]} (pairs).
+    ``micro_ids``: the known definitions (None skips that check); ``step_ids``: Novous steps, which
+    take no micro agents."""
+    if micro in (None, {}):
+        return []
+    if not isinstance(micro, dict):
+        return ["Micro agents must map a sub-agent or the Lead to a list."]
+    errors: list[str] = []
+    known = set(micro_ids) if micro_ids is not None else None
+    for target, entries in micro.items():
+        if not isinstance(entries, list):
+            errors.append(f"Micro agents of '{target}' must be a list.")
+            continue
+        if target == lead and lead:
+            if len(entries) > MICRO_PAIRS_PER_LEAD:
+                errors.append(f"The Lead can have at most {MICRO_PAIRS_PER_LEAD} micro pairs.")
+            ids = []
+            for entry in entries:
+                if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(x, str) and x for x in entry)):
+                    errors.append("Each of the Lead's micro agents is a pair: exactly two micro agent ids.")
+                    continue
+                ids.extend(entry)
+        elif target in members:
+            if target in step_ids:
+                errors.append(f"'{target}' is a Novous step and takes no micro agents.")
+                continue
+            if len(entries) > MICRO_PER_MEMBER:
+                errors.append(f"'{target}' can have at most {MICRO_PER_MEMBER} micro agents.")
+            if not all(isinstance(x, str) and x for x in entries):
+                errors.append(f"Micro agents of '{target}' must be micro agent ids.")
+                continue
+            if len(set(entries)) != len(entries):
+                errors.append(f"'{target}' has the same micro agent twice.")
+            ids = list(entries)
+        else:
+            errors.append(f"Micro agents are attached to '{target}', which is not the Lead or a sub-agent of this squad.")
+            continue
+        unknown = sorted({x for x in ids if known is not None and x not in known})
+        if unknown:
+            errors.append(f"Unknown micro agent{'s' if len(unknown) != 1 else ''} on '{target}': {', '.join(unknown)}.")
+    return errors
+
+
+def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str], micro_ids: Any = None,
+                      step_ids: Any = ()) -> list[str]:
     """Every rule a pipeline breaks, as user-facing messages (empty when it is valid)."""
     nodes, edges = pipeline.get("nodes"), pipeline.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
@@ -160,6 +215,7 @@ def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str]) -
         for point in layout.values()
     ):
         errors.append("Pipeline layout must map node ids to {x, y} positions.")
+    errors.extend(validate_micro(pipeline.get("micro"), lead, members, micro_ids, step_ids))
     return list(dict.fromkeys(errors))
 
 

@@ -8,6 +8,7 @@ import {
   readSection, renameTitle, repeatedLines, rosterOrder, sectionContext, sectionPrompt, sectionResponse, squadDesignMarkdown,
   tidyPrompt, toolsSectionText, unfilledVariables, writeSection,
 } from '../frontend/static/js/squad_starter/squad_starter_model.js';
+import { applyMicroSection, microSectionOf, microSectionText } from '../frontend/static/js/squad_starter/squad_starter_model.js';
 
 const stripFrontmatter = text => text.replace(/^---\n[\s\S]*?\n---\n+/, '');
 const LEAD_TEMPLATE = stripFrontmatter(readFileSync(new URL('../squad_developement/lead_prompt.md', import.meta.url), 'utf8')
@@ -370,4 +371,22 @@ test('the Lead\'s requests follow the pipeline and know it only delegates or fin
   const saving = sectionPrompt(d.lead.prompt, step, { kind: 'lead', squad: { name: 'Research' }, agent: { name: 'L', tools: [] }, saveStep: true });
   assert.match(saving, /delegates to the Save to file step right after the agent that wrote it/);
   assert.ok(!/Save to file step/.test(plain));
+});
+
+
+test('the "## Micro Agents" section is written before the tools, refreshed in place and removed', () => {
+  const prompt = '# Writer\n\n## Role\nWrite.\n\n## Available Tools\n\n### factual_lookup\nLook.\n';
+  const defs = { 'fact-checker': { name: 'Fact checker', role: 'checker', focus: 'Check claims.' } };
+  const one = applyMicroSection(prompt, microSectionText(['fact-checker'], defs));
+  assert.ok(one.indexOf('## Micro Agents') < one.indexOf('## Available Tools'));
+  assert.ok(microSectionOf(one).includes('- **Fact checker** (`fact-checker`, checker): Check claims.'));
+  assert.ok(microSectionOf(one).includes('call ask_micro_agent with a micro_id above and your draft'));
+  const two = applyMicroSection(one, microSectionText(['fact-checker', 'editor'], defs));
+  assert.equal(two.match(/## Micro Agents/g).length, 1);
+  assert.ok(two.includes('- **editor** (`editor`).'));
+  assert.ok(two.includes('### factual_lookup\nLook.'), 'the tools section is left alone');
+  assert.equal(applyMicroSection(two, ''), prompt, 'no micro agents: the section goes, the prompt is as before');
+  assert.equal(microSectionText([['a', 'b']], defs), '', 'Lead pairs are not a sub-agent section');
+  const crlf = applyMicroSection(prompt.replace(/\n/g, '\r\n'), microSectionText(['x']));
+  assert.ok(!/[^\r]\n/.test(crlf), 'Windows line endings are kept');
 });

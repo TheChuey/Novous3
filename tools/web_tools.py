@@ -373,15 +373,20 @@ def _strip_tags(html: str) -> str:
     return " ".join(text.split())
 
 
-def _page_text(html: str, url: str) -> tuple[str, str]:
-    """(title, main text) of a page."""
-    title, text = "", ""
+def _page_text(html: str, url: str) -> tuple[str, str, dict]:
+    """(title, main text, metadata) of a page; metadata holds the author, date and site name the
+    page declares, when it does (citations are built from them)."""
+    title, text, info = "", "", {}
     try:
         import trafilatura
 
         text = trafilatura.extract(html, url=url, include_comments=False, include_tables=True) or ""
         meta = trafilatura.extract_metadata(html)
         title = (getattr(meta, "title", None) or "") if meta else ""
+        for key, attribute in (("author", "author"), ("date", "date"), ("site", "sitename")):
+            value = " ".join(str(getattr(meta, attribute, None) or "").split()) if meta else ""
+            if value:
+                info[key] = value[:200]
     except Exception:
         text = ""
     if not title:
@@ -389,16 +394,16 @@ def _page_text(html: str, url: str) -> tuple[str, str]:
         title = " ".join(match.group(1).split()) if match else ""
     if not text.strip():
         text = _strip_tags(html)
-    return title.strip(), text.strip()
+    return title.strip(), text.strip(), info
 
 
 def _scrape_one(url: str) -> dict:
     with _client(follow_redirects=False) as client:
         final_url, html = _fetch_html(url, client)
-    title, text = _page_text(html, final_url)
+    title, text, info = _page_text(html, final_url)
     if not text:
         raise ValueError("no readable text on the page")
-    return {"url": final_url, "source": _host(final_url), "title": title, "text": text}
+    return {"url": final_url, "source": _host(final_url), "title": title, **info, "text": text}
 
 
 @tool
@@ -408,7 +413,7 @@ def scrape_urls(urls: str, max_chars_per_page: str = "2500") -> str:
     urls can be anything containing links: a JSON list, the output of
     internet_Search_URL_finder, or plain text. Pages whose robots.txt forbids reading,
     non-public addresses and non-HTML files are skipped. Returns JSON:
-    {pages: [{url, source, title, chars, truncated, text}], failed: [{url, reason}]}.
+    {pages: [{url, source, title, author?, date?, site?, chars, truncated, text}], failed: [{url, reason}]}.
     """
     found = [u for u in _extract_urls(urls) if urlparse(u).scheme in ("http", "https")]
     skipped = found[MAX_SCRAPE_URLS:]
@@ -446,6 +451,7 @@ def scrape_urls(urls: str, max_chars_per_page: str = "2500") -> str:
     for page in good:
         text, truncated = _cap(page["text"], per_page)
         pages.append({**{k: page[k] for k in ("url", "source", "title")},
+                      **{k: page[k] for k in ("author", "date", "site") if page.get(k)},
                       "chars": len(page["text"]), "truncated": truncated, "text": text})
     failed = [{"url": u, "reason": outcomes.get(u, {}).get("error", "timed out")}
               for u in targets if "ok" not in outcomes.get(u, {})]
@@ -556,7 +562,9 @@ def _lookup_scholar(client, query, limit):
         inverted = work.get("abstract_inverted_index") or {}
         positions = sorted((pos, word) for word, spots in inverted.items() for pos in spots)
         authorships = work.get("authorships") or []
-        authors = [a.get("author", {}).get("display_name", "") for a in authorships[:20]]  # APA lists up to 20
+        # APA 7 lists up to 20 authors; with more, the first 19 and the last (author_count says so).
+        listed = authorships if len(authorships) <= 20 else authorships[:19] + authorships[-1:]
+        authors = [a.get("author", {}).get("display_name", "") for a in listed]
         biblio = work.get("biblio") or {}
         pages = "-".join(p for p in (biblio.get("first_page"), biblio.get("last_page")) if p)
         source = ((work.get("primary_location") or {}).get("source") or {}).get("display_name") or ""

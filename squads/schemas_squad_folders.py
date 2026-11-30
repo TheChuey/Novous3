@@ -1,6 +1,6 @@
 """Data contracts for squad-folder management."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,8 @@ class PipelineDraft(BaseModel):
     edges: List[List[str]] = Field(default_factory=list, max_length=80)
     limits: Dict[str, int] = Field(default_factory=dict)
     layout: Dict[str, Dict[str, float]] = Field(default_factory=dict)
+    # Micro agents attached in the diagram: {sub-agent id: [micro id, ...]} and {lead id: [[id, id], ...]}.
+    micro: Dict[str, List[Union[str, List[str]]]] = Field(default_factory=dict)
 
 
 class SquadFolderSave(BaseModel):

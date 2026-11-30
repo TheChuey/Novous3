@@ -154,6 +154,19 @@ def test_scrape_reads_main_text(web):
     assert out["failed"] == []
 
 
+def test_scrape_returns_the_author_date_and_site_a_page_declares(web):
+    body = "Microplastics were found in human blood samples in a new study. " * 6
+    page = html_page("Plastic in blood", body).replace(
+        "<head>", '<head><meta name="author" content="Jane Doe"><meta property="og:site_name" content="Example News">'
+                  '<meta property="article:published_time" content="2023-05-04">')
+    web(site({"https://news.example.org/a": (200, "text/html", page)}))
+    found = json.loads(w.scrape_urls("https://news.example.org/a"))["pages"][0]
+    assert found["author"] == "Jane Doe" and found["date"].startswith("2023-05-04") and found["site"] == "Example News"
+    web(site({"https://a.org/x": (200, "text/html", html_page("Plain", body))}))
+    plain = json.loads(w.scrape_urls("https://a.org/x"))["pages"][0]
+    assert "author" not in plain, "only what the page declares"
+
+
 def test_scrape_needs_links(web):
     web(site({}))
     out = json.loads(w.scrape_urls("no links here"))
@@ -263,6 +276,16 @@ def test_lookup_scholar_returns_everything_an_apa_reference_needs(web):
     data = json.loads(w.factual_lookup("x", "scholar"))["results"][0]["data"]
     assert data == {"year": 2021, "authors": "Ann Lee, Bo Kim", "author_count": 2, "journal": "Science",
                     "volume": "371", "issue": "6530", "pages": "672-674", "doi": "https://doi.org/10.1/y"}
+
+
+def test_lookup_scholar_keeps_the_last_author_of_a_long_list(web):
+    people = [{"author": {"display_name": f"Author {chr(65 + i)} Person{i}"}} for i in range(25)]
+    web(lambda req: httpx.Response(200, json={"results": [{
+        "display_name": "Big study", "doi": "https://doi.org/10.1/z", "publication_year": 2020, "authorships": people}]}))
+    data = json.loads(w.factual_lookup("x", "scholar"))["results"][0]["data"]
+    names = data["authors"].split(", ")
+    assert len(names) == 20 and names[18] == "Author S Person18" and names[19] == "Author Y Person24"
+    assert data["author_count"] == 25
 
 
 def test_lookup_arxiv_parses_atom(web):

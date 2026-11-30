@@ -1428,6 +1428,7 @@ class TestSquadFolderRoutes(unittest.TestCase):
                 "/api/squads/create",
                 "/api/squads/rename",
                 "/api/squads/delete",
+                "/api/novous-steps/{step_id}/code",  # the builder's "View Python code"
             },
         )
 

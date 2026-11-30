@@ -131,14 +131,68 @@ only about 11% full, and the run still reported success. Two checks catch it in 
   and the date (for example `literature_review_effects_microplastics_human_health_2026-11-29.txt`), and
   never overwrites an older file. No model is involved, so it cannot claim a save that did not happen.
   If the squad's objective or the save task says "plain text", Markdown heading marks are removed.
-- **Check citations** (**+ Novous step**), an agent-to-agent loop: put it between the writer and Save to
-  file, with an edge from it back to the writer. It compares every reference's DOI or URL with the raw
-  results the tools returned in this run. A reference that no tool returned, or one with no DOI or URL,
-  fails the check; the Lead then sends the writer back, and the writer is shown the list of problems.
-  The writer's `max_calls` bounds the loop. A writer can call its tool and still invent references
-  (seen in a run), so this catches what *Require a tool call* cannot.
+- **Build references** (**+ Novous step**): put it right after the writer, with edges on to Check
+  citations and back to the writer.
+  - The writer's task lists every source the tools returned in this run, each with the exact in-text
+    citation to use, for example (Blackburn et al., 2022).
+  - The step matches the writer's citations to those sources and corrects their form. It then writes the
+    REFERENCES list in APA 7 from the tools' own data.
+  - No model writes a reference, so none can be invented, listed twice or have the authors the wrong way
+    round. A citation that matches no source is left for Check citations to fail.
+- **Check citations** (**+ Novous step**), an agent-to-agent loop: put it between the writer (or Build
+  references) and Save to file, with an edge from it back to the writer.
+  - It compares every reference's DOI or URL with the raw results the tools returned in this run.
+    Squad notepad reads don't count, because models wrote them.
+  - These fail the check: a reference no tool returned, one with no DOI or URL, a reference listed twice,
+    and an in-text citation with no reference.
+  - When the check fails, the Lead sends the writer back, and the writer is shown the list of problems.
+    The writer's `max_calls` bounds the loop.
+  - A writer can call its tool and still invent references (seen in a run), so this catches what
+    *Require a tool call* cannot.
+  - **The Literature Review squad** now runs `… → review_writer → check-citations → FINISH`, with the
+    loop back to the writer. The writer writes its own REFERENCES again; Build references and Save to
+    file are not in its pipeline, but both remain available as Novous steps.
+- **View Python code** (inspector, on any Novous step): shows the Python the step runs, read-only.
+  - Build references and Check citations are built-in steps of the `novous_steps/` component
+    (`novous_steps/steps/`). The component uses only the standard library and no Novous code, so a squad
+    and its checks can later be copied out as a standalone system. Novous imports only
+    `novous_steps.interface`.
+  - A Python step that raises is retried once and then reported as an error (`POLICY`: two attempts,
+    then error). A step that returns a failed result is not retried: the squad's loop sends the work
+    back.
+  - The other steps are still `LeadPattern` methods.
 
-## 8. Test loop
+## 8. Micro agents: one-job checkers beside an agent
+
+Micro agents add LLM judgement where Python alone cannot decide, and keep that judgement honest with
+Python checks. The application guide's *Micro agents* section covers the parts; this is how to use
+them against hallucination.
+
+- **Attach them to the agent that may invent things.** Select it on the canvas and pick from
+  **+ Micro agent…**, or use the **Micro agents** section of its inspector.
+  - **tool-call tester:** claims about tool calls (tools it never called, wrong result counts,
+    misquoted results).
+  - **fact checker:** names, numbers, dates and links in its claims.
+  - **citation checker:** references and in-text citations against the sources the tools returned.
+  - **code reviewer:** syntax, missing imports and undefined names in its code.
+  - **editor:** a tighter version of its text that adds no facts.
+- **What the agent is told:** the builder writes a `## Micro Agents` section into its prompt and gives
+  it the `ask_micro_agent` tool. A fail sends it back with the micro agent's exact reasons; the
+  agent's `max_calls` bounds that loop.
+- **What runs every time:** a micro agent's `always_run` tools are Python checks run on every item before
+  it answers (for example `audit_tool_calls`, `check_claimed_tools`, `verify_numbers`). Each `check`
+  entry in the squad scratchpad lists the tools that ran, for example "Tools: audit_tool_calls (Python),
+  factual_lookup (model)".
+- **Try one before you attach it:** **Test micro agent** (one tool, with saved test conditions and the
+  step-by-step flow), or the maker's **Test** on a pasted result. Inventory → **Micro agents** shows every
+  micro tool's docstring and Python code.
+- **Seen in live runs** (qwen2.5-coder:14b):
+  - the fact checker failed "invented in 1950" because its lookup said 1947;
+  - the tool-call tester failed a writer whose own lookups had returned unrelated articles;
+  - a writer skipped the optional `ask_micro_agent` call even when its prompt listed it as a step;
+  - a micro agent can answer "unclear", which adds a note but does not fail the task.
+
+## 9. Test loop
 
 1. Run the squad once, with **Test run** on Squad folders.
 2. Open **Squad Entries** or **Context Window** in the Scratchpad section.
@@ -150,7 +204,7 @@ only about 11% full, and the run still reported success. Two checks catch it in 
    tools were used.
 4. Fix what the Checks show, then run again.
 
-## 9. Model notes
+## 10. Model notes
 
 - `qwen2.5-coder:14b` supports tool calls but drifts into made-up calls and skips tools it isn't told
   to use.

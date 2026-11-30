@@ -1,0 +1,14 @@
+id: fact-checker
+name: Fact checker
+role: checker
+focus: >-
+  Check that this one claim is supported by what a lookup finds.
+tools: [factual_lookup, verify_numbers, check_links, search_evidence]
+always_run: [verify_numbers, check_links, search_evidence]
+input: claims
+max_items: 4
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "The transistor was invented in 1950."
+  Evidence: "...a point-contact transistor invented in 1947 by John Bardeen..."
+  Answer: {"verdict": "fail", "reason": "the source says 1947, not 1950", "quotes": ["invented in 1947"]}

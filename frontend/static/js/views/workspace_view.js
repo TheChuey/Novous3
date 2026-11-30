@@ -11,14 +11,19 @@ import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
 import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
-import { applyToolsSection, toolsSectionText } from '../squad_starter/squad_starter_model.js';
+import {
+  ASK_MICRO_TOOL, applyMicroSection, applyToolsSection, microSectionOf, microSectionText, toolsSectionText,
+} from '../squad_starter/squad_starter_model.js';
 import { squadReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
 import { createAgentScratchpad } from '../agent_scratchpad.js';
 import { buildTestPanel } from '../test_panel.js';
+import { openMicroToolTest } from '../micro/micro_test.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
+import { microColor } from '../micro/micro_colors.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
-  NOVOUS_STEPS, addNovousStep, autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
+  NOVOUS_STEPS, addNovousStep, attachMicro, attachPair, autoLayout, detachMicro, microProblem, microRows, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
   edgeShape, executionOrder, fillTemplate, idLockReason, idTaken, insertIntoEdge, isConnected, layoutOrder, nearestEdge,
   pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
@@ -72,6 +77,8 @@ export function renderWorkspaceView(container, payload = null) {
     knowledgeBases: [],  // the RAG branches (GET /api/rag/bases), for the squad's Knowledge branch
     starterOnClick: readStarterOnClick(),
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
+    microDefs: {},     // micro agent definitions this squad can attach: { id: detail }
+    pendingPair: '',   // the first micro agent of a Lead pair being chosen
   };
   let starter = null;
   // The Squad Prompt Starter (squad_starter/): the pop-up that designs the Lead and its sub-agents.
@@ -121,6 +128,10 @@ export function renderWorkspaceView(container, payload = null) {
               <option value="">+ Novous step…</option>
               ${Object.entries(NOVOUS_STEPS).map(([id, step]) => `<option value="${id}">${esc(step.name)}</option>`).join('')}
             </select>
+            <select class="form-select sf-novous-step" data-role="micro-agent" aria-label="Attach a micro agent"
+                    title="Micro agents: small helpers with one job (fact check, tool-call test, code review, edit). Select a sub-agent to attach one (they run in parallel on its turn), or the Lead to give it a pair.">
+              <option value="">+ Micro agent…</option>
+            </select>
             <button class="btn btn-sm" type="button" data-act="connect" aria-pressed="false"
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
             <button class="btn btn-sm" type="button" data-act="delete-selected" title="Delete the selected agent or edge">Delete</button>
@@ -131,6 +142,8 @@ export function renderWorkspaceView(container, payload = null) {
               <input type="checkbox" data-role="starter-on-click"> Squad Starter on click</label>
             <button class="btn btn-sm btn-primary" type="button" data-act="save">Save squad</button>
             <button class="btn btn-sm" type="button" data-act="test-run" title="Run the saved squad and watch its context live">Test run</button>
+            <button class="btn btn-sm" type="button" data-act="micro-test"
+                    title="Try a micro agent: it runs one tool and Python checks the call and the answer against the real result">Test micro agent</button>
           </div>
           <div data-role="banner"></div>
           <svg class="sf-canvas" data-role="canvas" viewBox="0 0 ${CANVAS.width} ${CANVAS.height}" tabindex="0"
@@ -165,6 +178,127 @@ export function renderWorkspaceView(container, payload = null) {
     event.target.value = '';
     if (id && state.draft && editable()) addNovousStepNow(id);
   });
+  // "+ Micro agent": attach to the selected sub-agent, or (two picks) give the Lead a pair.
+  $('micro-agent').addEventListener('change', event => {
+    const id = event.target.value;
+    event.target.value = '';
+    if (!id || !state.draft || !editable()) return;
+    if (id === '__new__') { openMakerFor(''); return; }
+    attachMicroNow(id);
+  });
+
+  async function loadMicroDefs() {
+    try {
+      const data = await Api.listMicroAgents(state.draft?.id || '');
+      state.microDefs = Object.fromEntries((data.micro_agents || []).map(detail => [detail.id, detail]));
+    } catch {
+      state.microDefs = {};
+    }
+    renderMicroSelect();
+    renderCanvas();
+    syncMicroWiring();
+  }
+
+  function renderMicroSelect() {
+    const select = $('micro-agent');
+    const defs = Object.values(state.microDefs).sort((a, b) => a.name.localeCompare(b.name));
+    select.innerHTML = `<option value="">${state.pendingPair ? `Pair ${esc(microName(state.pendingPair))} with…` : '+ Micro agent…'}</option>`
+      + defs.map(d => `<option value="${esc(d.id)}" title="${esc(d.focus)}">${esc(d.name)} (${esc(d.role)})</option>`).join('')
+      + '<option value="__new__">New micro agent…</option>';
+  }
+
+  function microName(id) {
+    return state.microDefs[id]?.name || id;
+  }
+
+
+
+  function attachMicroNow(id, target = '') {
+    const draft = state.draft;
+    const selected = target || (state.selection?.type === 'node' ? state.selection.id : '');
+    if (!selected) {
+      say('Select the sub-agent first (click it on the canvas), then pick the micro agent — or use the Micro agents section in its inspector.', 'warning');
+      return;
+    }
+    if (selected && selected === draft.lead?.agent_id) {
+      if (!state.pendingPair) {
+        state.pendingPair = id;
+        renderMicroSelect();
+        say(`Pair for the Lead: now pick the second micro agent to run in parallel with ${microName(id)}.`);
+        return;
+      }
+      try {
+        attachPair(draft, state.pendingPair, id);
+        say(`The Lead got the pair ${microName(state.pendingPair)} + ${microName(id)}: both run in parallel and the Lead receives both.`);
+        markDirty();
+      } catch (error) {
+        say(error.message, 'warning');
+      }
+      state.pendingPair = '';
+      renderMicroSelect();
+      renderCanvas();
+      return;
+    }
+    const problem = microProblem(draft, selected, id);
+    if (problem) { say(problem, 'warning'); return; }
+    attachMicro(draft, selected, id);
+    say(`Attached ${microName(id)} to ${nameOf(selected)}: it runs in parallel with its other micro agents on each of its turns.`
+      + ` Its prompt got a "## Micro Agents" section and the ${ASK_MICRO_TOOL} tool.`);
+    markDirty();
+    syncMicroWiring();
+    renderCanvas();
+    renderInspector();
+  }
+
+  /**
+   * Keep each sub-agent wired to its micro agents: its prompt's "## Micro Agents" section (who checks
+   * it, how to pass, how to ask first) and the ask_micro_agent tool, both present exactly when it has
+   * micro agents. Runs after every attach or detach and when the definitions load.
+   */
+  function syncMicroWiring() {
+    const draft = state.draft;
+    if (!draft || !editable()) return;
+    let changed = false;
+    for (const member of draft.members) {
+      if (member.programmatic) continue;
+      const entries = (draft.micro?.[member.agent_id] || []).filter(entry => typeof entry === 'string');
+      const wantTool = entries.length > 0;
+      const hasTool = member.tools.includes(ASK_MICRO_TOOL);
+      let toolsChanged = false;
+      if (wantTool !== hasTool) {
+        member.tools = wantTool ? [...member.tools, ASK_MICRO_TOOL] : member.tools.filter(tool => tool !== ASK_MICRO_TOOL);
+        toolsChanged = true;
+      }
+      const section = microSectionText(entries, state.microDefs);
+      let promptChanged = false;
+      if (String(member.prompt || '').trim() && microSectionOf(member.prompt) !== section.trim()) {
+        member.prompt = applyMicroSection(member.prompt, section);
+        promptChanged = true;
+      }
+      if (toolsChanged) syncToolsSection(member);
+      if (toolsChanged || promptChanged) {
+        changed = true;
+        const showing = state.selection?.type === 'node' && state.selection.id === member.agent_id;
+        const area = showing ? inspector.querySelector('[data-agent-field="prompt"]') : null;
+        if (area) area.value = member.prompt;
+      }
+    }
+    if (changed) {
+      markDirty();
+      if (squadStarter?.isOpen?.()) squadStarter.refresh();
+    }
+  }
+
+  function openMakerFor(microId) {
+    openMicroMaker(container, {
+      microId, squadId: state.draft?.id || '',
+      onSaved: async saved => {
+        await loadMicroDefs();
+        if (!microId && state.selection?.type === 'node' && editable()) attachMicroNow(saved.id);
+      },
+    });
+  }
+
   $('checks').addEventListener('click', event => {
     const button = event.target.closest('[data-fix]');
     if (!button) return;
@@ -396,7 +530,9 @@ export function renderWorkspaceView(container, payload = null) {
         restored: stored ? { savedAt: stored.saved_at, stale: Boolean(stored.base) && stored.base !== detail.version } : null,
       });
       say(detail.pipeline_errors?.length && !stored ? `The saved pipeline has problems: ${detail.pipeline_errors.join(' ')}` : '');
+      state.pendingPair = '';
       renderAll();
+      loadMicroDefs();
     } catch (error) {
       say(`Could not open the squad: ${error.message}`, 'danger');
     }
@@ -476,6 +612,64 @@ export function renderWorkspaceView(container, payload = null) {
     </g>`;
   }
 
+  /** Micro agents: chips under their sub-agent, each joined by its own straight vertical line (they
+   * run in parallel on its turn), and pairs beside the Lead on straight horizontal lines. Each micro
+   * agent has its own colour; chips that would leave the canvas go above the node instead. */
+  function microSvg() {
+    const draft = state.draft;
+    const chip = { w: 86, h: 20, gapY: 10 };
+    const byTarget = {};
+    microRows(draft).forEach(row => { (byTarget[row.target] ||= []).push(row); });
+    const chipSvg = (x, y, id) => {
+      const color = microColor(id);
+      return `<rect x="${x - chip.w / 2}" y="${y - chip.h / 2}" width="${chip.w}" height="${chip.h}" rx="10"
+          style="stroke:${color};fill:${color}2e" class="${state.microDefs[id] ? '' : 'is-unknown'}"></rect>
+        <circle cx="${x - chip.w / 2 + 9}" cy="${y}" r="3.5" style="fill:${color}"></circle>
+        <text x="${x + 4}" y="${y + 4}" text-anchor="middle">${esc(clip(microName(id), 13))}</text>`;
+    };
+    const group = (row, body) => {
+      const selected = state.selection?.type === 'micro' && state.selection.target === row.target && state.selection.index === row.index;
+      const tip = row.ids.map(id => `${microName(id)}: ${state.microDefs[id]?.focus || 'unknown micro agent'}`).join('\n');
+      return `<g class="sf-micro${selected ? ' is-selected' : ''}" data-micro="${esc(row.target)}" data-micro-index="${row.index}"
+          tabindex="0" role="button" aria-label="Micro ${row.pair ? 'pair' : 'agent'} ${esc(row.ids.map(microName).join(' and '))} on ${esc(nameOf(row.target))}">
+        <title>${esc(tip)}</title>${body}</g>`;
+    };
+    return Object.entries(byTarget).map(([target, rows]) => {
+      if (!agentById(target)) return '';
+      const c = at(target);
+      const box = boxOf(target);
+      if (rows[0].pair) {  // the Lead's pairs: one straight horizontal line each, from its right side
+        const x1 = c.x + box.w / 2;
+        return rows.map((row, i) => {
+          const y = c.y + (i - (rows.length - 1) / 2) * (chip.h + 6);
+          const a = x1 + 26 + chip.w / 2;
+          const b = a + chip.w + 14;
+          const color = microColor(row.ids[0]);
+          return group(row, `<path class="sf-micro-link" style="stroke:${color}" d="M${x1},${y} H${a - chip.w / 2}"></path>
+            ${chipSvg(a, y, row.ids[0])}
+            <path class="sf-micro-link" style="stroke:${microColor(row.ids[1])}" d="M${a + chip.w / 2},${y} H${b - chip.w / 2}"></path>
+            <text x="${(a + b) / 2}" y="${y - 5}" text-anchor="middle" class="sf-micro-pair">∥</text>
+            ${chipSvg(b, y, row.ids[1])}`);
+        }).join('');
+      }
+      // A sub-agent's micro agents: up to two columns inside the node's width, rows stacked; every
+      // line is a straight vertical line (to the chip above it in the same column after the first row).
+      const columns = rows.length > 1 ? [c.x - chip.w / 2 - 2, c.x + chip.w / 2 + 2] : [c.x];
+      const depth = Math.ceil(rows.length / columns.length);
+      const below = c.y + box.h / 2 + 18 + depth * (chip.h + chip.gapY) <= CANVAS.height;
+      const sign = below ? 1 : -1;
+      const edge = c.y + sign * box.h / 2;
+      return rows.map((row, i) => {
+        const x = columns[i % columns.length];
+        const level = Math.floor(i / columns.length);
+        const y = edge + sign * (18 + chip.h / 2 + level * (chip.h + chip.gapY));
+        const from = level === 0 ? edge : y - sign * (chip.h + chip.gapY) + sign * chip.h / 2;
+        return group(row, `<path class="sf-micro-link" style="stroke:${microColor(row.ids[0])}"
+            d="M${x},${from} V${y - sign * chip.h / 2}"></path>${chipSvg(x, y, row.ids[0])}`);
+      }).join('');
+    }).join('');
+  }
+
   /** A × on the selected agent: a mouse shortcut for the inspector's Delete button. */
   function deleteHandleSvg(id) {
     const box = boxOf(id);
@@ -530,6 +724,7 @@ export function renderWorkspaceView(container, payload = null) {
       <path class="sf-lead-span" d="M40,${leadAt.y + LEAD.h / 2 + 14} H${CANVAS.width - 40}"></path>
       <text x="${CANVAS.width - 44}" y="${leadAt.y + LEAD.h / 2 + 30}" text-anchor="end" class="sf-lead-note">The Lead picks each next step along these edges</text>
       ${edges}
+      ${microSvg()}
       ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
       ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
       ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
@@ -686,8 +881,11 @@ export function renderWorkspaceView(container, payload = null) {
     const remove = event.target.closest('[data-delete-node]');
     if (remove) { deleteAgent(remove.dataset.deleteNode); return; }
     if (event.target.closest('[data-add-lead]')) { addLeadNow(); return; }
+    const micro = event.target.closest('[data-micro]');
     const edge = event.target.closest('[data-edge]');
-    if (edge) {
+    if (micro) {
+      state.selection = { type: 'micro', target: micro.dataset.micro, index: Number(micro.dataset.microIndex) };
+    } else if (edge) {
       state.selection = { type: 'edge', index: Number(edge.dataset.edge) };
     } else if (!event.target.closest('[data-node]')) {
       state.selection = null;
@@ -833,6 +1031,7 @@ export function renderWorkspaceView(container, payload = null) {
     }
     const novous = $('novous-step');
     novous.disabled = !canEdit;
+    $('micro-agent').disabled = !canEdit;
     for (const option of novous.options) {
       if (option.value) option.disabled = Boolean(draft && allIds(draft).includes(option.value));
     }
@@ -1097,14 +1296,20 @@ export function renderWorkspaceView(container, payload = null) {
         'save-file': 'Put it after the agent whose result should be kept (for example the writer). It saves that '
           + 'result word for word as a .txt file in squad_reports/ inside the file manager folder, named from your '
           + 'request and today’s date, and never overwrites an older file. No model is involved, so it cannot skip the save.',
-        'check-citations': 'Put it between the writer and Save to file, and add an edge from it back to the writer. It '
-          + 'compares every reference’s DOI or URL with what the tools really returned in this run. If any is not '
-          + 'there (made up, or with no DOI or URL), the task fails and the Lead can send the writer back: the writer '
-          + 'is shown the list of problems. No model is involved.',
+        'build-references': 'Put it right after the writer, with edges on to Check citations and back to the writer. '
+          + 'The writer is given the sources the tools returned, each with the in-text citation to use. This step '
+          + 'matches the writer’s citations to those sources, corrects their form and writes the REFERENCES list in '
+          + 'APA 7 from the tools’ data, so no reference is written by a model. No model is involved.',
+        'check-citations': 'Put it between the writer (or Build references) and Save to file, and add an edge from it '
+          + 'back to the writer. It compares every reference’s DOI or URL with what the tools really returned in this '
+          + 'run, and finds references listed twice and in-text citations with no reference. On any problem the task '
+          + 'fails and the Lead can send the writer back: the writer is shown the list of problems. No model is involved.',
       }[agent.agent_id];
       return `${inspectorHead(step ? step.name : agent.agent_id, agent, false)}
         <p class="small text-muted">${step ? esc(step.role) : 'A programmatic step: Novous runs it itself, so it has no prompt or tools.'}</p>
         ${how ? `<p class="small sf-field-hint">${esc(how)}</p>` : ''}
+        <div class="sf-prompt-head"><strong class="small">Code</strong><span class="sf-spacer"></span>
+          <button class="btn btn-sm" type="button" data-act="view-code" title="Show the Python Novous runs for this step (read-only)">View Python code</button></div>
         ${stepField(agent)}`;
     }
     const where = `library/squads/${state.draft.id}/${agentFile(agent, isLead)}`;
@@ -1132,6 +1337,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
       ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
       ${toolsField(agent)}
+      ${microField(agent, isLead)}
       ${isLead ? '' : `<div class="sf-grid">
         ${numberField('Max calls', 'max_calls', agent.max_calls, NODE_RANGES.max_calls, 'default 3', 'data-node-setting')}
         ${numberField('Timeout (s)', 'timeout_s', agent.timeout_s, NODE_RANGES.timeout_s, 'default 300', 'data-node-setting')}
@@ -1152,6 +1358,34 @@ export function renderWorkspaceView(container, payload = null) {
         placeholder="${isLead ? 'Load the Lead template, then fill it in the Prompt Starter.' : 'Load the sub-agent template, then fill it in the Prompt Starter.'}">${esc(agent.prompt)}</textarea>`;
   }
 
+  /** The agent's micro agents, listed with their colour, plus a picker that attaches to exactly this agent. */
+  function microField(agent, isLead) {
+    if (agent.programmatic) return '';
+    const list = state.draft.micro?.[agent.agent_id] || [];
+    const options = Object.values(state.microDefs).sort((a, b) => a.name.localeCompare(b.name))
+      .map(d => `<option value="${esc(d.id)}" title="${esc(d.focus)}">${esc(d.name)} (${esc(d.role)})</option>`).join('');
+    const dot = id => `<span class="sf-micro-dot" style="background:${microColor(id)}"></span>`;
+    const rows = list.map((entry, index) => {
+      const ids = Array.isArray(entry) ? entry : [entry];
+      return `<li>${ids.map(id => `${dot(id)}<span title="${esc(state.microDefs[id]?.focus || 'unknown micro agent')}">${esc(microName(id))}</span>`).join(' <span class="text-muted">∥</span> ')}
+        <button class="btn btn-sm" type="button" data-act="micro-detach-at" data-target="${esc(agent.agent_id)}" data-index="${index}" title="Detach">✕</button></li>`;
+    }).join('');
+    const picker = isLead
+      ? `<div class="sf-micro-pick"><select class="form-select" data-micro-pair="0" aria-label="First micro agent of the pair"><option value="">First…</option>${options}</select>
+          <select class="form-select" data-micro-pair="1" aria-label="Second micro agent of the pair"><option value="">Second…</option>${options}</select>
+          <button class="btn btn-sm" type="button" data-act="micro-add-pair">Add pair</button></div>`
+      : `<select class="form-select" data-micro-attach="${esc(agent.agent_id)}" aria-label="Attach a micro agent to ${esc(agent.name || agent.agent_id)}">
+          <option value="">Attach a micro agent to ${esc(clip(agent.name || agent.agent_id, 24))}…</option>${options}</select>`;
+    return `<details class="sf-tools sf-micro-field" open>
+      <summary><strong class="small">Micro agents</strong> <span class="small text-muted">(${list.length}${isLead ? ' pairs' : ''})</span></summary>
+      <p class="small text-muted">${isLead
+        ? 'Pairs: after each sub-agent result, both run in parallel and you receive both answers and whether they agree.'
+        : 'Each runs in parallel on this agent’s result after every turn; a checker’s fail sends it back with the reasons.'}</p>
+      ${rows ? `<ul class="sf-micro-list">${rows}</ul>` : ''}
+      ${picker}
+    </details>`;
+  }
+
   /** Whether the Prompt Starter window is showing this agent (its prompt is edited there then). */
   function inStarter(agent) {
     return starterShowing() && starterSession.squadId === state.draft?.id && starterSession.agentId === agent.agent_id;
@@ -1169,7 +1403,9 @@ export function renderWorkspaceView(container, payload = null) {
     const draft = state.draft;
     if (!draft) { inspector.innerHTML = '<p class="text-muted small">Select a squad, or create one.</p>'; return; }
     const selection = state.selection;
-    if (selection?.type === 'edge') {
+    if (selection?.type === 'micro') {
+      inspector.innerHTML = microForm(selection);
+    } else if (selection?.type === 'edge') {
       inspector.innerHTML = edgeForm(selection.index);
     } else if (selection?.type === 'node' && (selection.id === START || selection.id === FINISH)) {
       inspector.innerHTML = selection.id === START
@@ -1189,12 +1425,41 @@ export function renderWorkspaceView(container, payload = null) {
     });
   }
 
+  function microForm(selection) {
+    const entry = state.draft.micro?.[selection.target]?.[selection.index];
+    if (!entry) return '<p class="small text-muted">This micro agent is no longer attached.</p>';
+    const ids = Array.isArray(entry) ? entry : [entry];
+    const pair = ids.length === 2;
+    const card = id => {
+      const d = state.microDefs[id];
+      if (!d) return `<div class="sf-micro-card"><strong>${esc(id)}</strong><p class="small text-danger">Unknown micro agent: no definition with this id.</p></div>`;
+      return `<div class="sf-micro-card" style="border-left-color:${microColor(id)}"><div><strong>${esc(d.name)}</strong> <span class="small text-muted">${esc(d.role)} · ${esc(d.scope)}</span></div>
+        <p class="small">${esc(d.focus)}</p>
+        <p class="small text-muted">Input: ${esc(d.input)} (up to ${d.max_items}) · Tools: ${d.tools.length ? esc(d.tools.join(', ')) : 'none'} ·
+          Model: ${esc(d.model)} · Policy: ${d.policy.attempts} attempts, then ${esc(d.policy.on_exhausted)}</p>
+        <button class="btn btn-sm" type="button" data-act="micro-edit" data-micro-id="${esc(id)}">View / edit YAML, test</button></div>`;
+    };
+    return `<h3>${pair ? 'Micro pair' : 'Micro agent'}</h3>
+      <p class="small text-muted">${pair
+        ? `Given to the Lead as one step: both run in parallel on the Lead's task, and the Lead receives both answers and whether they agree.`
+        : `Attached to <strong>${esc(nameOf(selection.target))}</strong>: after each of its turns, its micro agents run in parallel on its result. A checker's fail sends it back with the reasons; an editor's checked edit becomes the work.`}</p>
+      ${ids.map(card).join('')}
+      <button class="btn btn-sm btn-danger" type="button" data-act="micro-detach">Detach</button>`;
+  }
+
   function selectedAgent() {
     const selection = state.selection;
     return selection?.type === 'node' ? agentById(selection.id) : null;
   }
 
+  inspector.addEventListener('change', event => {
+    const select = event.target.closest('[data-micro-attach]');
+    if (!select || !select.value || !state.draft || !editable()) return;
+    attachMicroNow(select.value, select.dataset.microAttach);
+  });
+
   inspector.addEventListener('input', event => {
+    if (event.target.closest('[data-micro-attach], [data-micro-pair]')) return;  // handled on change
     const target = event.target;
     const draft = state.draft;
     if (!draft || !editable()) return;
@@ -1270,9 +1535,45 @@ export function renderWorkspaceView(container, payload = null) {
   inspector.addEventListener('click', async event => {
     const act = event.target.closest('button')?.dataset.act;
     if (!act || act === 'delete-selected') return;
+    if (act === 'micro-edit') { openMakerFor(event.target.closest('button').dataset.microId); return; }
+    if (act === 'micro-detach-at' && editable()) {
+      const button = event.target.closest('button');
+      detachMicro(state.draft, button.dataset.target, Number(button.dataset.index));
+      markDirty();
+      syncMicroWiring();
+      renderCanvas();
+      renderInspector();
+      say('Detached.');
+      return;
+    }
+    if (act === 'micro-add-pair' && editable()) {
+      const [first, second] = [0, 1].map(n => inspector.querySelector(`[data-micro-pair="${n}"]`)?.value || '');
+      if (!first || !second) { say('Pick both micro agents of the pair.', 'warning'); return; }
+      try {
+        attachPair(state.draft, first, second);
+        say(`The Lead got the pair ${microName(first)} + ${microName(second)}: both run in parallel and the Lead receives both.`);
+        markDirty();
+      } catch (error) {
+        say(error.message, 'warning');
+      }
+      renderCanvas();
+      renderInspector();
+      return;
+    }
+    if (act === 'micro-detach' && state.selection?.type === 'micro' && editable()) {
+      detachMicro(state.draft, state.selection.target, state.selection.index);
+      state.selection = null;
+      markDirty();
+      syncMicroWiring();
+      renderCanvas();
+      renderInspector();
+      say('Detached.');
+      return;
+    }
     const found = selectedAgent();
     if (!found) return;
     const { agent, isLead } = found;
+    if (act === 'view-code') { openStepCode(agent); return; }
     if (act === 'delete-agent') { deleteAgent(agent.agent_id); return; }
     if (act === 'new-tool') {
       event.preventDefault();  // the button sits in the Tools summary: do not fold the list as well
@@ -1526,6 +1827,84 @@ export function renderWorkspaceView(container, payload = null) {
     return { ok, message: ok ? 'Saved.' : statusLine.textContent };
   }
 
+  // --- View Python code: what a Novous step runs, read-only, one tab per file -----------------------
+  async function openStepCode(agent) {
+    if (container.querySelector('.sf-code-dialog')) return;
+    const step = NOVOUS_STEPS[agent.agent_id];
+    const name = step ? step.name : (agent.name || agent.agent_id);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sf-tool-dialog sf-code-dialog';  // sf-tool-dialog: the builder's click handler ignores it
+    dialog.setAttribute('aria-label', `Python code of ${name}`);
+    dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>Python code: ${esc(name)}</h3>
+        <span class="small text-muted" data-role="code-note">Loading…</span>
+        <span class="sf-spacer"></span>
+        <button class="btn btn-sm" type="button" data-role="copy-code" disabled title="Copy the shown file">Copy</button>
+        <button class="btn btn-sm" type="button" data-role="close-code">Close</button></header>
+      <div class="sf-code-tabs" role="tablist" data-role="code-tabs"></div>
+      <div class="sf-code-body" data-role="code-body"></div>`;
+    container.append(dialog);
+    let editor = null;
+    let files = [];
+    let shown = 0;
+    const body = dialog.querySelector('[data-role="code-body"]');
+    const close = () => { if (dialog.open) dialog.close(); };
+    dialog.addEventListener('close', () => { editor?.dispose(); dialog.remove(); });
+    dialog.querySelector('[data-role="close-code"]').addEventListener('click', close);
+    dialog.showModal();
+
+    const show = index => {
+      shown = index;
+      dialog.querySelectorAll('.sf-code-tab').forEach((tab, i) => tab.setAttribute('aria-selected', String(i === index)));
+      const code = files[index]?.code || '';
+      if (editor) editor.setValue(code);
+      else body.innerHTML = `<pre class="sf-code-pre"><code>${esc(code)}</code></pre>`;
+    };
+    dialog.querySelector('[data-role="code-tabs"]').addEventListener('click', event => {
+      const tab = event.target.closest('.sf-code-tab');
+      if (tab) show(Number(tab.dataset.index));
+    });
+    dialog.querySelector('[data-role="copy-code"]').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(files[shown]?.code || '');
+        say(`Copied ${files[shown]?.path}.`);
+      } catch (error) {
+        say(`Could not copy: ${error.message}`, 'warning');
+      }
+    });
+
+    try {
+      const detail = await Api.getNovousStepCode(agent.agent_id);
+      if (!dialog.isConnected) return;
+      files = detail.files || [];
+      dialog.querySelector('[data-role="code-note"]').textContent = detail.note || '';
+      dialog.querySelector('[data-role="code-tabs"]').innerHTML = files.map((file, index) =>
+        `<button class="sf-code-tab" type="button" role="tab" data-index="${index}" aria-selected="false">${esc(file.path)}</button>`).join('');
+      dialog.querySelector('[data-role="copy-code"]').disabled = !files.length;
+      try {
+        const { loadMonaco } = await import('../codebuilder/codebuilder_editor.js');
+        const monaco = await loadMonaco();
+        if (!dialog.isConnected) return;
+        body.replaceChildren();
+        // A viewer: the editing helpers are off (their pending work also made quick tab switches
+        // reject with Monaco's "Canceled").
+        editor = monaco.editor.create(body, {
+          value: '', language: 'python', readOnly: true, domReadOnly: true, theme: 'vs-dark', automaticLayout: true,
+          minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: 'off',
+          fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", ariaLabel: `Python code of ${name}`,
+          occurrencesHighlight: 'off', selectionHighlight: false, quickSuggestions: false, hover: { enabled: false },
+          links: false, codeLens: false, contextmenu: false, renderValidationDecorations: 'off',
+        });
+      } catch {
+        editor = null;  // no Monaco: plain, read-only text
+      }
+      show(0);
+    } catch (error) {
+      if (!dialog.isConnected) return;
+      dialog.querySelector('[data-role="code-note"]').textContent = '';
+      body.innerHTML = `<p class="small text-danger">Could not load the code: ${esc(error.message)}</p>`;
+    }
+  }
+
   // --- New tool: the Tool Builder's wizard in a dialog; the tool it makes goes to the agent --------
   async function openToolWizard(agentId) {
     const found = agentId ? agentById(agentId) : null;
@@ -1722,6 +2101,8 @@ export function renderWorkspaceView(container, payload = null) {
     }
     if (act === 'show-new') { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }
     if (act === 'cancel-new') { newForm.classList.add('hidden'); newForm.reset(); }
+    // Needs no squad: it tests one micro agent on its own.
+    if (act === 'micro-test') { openMicroToolTest(container, { models: state.models, defaultModel: state.defaultModel }); return; }
     if (!state.draft) return;
     if (act === 'discard-draft') { await discardDraft(); return; }
     if (act === 'convert') {

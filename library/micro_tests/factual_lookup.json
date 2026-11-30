@@ -1,0 +1,54 @@
+{
+  "tool": "factual_lookup",
+  "cases": [
+    {
+      "name": "Transistor year",
+      "task": "Find the year the transistor was invented",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "query": "transistor"
+        },
+        "answer_contains": [
+          "1947"
+        ],
+        "status": "pass"
+      }
+    },
+    {
+      "name": "Made-up planet (no data)",
+      "task": "Find the population of the planet Zzqxvorlk-77",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "query": "Zzqxvorlk"
+        },
+        "answer_contains": []
+      }
+    },
+    {
+      "name": "Scholarly paper on microplastics",
+      "task": "Find one scholarly paper about microplastics in human blood and give its DOI",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "source": "scholar",
+          "query": "microplastics"
+        },
+        "answer_contains": [
+          "10."
+        ],
+        "status": "pass"
+      }
+    }
+  ]
+}

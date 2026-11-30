@@ -14,6 +14,8 @@ import { esc } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { loadMonaco } from '../codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from '../studio_paste_markdown.js';
+import { microColor } from '../micro/micro_colors.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
 import { executionOrder, idLockReason, NOVOUS_STEPS, safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
 import { agentReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import {
@@ -143,6 +145,11 @@ export function createSquadStarter(host, hooks) {
   let toolsSeq = 0;
   const toolsSections = new Map();  // "tool,tool" -> the "## Available Tools" section a save writes
   let disposed = false;
+  // Micro agents (micro_agents component): listed under the agent they belong to. When one is shown,
+  // the editor holds its YAML definition and agentId is '' (agent edits stop until an agent is chosen).
+  let micro = null;          // { id, target } of the micro agent being shown
+  let microDefs = {};        // id -> { id, name, role, focus, yaml, scope, ... } (GET /micro/agents)
+  let microTimer = null;
 
   // --- Small helpers -----------------------------------------------------------------------------
   const draft = () => hooks.getDraft();
@@ -189,6 +196,11 @@ export function createSquadStarter(host, hooks) {
   function showStatus() {
     clearTimeout(sayTimer);
     saying = false;
+    if (micro) {
+      statusLine.className = 'small text-muted';
+      statusLine.textContent = 'Micro agent YAML: Save micro agent writes it (it is not part of Save squad).';
+      return;
+    }
     const left = unfilledVariables(currentText());
     statusLine.className = 'small text-muted';
     statusLine.textContent = `${left.length ? `${left.length} unfilled [VARIABLE${left.length === 1 ? '' : 'S'}]` : 'Every placeholder is filled'}`
@@ -252,6 +264,12 @@ export function createSquadStarter(host, hooks) {
   }
 
   function onEditorChange() {
+    if (micro) {
+      if (pulling) return;
+      clearTimeout(microTimer);
+      microTimer = setTimeout(validateMicro, 600);
+      return;
+    }
     if (!agentId) return;
     if (!pulling) {
       pending.prompt = currentText();
@@ -333,6 +351,11 @@ export function createSquadStarter(host, hooks) {
   }
 
   function keepViewState() {
+    if (micro && editor) {
+      const entry = models.get(`${squadId}/micro:${micro.id}`);
+      if (entry && editor.getModel() === entry.model) entry.view = editor.saveViewState();
+      return;
+    }
     if (!editor || !agentId) return;
     const entry = models.get(`${squadId}/${agentId}`);
     if (entry && editor.getModel() === entry.model) entry.view = editor.saveViewState();
@@ -447,7 +470,7 @@ export function createSquadStarter(host, hooks) {
           <span class="small text-muted">${esc(entry.agentId)}${entry.inPipeline ? '' : ' · not in the pipeline'}</span></span>
         ${warnings ? `<span class="ss-warn-badge" title="${warnings} check${warnings === 1 ? '' : 's'} to look at in Setup"
           aria-label="${warnings} check${warnings === 1 ? '' : 's'}">${warnings}</span>` : ''}
-      </button></li>`;
+      </button>${microChildren(entry.agentId, agent.name || agent.agent_id)}</li>`;
     };
     const lead = roster.filter(entry => entry.kind === 'lead');
     const subs = roster.filter(entry => entry.kind === 'subagent');
@@ -458,9 +481,141 @@ export function createSquadStarter(host, hooks) {
       <ul class="ss-roster-list">${subs.map(item).join('') || '<li class="small text-muted">No sub-agents yet.</li>'}</ul>`;
   }
 
+  /** The micro agents of one agent, nested under its button: a branch line in each one's colour. */
+  function microChildren(target, targetName) {
+    const entries = draft()?.micro?.[target] || [];
+    if (!entries.length) return '';
+    const button = id => {
+      const d = microDefs[id];
+      const current = micro?.id === id && micro?.target === target;
+      return `<button type="button" class="ss-agent ss-micro${current ? ' is-current' : ''}" data-ss-micro="${esc(id)}"
+          data-ss-micro-target="${esc(target)}" aria-current="${current}" style="--micro:${microColor(id)}"
+          title="${esc(d ? `${d.name}: ${d.focus}` : `Unknown micro agent ${id}`)} (micro agent of ${esc(targetName)})">
+        <span class="ss-micro-dot" aria-hidden="true"></span>
+        <span class="ss-agent-text"><strong>${esc(d?.name || id)}</strong>
+          <span class="small text-muted">micro · ${esc(d?.role || 'unknown')}</span></span></button>`;
+    };
+    return `<ul class="ss-micro-list" aria-label="Micro agents of ${esc(targetName)}">${entries.map(entry => (Array.isArray(entry)
+      ? `<li class="ss-micro-pair" style="--micro:${microColor(entry[0])}">${button(entry[0])}<span class="ss-micro-par" title="A pair: both run in parallel">∥</span>${button(entry[1])}</li>`
+      : `<li style="--micro:${microColor(entry)}">${button(entry)}</li>`)).join('')}</ul>`;
+  }
+
+  async function loadMicroDefs() {
+    try {
+      const data = await Api.listMicroAgents(squadId);
+      microDefs = Object.fromEntries((data.micro_agents || []).map(d => [d.id, d]));
+    } catch {
+      microDefs = {};
+    }
+    if (dialog.open) renderRoster();
+  }
+
+  // --- A micro agent shown in the starter: its YAML in the editor, its details in the panel -------
+  async function showMicro(id, target) {
+    flush();
+    keepBuildInputs();
+    keepViewState();
+    closePopover();
+    agentId = '';
+    micro = { id, target };
+    if (!microDefs[id]) await loadMicroDefs();
+    const text = microDefs[id]?.yaml || '';
+    if (editor) {
+      const key = `${squadId}/micro:${id}`;
+      let entry = models.get(key);
+      if (!entry) {
+        entry = { model: monaco.editor.createModel(text, 'yaml'), view: null };
+        models.set(key, entry);
+      }
+      editor.setModel(entry.model);
+      if (entry.view) editor.restoreViewState(entry.view);
+      decorations = editor.deltaDecorations(decorations, []);
+    } else if (textarea) {
+      pulling = true;
+      textarea.value = text;
+      pulling = false;
+    }
+    renderAll();
+    validateMicro();
+  }
+
+  function renderMicroPanel() {
+    const d = microDefs[micro.id];
+    const target = agentOf(micro.target);
+    const pair = (draft()?.micro?.[micro.target] || []).find(entry => Array.isArray(entry) && entry.includes(micro.id));
+    const where = pair
+      ? `In a pair for the Lead (${esc(pair.map(id => microDefs[id]?.name || id).join(' ∥ '))}): after each sub-agent result both run in parallel and the Lead receives both answers.`
+      : `Attached to <strong>${esc(target?.name || micro.target)}</strong>: it runs in parallel with that agent's other micro agents on its result after every turn. A checker's fail sends the agent back with the reasons.`;
+    panel.innerHTML = `<div class="ss-micro-head" style="--micro:${microColor(micro.id)}">
+        <span class="ss-micro-dot" aria-hidden="true"></span><h3>${esc(d?.name || micro.id)}</h3>
+        <span class="small text-muted">micro agent${d ? ` · ${esc(d.role)} · ${esc(d.scope)}` : ''}</span></div>
+      <p class="small">${where}</p>
+      ${d ? `<p class="small"><strong>Its one job:</strong> ${esc(d.focus)}</p>
+        <p class="small text-muted">Input: ${esc(d.input)} (up to ${d.max_items}) · Tools: ${d.tools.length ? esc(d.tools.join(', ')) : 'none'} ·
+          Model: ${esc(d.model)} · Policy: ${d.policy.attempts} attempts, then ${esc(d.policy.on_exhausted)}</p>`
+        : '<p class="small text-danger">No micro agent with this id: write its YAML on the right and save it.</p>'}
+      <div class="ss-micro-actions">
+        <button class="btn btn-sm btn-primary" type="button" data-ss-act="micro-save">Save micro agent</button>
+        <button class="btn btn-sm" type="button" data-ss-act="micro-test" title="Run it once on a pasted result">Test…</button>
+      </div>
+      <div class="ss-micro-check small" data-ss="micro-check">Checking…</div>
+      <div class="ss-field-head"><span class="small">The prompt it gets</span>
+        <span class="small text-muted">the generic micro agent prompt, filled from the YAML</span></div>
+      <pre class="ss-micro-prompt" data-ss="micro-prompt"></pre>`;
+  }
+
+  async function validateMicro() {
+    if (!micro) return;
+    const shown = micro.id;
+    try {
+      const result = await Api.validateMicroAgent(currentText());
+      if (micro?.id !== shown) return;
+      const box = panel.querySelector('[data-ss="micro-check"]');
+      if (box) {
+        const lines = [...result.problems.map(p => `<li class="text-danger">${esc(p)}</li>`),
+          ...result.warnings.map(w => `<li class="text-warning">${esc(w)}</li>`)];
+        box.innerHTML = `${result.ok ? '<span class="text-success">Valid.</span>' : '<strong class="text-danger">Not valid yet:</strong>'}${lines.length ? `<ul>${lines.join('')}</ul>` : ''}`;
+      }
+      const pre = panel.querySelector('[data-ss="micro-prompt"]');
+      if (pre) pre.textContent = result.prompt || '(fix the problems to see the prompt)';
+    } catch (error) {
+      const box = panel.querySelector('[data-ss="micro-check"]');
+      if (box) box.textContent = `Could not check it: ${error.message}`;
+    }
+  }
+
+  async function saveMicro() {
+    if (!micro) return;
+    const text = currentText();
+    const id = (text.match(/^id:\s*([a-z0-9-]+)/m) || [])[1] || micro.id;
+    const scope = microDefs[micro.id]?.scope === 'squad' ? squadId : null;
+    try {
+      const saved = await Api.saveMicroAgent(id, text, scope);
+      await loadMicroDefs();
+      say(`Saved micro agent ${saved.id}${scope ? ' in this squad' : ' to the shared library'}.`, 'success');
+      if (saved.id !== micro.id) say(`Saved as ${saved.id}; the squad still points to ${micro.id}.`, 'warning', 10000);
+      renderMicroPanel();
+      validateMicro();
+    } catch (error) {
+      say(`Could not save the micro agent: ${error.message}`, 'danger', 12000);
+    }
+  }
+
   function renderHead() {
     const d = draft();
     const current = design();
+    dialog.querySelector('.ss-tabs').hidden = Boolean(micro);
+    for (const act of ['load-template', 'add-section', 'output-format', 'tidy']) {
+      const button = dialog.querySelector(`[data-ss-act="${act}"]`);
+      if (button) button.disabled = Boolean(micro);
+    }
+    if (micro) {
+      const name = microDefs[micro.id]?.name || micro.id;
+      const of = agentOf(micro.target);
+      $('squad').textContent = d ? `${d.name} · Micro agent: ${name} (of ${of?.name || micro.target})` : '';
+      $('prompt-title').textContent = `Micro agent YAML · ${name}`;
+      return;
+    }
     $('squad').textContent = d ? `${d.name}${current ? ` · ${current.kind === 'lead' ? 'Lead' : 'Sub-agent'}: ${current.name}` : ''}` : '';
     $('prompt-title').textContent = current ? `Prompt · ${current.name}` : 'Prompt';
     dialog.querySelectorAll('[data-ss-tab]').forEach(tab => {
@@ -717,6 +872,7 @@ export function createSquadStarter(host, hooks) {
   }
 
   function renderPanel() {
+    if (micro) { renderMicroPanel(); return; }
     if (!agentOf()) { panel.innerHTML = '<p class="small text-muted">Choose an agent on the left.</p>'; return; }
     if (ui().tab === 'build') renderBuild();
     else { renderSetup(); highlightSection(''); }
@@ -766,6 +922,7 @@ export function createSquadStarter(host, hooks) {
       pipeline: current.kind === 'lead' ? pipelineText(d) : '',
       askStep: d.members.some(member => member.agent_id === 'questionnaire'),
       saveStep: d.members.some(member => member.agent_id === 'save-file'),
+      buildStep: d.members.some(member => member.agent_id === 'build-references'),
       checkStep: d.members.some(member => member.agent_id === 'check-citations'),
       ...extra,
     };
@@ -1235,6 +1392,12 @@ export function createSquadStarter(host, hooks) {
 
   // --- Switching agents, opening and closing -----------------------------------------------------
   async function showAgent(id) {
+    if (micro) {
+      keepViewState();
+      clearTimeout(microTimer);
+      micro = null;
+      agentId = '';
+    }
     if (id !== agentId) {
       flush();
       keepBuildInputs();
@@ -1279,16 +1442,28 @@ export function createSquadStarter(host, hooks) {
     if (event.key === 'Enter' && event.target.dataset?.ssField === 'description') event.preventDefault();
   });
 
+  // A press on a micro agent must not move the focus first: leaving a field re-renders the roster,
+  // which would replace the button before the click lands.
+  dialog.addEventListener('mousedown', event => {
+    if (event.target.closest('[data-ss-micro]')) event.preventDefault();
+  });
+
   dialog.addEventListener('click', async event => {
     const button = event.target.closest('button');
     if (!button || !dialog.contains(button)) return;
     const data = button.dataset;
+    if (data.ssMicro) { await showMicro(data.ssMicro, data.ssMicroTarget); return; }
     if (data.ssAgent) { await showAgent(data.ssAgent); return; }
     if (data.ssTab) {
       keepBuildInputs();
       ui().tab = data.ssTab;
       remember();
       renderAll();
+      return;
+    }
+    if (data.ssAct === 'micro-save') { saveMicro(); return; }
+    if (data.ssAct === 'micro-test' && micro) {
+      openMicroMaker(dialog, { microId: micro.id, squadId, onSaved: () => loadMicroDefs() });
       return;
     }
     if (data.ssDraft) { draftWithAi(data.ssDraft); return; }
@@ -1539,6 +1714,7 @@ export function createSquadStarter(host, hooks) {
         agentId = '';
       }
       renderModels();
+      loadMicroDefs();
       if (!dialog.open) dialog.showModal();
       await ensureEditor();
       if (disposed) return;
@@ -1550,6 +1726,7 @@ export function createSquadStarter(host, hooks) {
     /** The builder changed the squad (a save, a new tool): show its current state. */
     refresh() {
       if (!dialog.open) return;
+      if (micro) { loadMicroDefs(); renderRoster(); return; }
       flush();
       if (!agentOf()) { agentId = rosterOrder(draft())[0]?.agentId || ''; }
       showAgentText();
@@ -1563,6 +1740,7 @@ export function createSquadStarter(host, hooks) {
       if (entry) { models.delete(`${squadId}/${oldId}`); models.set(`${squadId}/${newId}`, entry); }
       if (uiState.has(oldId)) { uiState.set(newId, uiState.get(oldId)); uiState.delete(oldId); }
       if (agentId === oldId) agentId = newId;
+      if (micro?.target === oldId) micro.target = newId;
     },
     dispose() {
       if (disposed) return;

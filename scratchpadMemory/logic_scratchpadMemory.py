@@ -434,7 +434,8 @@ class SquadScratchpadService:
     MAX_CONTENT_CHARS = CodeScratchpadService.MAX_CONTENT_CHARS
     # Lead-driven squads add the context each model call received, Lead decisions, task
     # assignments and member results. The coding scratchpad's kinds are unchanged.
-    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result"}
+    # "check": what a sub-agent's micro agents (or the Lead's micro pairs) concluded about a result.
+    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result", "check"}
 
     def __init__(self):
         self._lock = threading.RLock()

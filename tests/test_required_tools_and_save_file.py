@@ -13,6 +13,8 @@ from core_engine import logic_core_engine
 from core_engine.logic_core_engine import Agent, agent_library
 from core_engine.schemas_core_engine import AgentProfile
 from file_manager.logic_file_manager import file_backend
+from novous_steps import ToolResult
+from novous_steps.steps.check_citations import citation_problems
 from orchestration import logic_orchestration
 from orchestration.logic_orchestration import (
     LeadPattern, RequiredToolNotCalled, subagent_runner, usage_event_data,
@@ -339,14 +341,14 @@ FAKE_REFS = REAL + ("\n\nAronne, L. J. (2017). Time-restricted feeding. Nutritio
 
 
 def test_the_citation_check_finds_references_no_tool_returned():
-    assert LeadPattern.citation_problems(REAL, EVIDENCE) == ([], 2)
-    problems, checked = LeadPattern.citation_problems(FAKE_REFS, EVIDENCE)
+    assert citation_problems(REAL, EVIDENCE) == ([], 2)
+    problems, checked = citation_problems(FAKE_REFS, EVIDENCE)
     assert checked == 4 and len(problems) == 2
     assert "10.1016/j.nut.2017.03.012 was not returned by any tool" in problems[0]
     assert problems[1].startswith("- Varady, K. A. (2011)") and "has no DOI or URL" in problems[1]
-    assert LeadPattern.citation_problems("No list here.", EVIDENCE) == (["There is no REFERENCES section to check."], 0)
+    assert citation_problems("No list here.", EVIDENCE) == (["There is no REFERENCES section to check."], 0)
     one_per_line = REAL.replace("\n\nMicroplastics.", "\nMicroplastics.")
-    assert LeadPattern.citation_problems(one_per_line, EVIDENCE) == ([], 2)
+    assert citation_problems(one_per_line, EVIDENCE) == ([], 2)
 
 
 def test_a_failed_check_sends_the_writer_back_with_the_problems_then_the_review_is_saved(library, lead, files, monkeypatch):
@@ -360,7 +362,8 @@ def test_a_failed_check_sends_the_writer_back_with_the_problems_then_the_review_
                                edges=[["START", "writer"], ["writer", "check-citations"], ["check-citations", "writer"],
                                       ["check-citations", "save-file"], ["save-file", "FINISH"]]),
     ))
-    monkeypatch.setattr(logic_orchestration, "tool_evidence", lambda trace_id: EVIDENCE)
+    monkeypatch.setattr(logic_orchestration, "tool_results",
+                        lambda trace_id: (ToolResult("factual_lookup", EVIDENCE),))
     prompts, replies = [], [FAKE_REFS, REAL]
     monkeypatch.setattr(subagent_runner, "run_agent_turn",
                         lambda agent_id, prompt, *a, **k: prompts.append(prompt) or replies.pop(0))
@@ -369,10 +372,11 @@ def test_a_failed_check_sends_the_writer_back_with_the_problems_then_the_review_
                   delegate("save-file", "Save the review"), finish(), FINAL])
     trace_id = run().trace_id
     results = [entry["content"] for entry in entries(trace_id, "result")]
-    assert results[1].startswith("Failed: 2 of 4 references in T1 (writer) could not be verified:")
+    assert results[1].startswith("Failed: The citation check found 2 problems in T1 (writer) (4 references checked):")
     assert "Problems the citation check found in your last result (T2)" in prompts[1]
     assert "10.1016/j.nut.2017.03.012 was not returned by any tool" in prompts[1], "the writer is shown the problems"
-    assert results[3] == "Citation check passed: all 2 references in T3 (writer) carry a DOI or URL that a tool returned in this run."
+    assert results[3] == ("Citation check passed: all 2 references in T3 (writer) carry a DOI or URL that a tool "
+                          "returned in this run, none is listed twice, and every in-text citation has a reference.")
     assert (files / "squad_reports" / expected_name()).read_text(encoding="utf-8") == REAL, "the fixed review is saved"
     # After the failed check, the loop edge back to the writer was open to the Lead.
     assert "writer" in json.dumps(model.calls[2]["format"]["properties"]["agent"]["enum"])
@@ -382,3 +386,8 @@ def test_tool_results_are_recorded_per_run():
     logic_orchestration.record_tool_evidence("tr_evidence", ["first result", "", "second result"])
     assert logic_orchestration.tool_evidence("tr_evidence") == "first result\nsecond result"
     logic_orchestration.record_tool_evidence(None, ["ignored"])
+    # With the tool's name; notepad reads hold what models wrote, so they are not evidence.
+    logic_orchestration.record_tool_evidence("tr_named", [("factual_lookup", "{}"), ("read_squad_scratchpad", "10.1/x")])
+    assert logic_orchestration.tool_results("tr_named") == (ToolResult("factual_lookup", "{}"),
+                                                            ToolResult("read_squad_scratchpad", "10.1/x"))
+    assert logic_orchestration.tool_evidence("tr_named") == "{}"
