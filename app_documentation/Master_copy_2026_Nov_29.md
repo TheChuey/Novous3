@@ -1,8 +1,8 @@
 # Novous — Master Copy
 
-Complete source copy of the Novous repository — 209 files.
-Date: 2026-11-28
-Commit: b42d0a2
+Complete source copy of the Novous repository — 255 files.
+Date: 2026-11-29
+Commit: 43b6b27
 
 ## `README.md`
 ````markdown
@@ -101,6 +101,8 @@ jinja2>=3.1.3
 python-multipart>=0.0.9
 PyYAML>=6.0
 pytest>=8.0
+ddgs>=9.0
+trafilatura>=2.0
 
 ```
 
@@ -2014,7 +2016,8 @@ def api_set_agent_tools(kind: AgentDefinitionKind, agent_id: str, req: AgentTool
 @router.put("/api/agent-reminder/{kind}/{agent_id}")
 def api_set_agent_reminder(kind: AgentDefinitionKind, agent_id: str, req: AgentReminderRequest):
     try:
-        return agent_library.set_agent_reminder(kind, agent_id, req.remind_every_turn, req.tool_reminder)
+        return agent_library.set_agent_reminder(kind, agent_id, req.remind_every_turn, req.tool_reminder,
+                                                req.require_tool_call)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -2268,7 +2271,7 @@ Whenever you provide or revise Python code, call `send_code_to_editor` with the 
     def _render_frontmatter(self, meta: dict) -> str:
         lines = ["---"]
         for key in ["id", "name", "description", "mode", "model", "squad", "environment", "environment_name",
-                    "version", "max_tool_rounds", "remind_every_turn", "tool_reminder"]:
+                    "version", "max_tool_rounds", "remind_every_turn", "tool_reminder", "require_tool_call"]:
             if key not in meta:
                 continue
             value = meta[key]
@@ -2679,6 +2682,9 @@ FORCED_RETRIEVAL_AGENTS = frozenset({"rag-presenter", "knowledge"})
 
 # The agent whose tool call is running, so shared tools can record who wrote what.
 _CURRENT_AGENT_ID: ContextVar[str] = ContextVar("current_agent_id", default="")
+# Called after every successful tool call with (trace_id, agent_id, tool, args, result_text), so a
+# squad run can keep live evidence of what each tool really returned (orchestration registers one).
+TOOL_RESULT_HOOKS: list[Callable[[str, str, str, Any, str], None]] = []
 # The chat session whose turn is running; chat scratchpad tools read and write under it.
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("current_session_id", default="")
 MODEL_INFERENCE_LOCK = threading.RLock()
@@ -3112,6 +3118,7 @@ class AgentLibrary:
                 **({"pinned_tools": [str(tool) for tool in meta["pinned_tools"]]} if meta.get("pinned_tools") else {}),
                 **({"remind_every_turn": bool(meta["remind_every_turn"])} if "remind_every_turn" in meta else {}),
                 **({"tool_reminder": str(meta["tool_reminder"])} if "tool_reminder" in meta else {}),
+                **({"require_tool_call": True} if meta.get("require_tool_call") else {}),
             },
         )
 
@@ -3517,10 +3524,12 @@ class AgentLibrary:
         return self.get_agent_tools(kind, agent_id)
 
     def set_agent_reminder(self, kind: str, agent_id: str, remind_every_turn: bool,
-                           tool_reminder: str = "") -> dict:
-        """Rewrite the ``remind_every_turn``/``tool_reminder`` keys, leaving the rest of the file
-        intact. ``prepare_agent_message`` appends ``tool_reminder`` to the end of the agent's user
-        message every turn when ``remind_every_turn`` is set and a reminder is present."""
+                           tool_reminder: str = "", require_tool_call: bool | None = None) -> dict:
+        """Rewrite the ``remind_every_turn``/``tool_reminder`` keys (and ``require_tool_call`` unless
+        it is None), leaving the rest of the file intact. ``prepare_agent_message`` appends
+        ``tool_reminder`` to the end of the agent's user message every turn when
+        ``remind_every_turn`` is set and a reminder is present; ``require_tool_call`` makes a reply
+        without a tool call get a correction (and, in squads, a fresh retry and then a failed task)."""
         path = self._definition_file(kind, agent_id)
         agent_id = path.stem
         text = path.read_text(encoding="utf-8")
@@ -3535,18 +3544,26 @@ class AgentLibrary:
         reminder_block = yaml.safe_dump({"tool_reminder": reminder}, default_flow_style=False,
                                         sort_keys=False, allow_unicode=True).rstrip("\n").split("\n") if reminder else []
         lines = self._replace_top_level_key(lines, start, end, "tool_reminder", reminder_block)
+        if require_tool_call is not None:
+            start, end = self._yaml_bounds(kind, lines)
+            lines = self._replace_top_level_key(lines, start, end, "require_tool_call",
+                                                [f"require_tool_call: {'true' if require_tool_call else 'false'}"])
         updated = newline.join(lines) + (newline if text.endswith(("\n", "\r")) else "")
 
         # Never write a file whose YAML no longer parses to exactly what was requested.
         before = self._load_definition_yaml(kind, text)
         data = self._load_definition_yaml(kind, updated)
-        untouched = {key for key in before if key not in ("remind_every_turn", "tool_reminder")}
+        changed = ("remind_every_turn", "tool_reminder") + (("require_tool_call",) if require_tool_call is not None else ())
+        untouched = {key for key in before if key not in changed}
         if bool(data.get("remind_every_turn", False)) != remind_every_turn or (
             str(data.get("tool_reminder") or "") != reminder
-        ) or any(data.get(key) != before[key] for key in untouched):
+        ) or (require_tool_call is not None and bool(data.get("require_tool_call", False)) != require_tool_call) or (
+            any(data.get(key) != before[key] for key in untouched)
+        ):
             raise ValueError("Could not update the reminder without changing other YAML; edit the file directly.")
         path.write_text(updated, encoding="utf-8", newline="")
-        return {"agent_id": agent_id, "remind_every_turn": remind_every_turn, "tool_reminder": reminder}
+        return {"agent_id": agent_id, "remind_every_turn": remind_every_turn, "tool_reminder": reminder,
+                "require_tool_call": bool(data.get("require_tool_call", False))}
 
 
 # --- Runtime -----------------------------------------------------------------------
@@ -3601,6 +3618,17 @@ class Agent:
         # have (small models reply {"name": "report_success", ...} after writing their work into a
         # note) gets one correction asking for the result itself, instead of becoming the result.
         self.correct_fake_calls = False
+        # `require_tool_call: true` in the agent's definition: a final reply in a turn that called
+        # none of the required tools gets one correction (ending with the agent's own tool_reminder);
+        # a second such reply sets missed_required_tool, and the caller decides what happens to it
+        # (squad runs retry once in a fresh turn, then fail the task and discard the reply).
+        extras = profile.extras if isinstance(profile.extras, dict) else {}
+        self.require_tool_call = bool(extras.get("require_tool_call", False))
+        self.tool_reminder = str(extras.get("tool_reminder") or "").strip()
+        # The tools that count (squad runs: the agent's own listed tools, not the notepad tools
+        # Novous adds); None means any tool the agent has.
+        self.required_tool_names: set[str] | None = None
+        self.missed_required_tool = False
 
     def _partial_reply(self) -> str:
         return next((str(m.get("content") or "") for m in reversed(self.messages)
@@ -3643,12 +3671,16 @@ class Agent:
         tool_failures = sum(self.failures.get(kind, 0) for kind in self.TOOL_FAILURE_KINDS)
         rounds_exhausted = self.failures.get("rounds_exhausted", 0) > 0
         model_error = self.failures.get("model_error", 0) > 0
+        # Only agents with require_tool_call record this: they replied without calling their tools.
+        no_tool_call = self.failures.get("no_tool_call", 0) > 0
 
         window_level, flags = context_window.window_status(percent_peak)
         if tool_failures:
             flags.append("tool_failures")
         if self.failures.get("unknown_tool", 0):
             flags.append("unknown_tool")
+        if no_tool_call:
+            flags.append("no_tool_calls")
         if rounds_exhausted:
             flags.append("rounds_exhausted")
         if model_error:
@@ -3661,7 +3693,7 @@ class Agent:
 
         if window_level == "crit" or rounds_exhausted or model_error:
             level = "crit"
-        elif window_level == "warn" or tool_failures or self.tools_dropped or self.tools_missing:
+        elif window_level == "warn" or tool_failures or no_tool_call or self.tools_dropped or self.tools_missing:
             level = "warn"
         else:
             level = "ok"
@@ -3762,6 +3794,22 @@ class Agent:
         tools = ", ".join(sorted(self.tools)) or "none"
         return (f"There is no tool named {missing}. Your tools are: {tools}. If your work is done, reply "
                 "with the result itself, the full content, as plain text. Do not write a function call.")
+
+    def _active_required_tools(self) -> set[str]:
+        """The required tools this agent can actually call; empty turns the check off (nothing to call)."""
+        if not self.require_tool_call:
+            return set()
+        wanted = set(self.tools) if self.required_tool_names is None else set(self.required_tool_names)
+        return wanted & set(self.tools)
+
+    def _tool_call_correction(self, required: set[str]) -> str:
+        """The one message an agent with require_tool_call gets after replying without its tools.
+        It ends with the agent's own tool_reminder, so that wording is the last thing it reads."""
+        tools = ", ".join(sorted(required))
+        text = (f"You replied without calling any of your tools, so your answer is not based on real data. "
+                f"Your tools are: {tools}. Call the tool now, then reply based only on what it returns. "
+                "Do not write the result from memory.")
+        return f"{text}\n\n[Reminder] {self.tool_reminder}" if self.tool_reminder else text
 
     def _extract_text_tool_calls(self, content: str) -> List[dict]:
         text = (content or "").strip()
@@ -3983,6 +4031,11 @@ class Agent:
         if getattr(tool_func, "display_output", False) and isinstance(result, str):
             event["display"] = result
         self.tool_events.append(event)
+        for hook in TOOL_RESULT_HOOKS:
+            try:
+                hook(trace_id, agent_id or self.profile.id, tool_name, args, result_text)
+            except Exception:  # evidence keeping must never break a tool call
+                pass
         if trace_context:
             log_tool_end("success", elapsed())
             if name in SCRATCHPAD_TOOLS:
@@ -4018,6 +4071,9 @@ class Agent:
             return reply
 
         corrected = False
+        required = self._active_required_tools()
+        called_required, nudged = False, False
+        self.missed_required_tool = False
         for round_index in range(1, self.max_tool_rounds + 1):
             estimate = context_window.estimate_request(self.messages, self.tool_schema_text())
             res = self._guarded_chat(
@@ -4043,8 +4099,19 @@ class Agent:
                     corrected = True
                     self.messages.append({"role": "user", "content": self._fake_call_correction(fake)})
                     continue
+                if required and not called_required:
+                    if not nudged and round_index < self.max_tool_rounds:
+                        # Once per turn: send it back to its tools, repeating its own reminder last.
+                        nudged = True
+                        self.note_failure("no_tool_call", "", "Replied without calling any of its tools.")
+                        self.messages.append({"role": "user", "content": self._tool_call_correction(required)})
+                        continue
+                    self.missed_required_tool = True
+                    self.note_failure("no_tool_call", "", "Replied again without calling any of its tools.")
                 return self._format_rag_presenter_reply(content)
 
+            if any(str((call.get("function") or {}).get("name") or "") in required for call in tool_calls):
+                called_required = True
             origin = "native" if native_calls else "text_json"
             for call in tool_calls:
                 tool_name = call["function"]["name"]
@@ -4212,6 +4279,12 @@ class ToolCatalog:
         "json_file_path": "Path to a JSON file in the workspace containing the questions.",
         "timeout_seconds": "How long to wait for an answer in seconds. Default 300.",
         "max_bytes": "Maximum number of bytes to read.",
+        "search_term": "The words to search the web for, for example: Hubble Space Telescope history.",
+        "search": "Which sites to search: factual (default), wikipedia, reference, news, data, science, or general.",
+        "max_results": "Maximum number of results to return, as a number. Default given in the tool.",
+        "urls": "The web links to read: a JSON list, the URL finder's result, or text containing http links. At most 5 are read.",
+        "max_chars_per_page": "Most characters of text to keep from each page, 500 to 5000. Default 2500.",
+        "source": "Where to look: wikipedia (default), wikidata, scholar, arxiv, pubmed, worldbank, books, or news.",
     }
 
     def _prompt_entries(self) -> dict[str, dict]:
@@ -5580,7 +5653,8 @@ The sources JSON looks like::
 A source listed in **either** file supplies both kinds: ``*.md`` files are primary agents and
 ``*.yaml`` files are sub-agents. Relative entries resolve against the repo root;
 ``%VARS%``/``$VARS`` and ``~`` expand. Folders are scanned recursively (hidden folders,
-``__pycache__``, ``node_modules``, ``venv`` and ``.git`` are skipped), and from an extra source
+``__pycache__``, ``node_modules``, ``venv``, ``.git`` and the micro agent folders ``micro_agents``
+and ``micro`` are skipped), and from an extra source
 only files that look like definitions count: Markdown that opens with a ``---`` frontmatter
 block, YAML that is a mapping with a ``prompt`` key. In the built-in library every YAML file
 counts (so a broken one is reported) and Markdown needs the frontmatter (so a README is not an
@@ -5605,7 +5679,9 @@ SUBAGENT_PATHS_FILE = "subagent_paths.json"
 DEFINITION_SUFFIXES = (".md", ".yaml")
 DEFAULT_FOLDER = "uncategorized"
 _FOLDER_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-PRUNED_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git"})
+# micro_agents (library/micro_agents/) and micro (library/squads/<id>/micro/) hold micro agent
+# definitions, which are YAML too but are not sub-agents (micro_agents component).
+PRUNED_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git", "micro_agents", "micro"})
 MAX_DEFINITION_BYTES = 1_000_000
 
 # path -> (mtime, size, looks like a definition)
@@ -5956,7 +6032,7 @@ system_health = SystemHealthService()
 """Core-engine data contracts: agent profiles, chat/session requests and tool metadata."""
 
 from dataclasses import dataclass, field
-from typing import Callable, List, Literal, TypedDict
+from typing import Callable, List, Literal, Optional, TypedDict
 
 from pydantic import BaseModel, Field
 
@@ -6026,6 +6102,8 @@ class AgentToolsRequest(BaseModel):
 class AgentReminderRequest(BaseModel):
     remind_every_turn: bool = False
     tool_reminder: str = Field(default="", max_length=2000)
+    # None leaves the agent's require_tool_call setting as it is.
+    require_tool_call: Optional[bool] = None
 
 
 class ChatRequest(BaseModel):
@@ -8791,6 +8869,24 @@ body.codebuilder-modal-open {
 .ss-flag-line { background: rgba(245, 158, 11, .14); }
 .ss-flag-gutter { background: var(--warning); width: 3px !important; margin-left: 3px; }
 
+/* Micro agents in the roster: nested under the agent they belong to, a branch line in their colour */
+.ss-micro-list { list-style: none; margin: .25rem 0 0 .9rem; padding: 0 0 0 .7rem; display: grid; gap: .25rem; border-left: 2px solid var(--border-color); }
+.ss-micro-list > li { position: relative; display: flex; align-items: center; gap: .25rem; }
+.ss-micro-list > li::before { content: ""; position: absolute; left: -.7rem; top: 50%; width: .6rem; border-top: 2px solid var(--micro); }
+.ss-agent.ss-micro { padding: .25rem .45rem; border-left: 3px solid var(--micro); }
+.ss-agent.ss-micro .ss-agent-text strong { font-size: .82rem; }
+.ss-agent.ss-micro.is-current { box-shadow: inset 3px 0 0 var(--micro); border-color: var(--micro); }
+.ss-micro-dot { flex: none; width: .6rem; height: .6rem; border-radius: 50%; background: var(--micro); }
+.ss-micro-pair .ss-agent.ss-micro { min-width: 0; }
+.ss-micro-par { color: var(--micro); font-weight: 700; }
+.ss-micro-head { display: flex; align-items: center; gap: .5rem; border-left: 4px solid var(--micro); padding-left: .5rem; margin-bottom: .4rem; }
+.ss-micro-head h3 { margin: 0; font-size: 1rem; }
+.ss-micro-actions { display: flex; gap: .4rem; margin: .5rem 0; }
+.ss-micro-check ul { margin: .25rem 0 .5rem; padding-left: 1.1rem; }
+.ss-micro-prompt { white-space: pre-wrap; word-break: break-word; font-size: .78rem; background: rgba(127, 127, 127, .08); padding: .5rem; border-radius: 4px; max-height: 360px; overflow: auto; }
+.ss-tabs[hidden] { display: none; }
+.ss-prompt-bar button:disabled { opacity: .45; }
+
 ```
 
 ## `frontend/static/css/squads.css`
@@ -10400,6 +10496,14 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .sf-tool-dialog-head { display: flex; align-items: center; gap: .75rem; padding: .7rem 1rem; border-bottom: 1px solid var(--border-color); }
 .sf-tool-dialog-head h3 { margin: 0; font-size: 1rem; }
 .sf-tool-dialog-body { flex: 1; overflow: auto; padding: 1rem; }
+/* View Python code: one tab per file, the code read-only below */
+.sf-code-tabs { display: flex; flex-wrap: wrap; gap: .25rem; padding: .5rem 1rem 0; border-bottom: 1px solid var(--border-color); }
+.sf-code-tab { padding: .35rem .7rem; font: inherit; font-size: .8rem; color: var(--text-muted); background: transparent;
+  border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; cursor: pointer; }
+.sf-code-tab:hover { color: var(--text-main); }
+.sf-code-tab[aria-selected="true"] { color: var(--text-main); background: var(--bg-dark); border-color: var(--border-color); }
+.sf-code-body { flex: 1; min-height: 0; overflow: auto; background: var(--bg-dark); }
+.sf-code-pre { margin: 0; padding: .75rem 1rem; font: 13px/1.45 'Cascadia Code', 'Fira Code', Consolas, monospace; white-space: pre; }
 /* Canvas: connect handles, step numbers, the delete shortcut, the Lead placeholder and drop feedback */
 .sf-port { fill: var(--bg-card); stroke: var(--primary); stroke-width: 2; cursor: crosshair; opacity: .6; }
 .sf-node:hover .sf-port { opacity: 1; }
@@ -10450,6 +10554,115 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .sf-field-hint { margin: -.2rem 0 .4rem; }
 .sf-check.is-info { color: var(--text-muted); }
 .sf-check .sf-fix { margin-left: .4rem; padding: 0 .4rem; }
+
+/* Test a micro agent (frontend/static/js/micro/micro_test.js) */
+.mt-body { flex: 1; display: grid; grid-template-columns: minmax(280px, 360px) 1fr; gap: 1rem; padding: 1rem; overflow: hidden; }
+.mt-form { display: flex; flex-direction: column; gap: .35rem; overflow: auto; padding-right: .25rem; }
+.mt-tools-head { margin-top: .3rem; }
+.mt-tools { display: flex; flex-direction: column; gap: .15rem; max-height: 170px; overflow: auto; border: 1px solid var(--border-color); border-radius: 6px; padding: .4rem; }
+.mt-tool { display: flex; align-items: center; gap: .4rem; font-size: .85rem; cursor: pointer; }
+.mt-tool[hidden] { display: none; }
+.mt-fieldset { border: 1px solid var(--border-color); border-radius: 6px; padding: .4rem .6rem .6rem; margin: .4rem 0 0; display: flex; flex-direction: column; gap: .3rem; }
+.mt-fieldset legend { float: none; width: auto; padding: 0 .3rem; margin: 0; font-size: .8rem; }
+.mt-actions { display: flex; align-items: center; gap: .5rem; margin-top: .3rem; }
+.mt-cases-head { display: flex; align-items: center; margin-top: .6rem; }
+.mt-cases { display: flex; flex-direction: column; gap: .25rem; }
+.mt-case { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
+.mt-case-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mt-main { display: flex; flex-direction: column; overflow: hidden; }
+.mt-tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border-color); margin-bottom: .6rem; }
+.mt-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: inherit; padding: .35rem .8rem; opacity: .75; }
+.mt-tabs button[aria-selected="true"] { border-bottom-color: #4493f8; opacity: 1; font-weight: 600; }
+.mt-pane { flex: 1; overflow: auto; padding-right: .25rem; }
+.mt-badge { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .72rem; font-weight: 600; text-transform: uppercase; white-space: nowrap; }
+.mt-ok { background: rgba(46, 160, 67, .2); color: #3fb950; }
+.mt-warn { background: rgba(210, 153, 34, .2); color: #d29922; }
+.mt-bad { background: rgba(248, 81, 73, .2); color: #f85149; }
+.mt-info { background: rgba(110, 118, 129, .2); }
+.mt-answer { white-space: pre-wrap; margin: .1rem 0 .4rem; }
+.mt-problems { margin: .3rem 0; padding-left: 1.2rem; font-size: .85rem; color: #d29922; }
+.mt-run-head { display: flex; flex-direction: column; gap: .3rem; margin-bottom: .6rem; }
+.mt-run-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+/* The flow: one card per step, joined by a line, coloured by who acts */
+.mt-flow { list-style: none; padding: 0 0 0 1rem; margin: 0; border-left: 2px solid var(--border-color); display: flex; flex-direction: column; gap: .55rem; }
+.mt-node { position: relative; border: 1px solid var(--border-color); border-left-width: 4px; border-radius: 6px; padding: .45rem .6rem; }
+.mt-node::before { content: ""; position: absolute; left: calc(-1rem - 7px); top: .8rem; width: 12px; height: 12px; border-radius: 50%; background: var(--border-color); }
+.mt-llm { border-left-color: #a371f7; } .mt-llm::before { background: #a371f7; }
+.mt-py { border-left-color: #4493f8; } .mt-py::before { background: #4493f8; }
+.mt-run { border-left-color: #3fb950; } .mt-run::before { background: #3fb950; }
+.mt-end { border-left-color: #d29922; } .mt-end::before { background: #d29922; }
+.mt-node-head { display: flex; align-items: center; gap: .5rem; margin-bottom: .2rem; }
+.mt-actor { font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; opacity: .7; min-width: 5.5rem; }
+.mt-retry { list-style: none; font-size: .8rem; color: #d29922; padding-left: .2rem; }
+.mt-next { color: #3fb950; }
+.mt-sent { margin-top: .25rem; }
+.mt-sent summary { cursor: pointer; }
+.mt-node pre, .mt-spec pre { margin: .15rem 0 0; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: .78rem; background: rgba(127, 127, 127, .08); padding: .4rem; border-radius: 4px; }
+.mt-expect { margin-top: .4rem; }
+.mt-cmp { width: 100%; border-collapse: collapse; font-size: .8rem; margin-top: .15rem; }
+.mt-cmp th, .mt-cmp td { border: 1px solid var(--border-color); padding: .2rem .4rem; text-align: left; vertical-align: top; word-break: break-word; }
+.mt-table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+.mt-table th, .mt-table td { border-bottom: 1px solid var(--border-color); padding: .35rem .4rem; text-align: left; vertical-align: top; }
+.mt-table tbody tr { cursor: pointer; }
+.mt-table tbody tr:hover, .mt-table tr.mt-current { background: rgba(68, 147, 248, .12); }
+.mt-table code { font-size: .75rem; word-break: break-word; }
+.mt-spec { margin-bottom: 1.2rem; }
+.mt-spec h4 { font-size: .9rem; margin: 0 0 .4rem; }
+.mt-spec-cols { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
+.mt-shape { font-size: .82rem; padding-left: 1.1rem; margin: .2rem 0; }
+@media (max-width: 900px) { .mt-body { grid-template-columns: 1fr; overflow: auto; } .mt-spec-cols { grid-template-columns: 1fr; } }
+.mt-form > * { flex-shrink: 0; }
+.mt-dialog input[data-role="filter"] { background: transparent; color: inherit; border: 1px solid var(--border-color); }
+.mt-spec .mt-cmp th, .mt-spec .mt-cmp td:nth-child(-n+2) { white-space: nowrap; }
+
+/* Micro agents on the squad canvas: chips under a sub-agent, pairs beside the Lead */
+.sf-micro { cursor: pointer; }
+.sf-micro rect { fill: rgba(163, 113, 247, .16); stroke: #a371f7; stroke-width: 1.2; }
+.sf-micro rect.is-unknown { stroke: var(--danger, #f85149); stroke-dasharray: 3 2; }
+.sf-micro text { fill: var(--text-main); font-size: 10.5px; pointer-events: none; }
+.sf-micro .sf-micro-pair { fill: #a371f7; font-size: 13px; font-weight: 700; }
+.sf-micro-link { fill: none; stroke: #a371f7; stroke-width: 1.3; stroke-dasharray: 4 3; pointer-events: none; }
+.sf-micro.is-selected rect { stroke-width: 2.4; fill: rgba(163, 113, 247, .32); }
+.sf-micro:focus-visible rect { stroke-width: 2.4; }
+.sf-micro-card { border: 1px solid var(--border-color); border-left: 3px solid #a371f7; border-radius: 6px; padding: .45rem .6rem; margin-bottom: .5rem; }
+.sf-micro-card p { margin: .25rem 0; }
+
+/* Micro agent maker (frontend/static/js/micro/micro_maker.js) */
+.mm-body { flex: 1; display: grid; grid-template-columns: minmax(340px, 1fr) minmax(340px, 1fr); gap: 1rem; padding: 1rem; overflow: hidden; }
+.mm-editor, .mm-side { display: flex; flex-direction: column; gap: .4rem; overflow: hidden; }
+.mm-yaml { flex: 1; min-height: 300px; font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: .82rem; white-space: pre; resize: none; }
+.mm-scope { width: auto; }
+.mm-status ul { margin: .2rem 0 0; padding-left: 1.1rem; }
+.mm-pane { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: .4rem; }
+.mm-pane[hidden] { display: none; }
+.mm-pane pre { white-space: pre-wrap; word-break: break-word; font-size: .78rem; background: rgba(127, 127, 127, .08); padding: .5rem; border-radius: 4px; margin: 0; }
+.mm-result { margin-top: .4rem; }
+.mm-items { padding-left: 1.1rem; font-size: .85rem; }
+@media (max-width: 900px) { .mm-body { grid-template-columns: 1fr; overflow: auto; } }
+.sf-micro-link { stroke-width: 1.6; }
+.sf-micro-dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .3rem; vertical-align: middle; }
+.sf-micro-list { list-style: none; padding: 0; margin: .3rem 0; display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; }
+.sf-micro-list li { display: flex; align-items: center; gap: .25rem; }
+.sf-micro-list li button { margin-left: auto; }
+.sf-micro-pick { display: flex; gap: .3rem; align-items: center; flex-wrap: wrap; }
+.sf-micro-pick select { flex: 1; min-width: 7rem; }
+.sf-micro-link { stroke-dasharray: none; }
+
+/* Inventory: the Micro agents section */
+.inv-micro-dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin: 0 .3rem 0 .15rem; vertical-align: middle; }
+.inv-micro-users { display: block; margin-top: .2rem; }
+.inv-micro-agent { border-left: 3px solid var(--micro); }
+.inv-micro-tools { display: flex; flex-wrap: wrap; gap: .3rem; margin: .25rem 0; }
+.inv-micro-doc summary { cursor: pointer; margin-top: .3rem; }
+.inv-micro-doc-cols { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin-top: .4rem; }
+.inv-micro-doc pre { white-space: pre-wrap; word-break: break-word; font-size: .78rem; background: rgba(127, 127, 127, .08); padding: .5rem; border-radius: 4px; margin: 0; }
+.inv-micro-params { width: 100%; border-collapse: collapse; font-size: .8rem; margin-bottom: .4rem; }
+.inv-micro-params th, .inv-micro-params td { border: 1px solid var(--border-color); padding: .2rem .4rem; text-align: left; }
+.inv-shape { font-size: .82rem; padding-left: 1.1rem; margin: .2rem 0; }
+@media (max-width: 900px) { .inv-micro-doc-cols { grid-template-columns: 1fr; } }
+.inv-micro-toolbtn { cursor: pointer; border: 0; }
+.mm-tools { list-style: none; padding: 0; margin: .2rem 0 .6rem; display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; }
+.mm-tools li { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 
 ```
 
@@ -12243,11 +12456,13 @@ const STATE_LABEL = { idle: 'Waiting', running: 'Running', success: 'Done', erro
 const LEVEL_LABEL = { ok: 'OK', warn: 'Watch', crit: 'Limit', unknown: 'Unknown' };
 const LEVEL_RANK = { ok: 0, warn: 1, crit: 2 };
 const FAILURE_LABEL = {
-  unknown_tool: 'unknown tool', bad_arguments: 'bad arguments', tool_error: 'tool error', model_error: 'model error'
+  unknown_tool: 'unknown tool', bad_arguments: 'bad arguments', tool_error: 'tool error', model_error: 'model error',
+  no_tool_call: 'reply without a tool call'
 };
 const FLAG_LABEL = {
   context_full: 'context full', context_filling: 'context filling', rounds_exhausted: 'out of tool rounds',
-  tool_failures: 'tool failures', unknown_tool: 'unknown tool', model_error: 'model error'
+  tool_failures: 'tool failures', unknown_tool: 'unknown tool', model_error: 'model error',
+  no_tool_calls: 'no tool calls'
 };
 const CRITICAL_FLAGS = new Set(['context_full', 'rounds_exhausted', 'model_error']);
 
@@ -13007,9 +13222,11 @@ export const Api = {
     return send('PUT', `/api/agent-tools/${encodeURIComponent(kind)}/${encodeURIComponent(agentId)}`, { tools, mode, subagents });
   },
 
-  async setAgentReminder(kind, agentId, remindEveryTurn, toolReminder = '') {
+  async setAgentReminder(kind, agentId, remindEveryTurn, toolReminder = '', requireToolCall = null) {
+    // requireToolCall null leaves the agent's require_tool_call setting as it is.
     return send('PUT', `/api/agent-reminder/${encodeURIComponent(kind)}/${encodeURIComponent(agentId)}`,
-      { remind_every_turn: remindEveryTurn, tool_reminder: toolReminder });
+      { remind_every_turn: remindEveryTurn, tool_reminder: toolReminder,
+        ...(requireToolCall === null ? {} : { require_tool_call: Boolean(requireToolCall) }) });
   },
 
   async getCodeBuilderAgents() {
@@ -13555,6 +13772,52 @@ export const Api = {
   },
   async deleteSquadDraft(squadId) {
     return send('DELETE', `/api/squads/${encodeURIComponent(squadId)}/draft`);
+  },
+  // The Python a Novous step runs: { id, name, standalone, note, files: [{ path, code }] }.
+  async getNovousStepCode(stepId) {
+    return get(`/api/novous-steps/${encodeURIComponent(stepId)}/code`);
+  },
+  // One micro agent tool check: { task, tools, model? } -> { status, problems, answer, quotes, call, trace, ... }.
+  async runMicroToolCheck(body) {
+    return send('POST', '/api/orchestration/micro/tool-check', body);
+  },
+  // A tool's real docstring and signature next to what Python reads from them.
+  async getMicroToolSpec(tool) {
+    return get(`/api/orchestration/micro/tool-spec/${encodeURIComponent(tool)}`);
+  },
+  // Saved test conditions of a tool: { tool, cases: [{ name, task, tools, expect }] }.
+  async getMicroTests(tool) {
+    return get(`/api/orchestration/micro/tests/${encodeURIComponent(tool)}`);
+  },
+  async saveMicroTests(tool, cases) {
+    return send('PUT', `/api/orchestration/micro/tests/${encodeURIComponent(tool)}`, { cases });
+  },
+  // --- Micro agents (micro_agents component): YAML definitions ---
+  async listMicroAgents(squadId = '') {
+    return get(`/api/orchestration/micro/agents${squadId ? `?squad_id=${encodeURIComponent(squadId)}` : ''}`);
+  },
+  async getMicroAgent(microId, squadId = '') {
+    return get(`/api/orchestration/micro/agents/${encodeURIComponent(microId)}${squadId ? `?squad_id=${encodeURIComponent(squadId)}` : ''}`);
+  },
+  // The Inventory's Micro agents section: { micro_agents: [...with tools and used_in], micro_tools: [...] }.
+  async getMicroInventory() {
+    return get('/api/orchestration/micro/inventory');
+  },
+  // A micro tool's Python for "View Python code": { name, category, note, files: [{ path, code }] }.
+  async getMicroToolCode(name) {
+    return get(`/api/orchestration/micro/tools/${encodeURIComponent(name)}/code`);
+  },
+  async getMicroTemplate() {
+    return get('/api/orchestration/micro/template');
+  },
+  async validateMicroAgent(yaml) {
+    return send('POST', '/api/orchestration/micro/agents/validate', { yaml });
+  },
+  async saveMicroAgent(microId, yaml, squadId = null) {
+    return send('PUT', `/api/orchestration/micro/agents/${encodeURIComponent(microId)}`, { yaml, squad_id: squadId });
+  },
+  async testMicroAgent(body) {
+    return send('POST', '/api/orchestration/micro/agents/test', body);
   },
 
   // --- Testing & Prompt Builder ---
@@ -17833,6 +18096,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
               </label>
               <textarea class="form-input" rows="2" data-starter="identity-reminder-text" disabled
                         placeholder="Leave blank to generate automatically via chain-fill"></textarea>
+              <label class="small sd-agent-setup-checkbox-row" title="A reply without a tool call gets one correction (ending with the reminder); in squads it then gets one fresh try, and after that the task fails and the reply is thrown away">
+                <input type="checkbox" data-starter="identity-require"> Require a tool call
+              </label>
             </div>
             <div class="sd-agent-setup-row">
               <button type="button" class="btn btn-primary" data-starter="identity-start"
@@ -17912,6 +18178,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
             </label>
             <textarea class="form-input" rows="2" data-starter="setup-reminder-text" disabled
                       placeholder="Leave blank to generate automatically once the rest of the prompt is written"></textarea>
+            <label class="small sd-agent-setup-checkbox-row" title="A reply without a tool call gets one correction (ending with the reminder); in squads it then gets one fresh try, and after that the task fails and the reply is thrown away">
+              <input type="checkbox" data-starter="setup-require"> Require a tool call
+            </label>
           </div>
           <p class="small text-danger" role="alert" data-starter="setup-error"></p>
         </div>
@@ -18138,6 +18407,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const setupReminderRow = dialog.querySelector('[data-starter="setup-reminder-row"]');
   const setupRemindCheckbox = dialog.querySelector('[data-starter="setup-remind"]');
   const setupReminderInput = dialog.querySelector('[data-starter="setup-reminder-text"]');
+  const setupRequireCheckbox = dialog.querySelector('[data-starter="setup-require"]');
   const setupError = dialog.querySelector('[data-starter="setup-error"]');
   const aiDialog = dialog.querySelector('[data-starter="ai-dialog"]');
   const aiRequestPane = dialog.querySelector('[data-starter="ai-request"]');
@@ -18158,6 +18428,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
   const identityReminderRow = dialog.querySelector('[data-starter="identity-reminder-row"]');
   const identityRemindCheckbox = dialog.querySelector('[data-starter="identity-remind"]');
   const identityReminderInput = dialog.querySelector('[data-starter="identity-reminder-text"]');
+  const identityRequireCheckbox = dialog.querySelector('[data-starter="identity-require"]');
   const aiContextIdentityWrap = dialog.querySelector('[data-starter="ai-context-identity-wrap"]');
   const aiContextIdentityList = dialog.querySelector('[data-starter="ai-context-identity"]');
   const aiContextToolsWrap = dialog.querySelector('[data-starter="ai-context-tools-wrap"]');
@@ -18707,6 +18978,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     setupRemindCheckbox.checked = false;
     setupReminderInput.value = '';
     setupReminderInput.disabled = true;
+    setupRequireCheckbox.checked = false;
     pendingToolReminder = false;
     toolPickerSelection = new Set();
     renderSetupToolChips();
@@ -18752,6 +19024,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           // step, once Execution Instructions exists to condense it from.
           pendingToolReminder = setupRemindCheckbox.checked && toolPickerSelection.size > 0;
         }
+        if (setupRequireCheckbox.checked) updated = setFrontmatterFields(updated, [['require_tool_call', 'true']]);
         renderEditor(updated);
       } catch (err) {
         setupError.textContent = err.message || String(err);
@@ -18849,6 +19122,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     identityRemindCheckbox.checked = remindRaw === 'true';
     identityReminderInput.value = reminderText;
     identityReminderInput.disabled = !identityRemindCheckbox.checked;
+    identityRequireCheckbox.checked = readFrontmatterField(editorText(), 'require_tool_call') === 'true';
   }
   function applyIdentityName() {
     const nameVariable = currentKind() === 'subagent' ? 'SUB-AGENT NAME' : 'AGENT NAME';
@@ -18873,6 +19147,12 @@ export function createPromptStarter(container, { embed = false } = {}) {
         if (!text) return;
         renderEditor(setFrontmatterFields(editorText(), [['remind_every_turn', 'true'], ['tool_reminder', JSON.stringify(text)]]));
       }
+      renderFields();
+    } catch (err) { showError(err); }
+  }
+  function applyIdentityRequire() {
+    try {
+      renderEditor(setFrontmatterFields(editorText(), [['require_tool_call', identityRequireCheckbox.checked ? 'true' : 'false']]));
       renderFields();
     } catch (err) { showError(err); }
   }
@@ -19659,6 +19939,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
     else applyIdentityReminder();
   });
   identityReminderInput.addEventListener('change', applyIdentityReminder);
+  identityRequireCheckbox.addEventListener('change', applyIdentityRequire);
   renderIdentityPanel();
   toolPicker.addEventListener('cancel', event => {
     event.preventDefault();
@@ -20104,6 +20385,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
         let agentToolMode = null;
         let remindEveryTurn = false;
         let toolReminder = '';
+        let requireToolCall = null;
         if (promptText.startsWith('---')) {
           const definition = await Api.parseStarterAgentDefinition(promptText);
           promptToSave = definition.prompt;
@@ -20111,13 +20393,15 @@ export function createPromptStarter(container, { embed = false } = {}) {
           agentToolMode = definition.mode;
           remindEveryTurn = Boolean(definition.remind_every_turn);
           toolReminder = definition.tool_reminder || '';
+          // Only when the frontmatter states it, so agents without the key keep what their file has.
+          if (/^require_tool_call:/m.test(promptText)) requireToolCall = Boolean(definition.require_tool_call);
         }
         await Api.setAgentPrompt(applyTarget.agentId, promptToSave);
         if (agentTools !== null && agentTools.length) {
           await Api.setAgentTools('prompt', applyTarget.agentId, agentTools, agentToolMode);
         }
-        if (remindEveryTurn && toolReminder) {
-          await Api.setAgentReminder('prompt', applyTarget.agentId, remindEveryTurn, toolReminder);
+        if ((remindEveryTurn && toolReminder) || requireToolCall !== null) {
+          await Api.setAgentReminder('prompt', applyTarget.agentId, remindEveryTurn, toolReminder, requireToolCall);
         }
         status.textContent = '';
         closeHost();
@@ -20277,6 +20561,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
         let agentToolMode = null;
         let remindEveryTurn = false;
         let toolReminder = '';
+        let requireToolCall = null;
         if (kind === 'agent' && promptText.startsWith('---')) {
           createStatus.textContent = 'Validating agent definition…';
           const definition = await Api.parseStarterAgentDefinition(promptText);
@@ -20289,6 +20574,7 @@ export function createPromptStarter(container, { embed = false } = {}) {
           agentToolMode = definition.mode;
           remindEveryTurn = Boolean(definition.remind_every_turn);
           toolReminder = definition.tool_reminder || '';
+          if (/^require_tool_call:/m.test(promptText)) requireToolCall = Boolean(definition.require_tool_call);
         }
         if (mode === 'squad') {
           createStatus.textContent = 'Creating squad…';
@@ -20300,9 +20586,9 @@ export function createPromptStarter(container, { embed = false } = {}) {
           createStatus.textContent = 'Saving selected tools…';
           await Api.setAgentTools('prompt', agentId, agentTools, agentToolMode);
         }
-        if (remindEveryTurn && toolReminder) {
+        if ((remindEveryTurn && toolReminder) || requireToolCall !== null) {
           createStatus.textContent = 'Saving reminder…';
-          await Api.setAgentReminder('prompt', agentId, remindEveryTurn, toolReminder);
+          await Api.setAgentReminder('prompt', agentId, remindEveryTurn, toolReminder, requireToolCall);
         }
         createStatus.textContent = 'Setting prompt…';
         await Api.setAgentPrompt(agentId, promptToSave);
@@ -29027,6 +29313,668 @@ export function setupFileControls({ editor, status, label, buttons, openTerminal
 
 ```
 
+## `frontend/static/js/micro/code_view.js`
+```javascript
+/**
+ * A read-only code viewer: one tab per file, Monaco when it loads (plain text otherwise). Used for a
+ * micro tool's "View Python code" (GET /api/orchestration/micro/tools/{name}/code): the tool's own
+ * function first, then its whole category module.
+ */
+import { Api } from '../api.js';
+import { esc } from '../shell.js';
+
+/** Open the viewer inside ``host`` for one micro tool. */
+export async function openMicroToolCode(host, name) {
+  if (host.querySelector('.mc-code-dialog')) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'sf-tool-dialog sf-code-dialog mc-code-dialog';  // sf-tool-dialog: the builder's click handler ignores it
+  dialog.setAttribute('aria-label', `Python code of ${name}`);
+  dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>Python code: ${esc(name)}</h3>
+      <span class="small text-muted" data-role="note">Loading…</span><span class="sf-spacer"></span>
+      <button class="btn btn-sm" type="button" data-role="copy" disabled title="Copy the shown file">Copy</button>
+      <button class="btn btn-sm" type="button" data-role="close">Close</button></header>
+    <div class="sf-code-tabs" role="tablist" data-role="tabs"></div>
+    <div class="sf-code-body" data-role="body"></div>`;
+  host.append(dialog);
+  let editor = null;
+  let files = [];
+  let shown = 0;
+  const body = dialog.querySelector('[data-role="body"]');
+  dialog.addEventListener('close', () => { editor?.dispose(); dialog.remove(); });
+  dialog.querySelector('[data-role="close"]').addEventListener('click', () => dialog.open && dialog.close());
+  dialog.showModal();
+
+  const show = index => {
+    shown = index;
+    dialog.querySelectorAll('.sf-code-tab').forEach((tab, i) => tab.setAttribute('aria-selected', String(i === index)));
+    const code = files[index]?.code || '';
+    if (editor) editor.setValue(code);
+    else body.innerHTML = `<pre class="sf-code-pre"><code>${esc(code)}</code></pre>`;
+  };
+  dialog.querySelector('[data-role="tabs"]').addEventListener('click', event => {
+    const tab = event.target.closest('.sf-code-tab');
+    if (tab) show(Number(tab.dataset.index));
+  });
+  dialog.querySelector('[data-role="copy"]').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(files[shown]?.code || ''); } catch { /* clipboard unavailable */ }
+  });
+
+  try {
+    const detail = await Api.getMicroToolCode(name);
+    if (!dialog.isConnected) return;
+    files = detail.files || [];
+    dialog.querySelector('[data-role="note"]').textContent = `${detail.category} · ${detail.note || ''}`;
+    dialog.querySelector('[data-role="tabs"]').innerHTML = files.map((file, index) =>
+      `<button class="sf-code-tab" type="button" role="tab" data-index="${index}" aria-selected="false">${esc(file.path)}</button>`).join('');
+    dialog.querySelector('[data-role="copy"]').disabled = !files.length;
+    try {
+      const { loadMonaco } = await import('../codebuilder/codebuilder_editor.js');
+      const monaco = await loadMonaco();
+      if (!dialog.isConnected) return;
+      body.replaceChildren();
+      editor = monaco.editor.create(body, {
+        value: '', language: 'python', readOnly: true, domReadOnly: true, theme: 'vs-dark', automaticLayout: true,
+        minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: 'off',
+        fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", ariaLabel: `Python code of ${name}`,
+        occurrencesHighlight: 'off', selectionHighlight: false, quickSuggestions: false, hover: { enabled: false },
+        links: false, codeLens: false, contextmenu: false, renderValidationDecorations: 'off',
+      });
+    } catch {
+      editor = null;  // no Monaco: plain, read-only text
+    }
+    show(0);
+  } catch (error) {
+    if (!dialog.isConnected) return;
+    dialog.querySelector('[data-role="note"]').textContent = '';
+    body.innerHTML = `<p class="small text-danger">Could not load the code: ${esc(error.message)}</p>`;
+  }
+}
+
+```
+
+## `frontend/static/js/micro/micro_colors.js`
+```javascript
+/**
+ * One colour per micro agent, the same everywhere it is shown: the squad canvas (chip and line),
+ * the builder's inspector and the Squad Prompt Starter's roster. The palette avoids the colours the
+ * canvas uses for agents, steps and edges.
+ */
+export const MICRO_COLORS = ['#a371f7', '#f778ba', '#2dd4bf', '#f0883e', '#e3b341', '#56d364', '#ff7b72', '#79c0ff', '#d2a8ff', '#ffa657'];
+
+export function microColor(id) {
+  let hash = 0;
+  for (const ch of String(id)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return MICRO_COLORS[hash % MICRO_COLORS.length];
+}
+
+```
+
+## `frontend/static/js/micro/micro_maker.js`
+```javascript
+/**
+ * Micro agent maker: write or edit a micro agent definition in YAML, starting from the generic
+ * template (library/micro_agents/_template.yaml). Validate shows the server's problems and the filled
+ * prompt; Test runs it once on a pasted result; Save writes it to the shared library or to the squad's
+ * own micro/ folder (micro_agents component, /api/orchestration/micro/agents).
+ */
+import { Api } from '../api.js';
+import { esc } from '../shell.js';
+import { openMicroToolCode } from './code_view.js';
+
+const STEP_NAMES = {
+  python_decides: 'Python decides without the model',
+  python_runs_tool: 'Python runs a micro tool (always_run)',
+  ask_tool: 'Micro agent picks a tool for evidence', check_input: 'Python checks the tool arguments',
+  call_tool: 'The tool runs', check_output: 'Python checks the tool output',
+  ask_answer: 'Micro agent answers', check_answer: 'Python checks the answer',
+  ask_call: 'Micro agent picks a tool', check_claims: 'Python checks the quotes',
+};
+const badge = status => `<span class="mt-badge mt-${{ pass: 'ok', fail: 'warn', error: 'bad', unclear: 'info' }[status] || 'info'}">${esc(status)}</span>`;
+const pre = value => `<pre>${esc(typeof value === 'string' ? value : JSON.stringify(value, null, 2))}</pre>`;
+
+function traceHtml(result) {
+  const items = result.items.map(item => `<li>${badge(item.status)} <strong>${esc(item.label)}</strong>
+      ${item.reason ? `— ${esc(item.reason)}` : ''}${item.quotes?.length ? `<div class="small text-muted">quotes: ${item.quotes.map(q => `“${esc(q)}”`).join(', ')}</div>` : ''}
+      ${item.problems?.length ? `<ul class="mt-problems">${item.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}</li>`).join('');
+  const steps = result.trace.map(step => `<li class="mt-node mt-${step.step.startsWith('check') || step.step === 'python_decides' ? 'py' : step.step === 'call_tool' ? 'run' : 'llm'}">
+      <div class="mt-node-head"><span class="mt-actor">${esc(step.item || '')}</span><strong>${esc(STEP_NAMES[step.step] || step.step)}</strong>
+        ${step.status ? badge(step.status) : ''}<span class="small text-muted">#${step.attempt}</span></div>
+      ${step.sent ? step.sent.filter(m => m.role !== 'system').map(m => `<div class="mt-sent"><span class="small text-muted">Python → micro agent</span>${pre(m.content)}</div>`).join('') : ''}
+      ${step.reply ? `<div class="mt-sent"><span class="small text-muted">Micro agent → Python</span>${pre(step.reply)}</div>` : ''}
+      ${step.output ? `<div class="mt-sent"><span class="small text-muted">Tool output</span>${pre(step.output)}</div>` : ''}
+      ${step.reason ? `<p class="small">${esc(step.reason)}</p>` : ''}
+      ${step.error ? `<p class="small text-danger">${esc(step.error)}</p>` : ''}
+      ${step.problems?.length ? `<ul class="mt-problems">${step.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}</li>`).join('');
+  return `<div class="mt-verdict">${badge(result.status)} <span class="small text-muted">${esc(result.name)} · ${result.seconds}s</span></div>
+    <ul class="mm-items">${items}</ul>${result.text ? `<span class="small text-muted">Edited text</span>${pre(result.text)}` : ''}
+    <h4 class="mt-trace-title">Step by step</h4><ol class="mt-flow">${steps}</ol>`;
+}
+
+/**
+ * Open the maker inside ``host``. ``microId``: edit a saved one (else start from the template);
+ * ``squadId``: the squad whose own micro/ folder can hold it; ``onSaved(detail)`` after a save.
+ */
+export async function openMicroMaker(host, { microId = '', squadId = '', onSaved = () => {} } = {}) {
+  if (host.querySelector('.mm-dialog')) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'sf-tool-dialog mm-dialog';  // sf-tool-dialog: the builder's click handler ignores it
+  dialog.setAttribute('aria-label', 'Micro agent maker');
+  dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>${microId ? `Micro agent: ${esc(microId)}` : 'New micro agent'}</h3>
+      <span class="small text-muted">One job, its own 0–2 tools, one item at a time; Python checks every answer.</span>
+      <span class="sf-spacer"></span><button class="btn btn-sm" type="button" data-role="close">Close</button></header>
+    <div class="mm-body">
+      <section class="mm-editor">
+        <label class="small" for="mm-yaml">Definition (YAML)</label>
+        <textarea id="mm-yaml" class="form-control mm-yaml" spellcheck="false">Loading…</textarea>
+        <div class="mt-actions">
+          <button class="btn btn-sm" type="button" data-role="validate">Validate</button>
+          <select class="form-select mm-scope" data-role="scope" aria-label="Where to save">
+            <option value="">Save to the shared library</option>
+            ${squadId ? `<option value="${esc(squadId)}">Save in this squad only</option>` : ''}
+          </select>
+          <button class="btn btn-sm btn-primary" type="button" data-role="save">Save</button>
+        </div>
+        <p class="small mm-status" data-role="status" aria-live="polite"></p>
+      </section>
+      <section class="mm-side">
+        <div class="mt-tabs" role="tablist">
+          <button type="button" role="tab" data-tab="prompt" aria-selected="true">Prompt it gets</button>
+          <button type="button" role="tab" data-tab="test" aria-selected="false">Test</button>
+        </div>
+        <div data-pane="prompt" class="mm-pane"><p class="small text-muted">Validate to see the filled prompt.</p></div>
+        <div data-pane="test" class="mm-pane" hidden>
+          <label class="small" for="mm-work">A result to check (what a sub-agent might reply)</label>
+          <textarea id="mm-work" class="form-control" rows="5">The first working transistor was invented in 1950 by John Bardeen at Bell Labs.</textarea>
+          <label class="small" for="mm-task">Task (for finders and code reviewers; optional)</label>
+          <input id="mm-task" class="form-control" type="text">
+          <button class="btn btn-sm btn-primary" type="button" data-role="test">Run test</button>
+          <div data-role="test-result" class="mm-result" aria-live="polite"></div>
+        </div>
+      </section>
+    </div>`;
+  host.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove());
+  dialog.querySelector('[data-role="close"]').addEventListener('click', () => dialog.open && dialog.close());
+  dialog.showModal();
+  const $ = selector => dialog.querySelector(selector);
+  const yaml = $('#mm-yaml');
+  const say = (text, kind = '') => { $('[data-role="status"]').innerHTML = text; $('[data-role="status"]').className = `small mm-status ${kind ? `text-${kind}` : ''}`; };
+
+  try {
+    if (microId) {
+      const detail = await Api.getMicroAgent(microId, squadId);
+      yaml.value = detail.yaml;
+      $('[data-role="scope"]').value = detail.scope === 'squad' ? squadId : '';
+    } else {
+      yaml.value = (await Api.getMicroTemplate()).yaml;
+    }
+  } catch (error) {
+    yaml.value = '';
+    say(`Could not load: ${esc(error.message)}`, 'danger');
+  }
+
+  $('[data-pane="prompt"]').addEventListener('click', event => {
+    const button = event.target.closest('[data-code]');
+    if (button) openMicroToolCode(dialog, button.dataset.code);
+  });
+
+  dialog.querySelector('.mt-tabs').addEventListener('click', event => {
+    const tab = event.target.closest('[data-tab]');
+    if (!tab) return;
+    dialog.querySelectorAll('.mt-tabs [data-tab]').forEach(t => t.setAttribute('aria-selected', String(t === tab)));
+    dialog.querySelectorAll('[data-pane]').forEach(pane => { pane.hidden = pane.dataset.pane !== tab.dataset.tab; });
+  });
+
+  async function validate() {
+    const result = await Api.validateMicroAgent(yaml.value);
+    const tools = (result.tools || []).map(tool => `<li><code>${esc(tool.name)}</code>
+        ${tool.micro ? `<span class="badge badge-accent">${esc(tool.category)}</span>` : '<span class="badge">catalog tool</span>'}
+        ${tool.always_run ? '<span class="small">runs every time (Python)</span>' : '<span class="small text-muted">the model may pick it</span>'}
+        ${tool.micro ? `<button class="btn btn-sm" type="button" data-code="${esc(tool.name)}">View Python code</button>` : ''}</li>`).join('');
+    $('[data-pane="prompt"]').innerHTML = (tools ? `<div class="small text-muted">Its tools</div><ul class="mm-tools">${tools}</ul>` : '')
+      + (result.prompt ? pre(result.prompt) : '<p class="small text-muted">No prompt until the problems are fixed.</p>');
+    const lines = [...result.problems.map(p => `<li class="text-danger">${esc(p)}</li>`), ...result.warnings.map(w => `<li class="text-warning">${esc(w)}</li>`)];
+    say(result.ok ? `Valid.${lines.length ? `<ul>${lines.join('')}</ul>` : ''}` : `<ul>${lines.join('')}</ul>`, result.ok ? 'success' : '');
+    return result;
+  }
+  $('[data-role="validate"]').addEventListener('click', () => validate().catch(error => say(esc(error.message), 'danger')));
+  $('[data-role="save"]').addEventListener('click', async () => {
+    try {
+      const result = await validate();
+      if (!result.ok) return;
+      const id = (yaml.value.match(/^id:\s*([a-z0-9-]+)/m) || [])[1];
+      const scope = $('[data-role="scope"]').value;
+      const saved = await Api.saveMicroAgent(id, yaml.value, scope || null);
+      say(`Saved <code>${esc(saved.id)}</code> ${scope ? 'in this squad' : 'to the shared library'}.`, 'success');
+      onSaved(saved);
+    } catch (error) {
+      say(`Could not save: ${esc(error.message)}`, 'danger');
+    }
+  });
+  $('[data-role="test"]').addEventListener('click', async () => {
+    const out = $('[data-role="test-result"]');
+    out.innerHTML = '<p class="small text-muted">Running… a local model can take a minute.</p>';
+    $('[data-role="test"]').disabled = true;
+    try {
+      const result = await Api.testMicroAgent({ yaml: yaml.value, squad_id: squadId || null,
+        work: $('#mm-work').value, task: $('#mm-task').value });
+      out.innerHTML = traceHtml(result);
+    } catch (error) {
+      out.innerHTML = `<p class="small text-danger">${esc(error.message)}</p>`;
+    } finally {
+      $('[data-role="test"]').disabled = false;
+    }
+  });
+}
+
+```
+
+## `frontend/static/js/micro/micro_test.js`
+```javascript
+/**
+ * Test a micro agent: one micro agent picks a tool, Python checks the call against the tool's
+ * docstring and the answer against the real result (novous_steps bridge).
+ *
+ * - Test conditions: saved tasks with their expected input (tool, arguments) and output (answer,
+ *   verdict), one file per tool in library/micro_tests/. A run is compared with its condition.
+ * - Flow: each run step by step: what Python sent the micro agent, what it replied, each check,
+ *   the tool call, and the expected-vs-actual comparison.
+ * - Compare runs: every run of this session in one table.
+ * - Docstrings: each tool's real docstring next to what Python reads from it.
+ *
+ * Standalone on purpose: the Squad folders builder opens it today, and the micro agents component
+ * can open the same dialog later.
+ */
+import { Api } from '../api.js';
+import { esc } from '../shell.js';
+
+const STEPS = {
+  ask_call: { actor: 'Micro agent', title: 'picks a tool' },
+  check_input: { actor: 'Python', title: 'checks the arguments against the docstring' },
+  call_tool: { actor: 'Tool', title: 'runs' },
+  check_output: { actor: 'Python', title: 'checks the output against the documented shape' },
+  ask_answer: { actor: 'Micro agent', title: 'answers and quotes the result' },
+  check_claims: { actor: 'Python', title: 'checks the quotes against the real result' },
+};
+const DEFAULT_TOOLS = ['factual_lookup'];
+const SHOW_CHARS = 1500;
+
+const short = value => {
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  return text.length > SHOW_CHARS ? `${text.slice(0, SHOW_CHARS)}…` : text;
+};
+const badge = (status, label = status) =>
+  `<span class="mt-badge mt-${{ pass: 'ok', fail: 'warn', error: 'bad' }[status] || 'info'}">${esc(label)}</span>`;
+const fold = text => String(text ?? '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ');
+const pre = text => `<pre>${esc(short(text))}</pre>`;
+
+// --- The flow of one run ------------------------------------------------------------------------
+
+function sentHtml(sent = []) {
+  return sent.map(message => {
+    const label = { system: 'System prompt', user: 'Python → micro agent', assistant: 'Earlier reply' }[message.role] || message.role;
+    const body = pre(message.content);
+    return message.role === 'system'
+      ? `<details class="mt-sent"><summary class="small text-muted">${label}</summary>${body}</details>`
+      : `<div class="mt-sent"><span class="small text-muted">${label}</span>${body}</div>`;
+  }).join('');
+}
+
+function expectedNote(step, expect) {
+  if (!expect) return '';
+  if (step.step === 'ask_call' && (expect.tool || Object.keys(expect.args || {}).length)) {
+    const reply = step.reply || {};
+    const rows = [];
+    if (expect.tool) rows.push(['tool', expect.tool, reply.tool, expect.tool === reply.tool]);
+    for (const [name, wanted] of Object.entries(expect.args || {})) {
+      const got = (reply.args || {})[name];
+      rows.push([`args.${name} contains`, wanted, got ?? '(not given)', got != null && fold(got).includes(fold(wanted))]);
+    }
+    return compareTable('Expected input', rows);
+  }
+  if (step.step === 'ask_answer' && expect.answer_contains?.length) {
+    const answer = step.reply?.answer || '';
+    return compareTable('Expected output', expect.answer_contains.map(wanted =>
+      ['answer contains', wanted, answer || '(none)', fold(answer).includes(fold(wanted))]));
+  }
+  return '';
+}
+
+function compareTable(title, rows) {
+  return `<div class="mt-expect"><span class="small text-muted">${title}</span>
+    <table class="mt-cmp"><tr><th></th><th>Expected</th><th>Actual</th><th></th></tr>
+      ${rows.map(([what, want, got, ok]) => `<tr><td>${esc(what)}</td><td>${esc(short(want))}</td><td>${esc(short(got))}</td>
+        <td>${ok ? '✓' : '✗'}</td></tr>`).join('')}</table></div>`;
+}
+
+function flowNode(step, expect) {
+  const info = STEPS[step.step] || { actor: '', title: step.step };
+  const kind = info.actor === 'Python' ? 'py' : info.actor === 'Tool' ? 'run' : 'llm';
+  const parts = [];
+  if (step.sent) parts.push(sentHtml(step.sent));
+  if (step.reply) parts.push(`<div class="mt-sent"><span class="small text-muted">Micro agent → Python</span>${pre(step.reply)}</div>`);
+  if (step.args && step.step === 'call_tool') parts.push(`<div class="mt-sent"><span class="small text-muted">Arguments</span>${pre(step.args)}</div>`);
+  if (step.output) parts.push(`<div class="mt-sent"><span class="small text-muted">Tool output</span>${pre(step.output)}</div>`);
+  if (step.error) parts.push(`<p class="small text-danger">${esc(step.error)}</p>`);
+  if (step.problems?.length) parts.push(`<ul class="mt-problems">${step.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul>`);
+  if (step.status === 'pass' && kind === 'py') parts.push('<p class="small text-muted">No problems.</p>');
+  parts.push(expectedNote(step, expect));
+  return `<li class="mt-node mt-${kind}">
+      <div class="mt-node-head"><span class="mt-actor">${esc(info.actor)}</span><strong>${esc(info.title)}</strong>
+        ${step.status ? badge(step.status) : ''}</div>${parts.join('')}</li>`;
+}
+
+function flowHtml(run) {
+  if (!run) return '<p class="small text-muted">Run a task, or pick a run in Compare runs.</p>';
+  const nodes = [];
+  let last = null;
+  for (const step of run.trace) {
+    const phase = step.step.startsWith('ask_answer') || step.step === 'check_claims' ? 'answer' : 'call';
+    if (last && step.attempt > 1 && (step.step === 'ask_call' || step.step === 'ask_answer') && last.attempt < step.attempt) {
+      nodes.push(`<li class="mt-retry">↺ Sent back with the problems: attempt ${step.attempt}</li>`);
+    } else if (last && last.phase === 'call' && phase === 'answer') {
+      nodes.push('<li class="mt-retry mt-next">The tool call passed: now the answer</li>');
+    }
+    nodes.push(flowNode(step, run.expect));
+    last = { ...step, phase };
+  }
+  const exp = run.expectation;
+  return `<div class="mt-run-head">
+      <div><span class="small text-muted">Task</span><p class="mt-answer">${esc(run.task)}</p></div>
+      <div class="mt-run-meta">${badge(run.status, `verdict: ${run.status}`)}
+        ${exp ? badge(exp.status === 'pass' ? 'pass' : 'fail', exp.status === 'pass' ? 'matches test condition' : 'differs from test condition') : ''}
+        <span class="small text-muted">${esc(run.model)} · ${run.attempts} attempt${run.attempts === 1 ? '' : 's'} · ${run.seconds}s ·
+          policy: ${run.policy.attempts} attempts, then ${esc(run.policy.on_exhausted)}</span></div></div>
+    <ol class="mt-flow">${nodes.join('')}
+      <li class="mt-node mt-end"><div class="mt-node-head"><span class="mt-actor">Result</span><strong>${esc(run.status)}</strong></div>
+        <span class="small text-muted">Answer</span><p class="mt-answer">${esc(run.answer || '(none)')}</p>
+        ${run.problems.length ? `<ul class="mt-problems">${run.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+        ${exp ? `<span class="small text-muted">Test condition</span>${exp.problems.length
+          ? `<ul class="mt-problems">${exp.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul>`
+          : '<p class="small">Everything expected was met.</p>'}` : ''}
+      </li></ol>`;
+}
+
+// --- Compare runs -------------------------------------------------------------------------------
+
+function compareHtml(runs, current) {
+  if (!runs.length) return '<p class="small text-muted">No runs yet in this session.</p>';
+  return `<table class="mt-table"><thead><tr><th>#</th><th>Test</th><th>Tool call</th><th>Answer</th><th>Verdict</th>
+      <th>Test condition</th><th>Tries</th><th>Time</th></tr></thead><tbody>
+    ${runs.map((run, index) => `<tr data-run="${index}" class="${index === current ? 'mt-current' : ''}" tabindex="0" title="Show this run's flow">
+      <td>${index + 1}</td><td>${esc(run.caseName || run.task)}</td>
+      <td><code>${esc(run.call ? `${run.call.tool}(${Object.entries(run.call.args || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')})` : '—')}</code></td>
+      <td>${esc(short(run.answer || '—').slice(0, 160))}</td><td>${badge(run.status)}</td>
+      <td>${run.expectation ? badge(run.expectation.status === 'pass' ? 'pass' : 'fail', run.expectation.status === 'pass' ? 'met' : `${run.expectation.problems.length} differ`) : '—'}</td>
+      <td>${run.attempts}</td><td>${run.seconds}s</td></tr>`).join('')}</tbody></table>`;
+}
+
+// --- Docstrings: what the tool says next to what Python reads -----------------------------------
+
+function shapeHtml(shape) {
+  if (!shape) return '<p class="small text-muted">No "Returns JSON: {…}" in the docstring, so only an empty output fails.</p>';
+  const rows = Object.entries(shape).map(([key, field]) => {
+    const inner = field.items ? `<ul>${Object.entries(field.items).map(([k, f]) =>
+      `<li><code>${esc(k)}</code>${f.optional ? ' <span class="text-muted">optional</span>' : ''}</li>`).join('')}</ul>` : '';
+    return `<li><code>${esc(key)}</code>${field.is_list ? ' list' : ''}${field.optional ? ' <span class="text-muted">optional</span>' : ''}${inner}</li>`;
+  });
+  return `<ul class="mt-shape">${rows.join('')}</ul>`;
+}
+
+function specHtml(spec) {
+  const params = Object.entries(spec.params).map(([name, info]) => `<tr><td><code>${esc(name)}</code></td>
+      <td>${info.required ? 'required' : 'optional'}</td><td>${info.choices.length ? esc(info.choices.join(', ')) : '<span class="text-muted">any text</span>'}</td></tr>`).join('');
+  return `<section class="mt-spec"><h4><code>${esc(spec.signature)}</code></h4>
+    <div class="mt-spec-cols">
+      <div><span class="small text-muted">Docstring (what the tool says)</span>${pre(spec.docstring || '(no docstring)')}</div>
+      <div><span class="small text-muted">What Python reads from it</span>
+        <table class="mt-cmp"><tr><th>Argument</th><th></th><th>Allowed values</th></tr>${params}</table>
+        <span class="small text-muted">Output it must return</span>${shapeHtml(spec.returns)}</div>
+    </div></section>`;
+}
+
+// --- The dialog ---------------------------------------------------------------------------------
+
+export async function openMicroToolTest(host, { models = [], defaultModel = 'Novous default' } = {}) {
+  if (host.querySelector('.mt-dialog')) return;
+  const state = { runs: [], current: -1, tab: 'flow', specs: {}, cases: {} };
+  const dialog = document.createElement('dialog');
+  dialog.className = 'sf-tool-dialog mt-dialog';  // sf-tool-dialog: the builder's click handler ignores it
+  dialog.setAttribute('aria-label', 'Test a micro agent');
+  dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>Test a micro agent</h3>
+      <span class="small text-muted">A micro agent runs one tool; Python checks the call and the answer.</span>
+      <span class="sf-spacer"></span>
+      <button class="btn btn-sm" type="button" data-role="close">Close</button></header>
+    <div class="mt-body">
+      <form class="mt-form" data-role="form">
+        <label class="small" for="mt-task">Task</label>
+        <textarea id="mt-task" class="form-control" rows="2" maxlength="2000" required>Find the year the transistor was invented</textarea>
+        <label class="small" for="mt-model">Model</label>
+        <select id="mt-model" class="form-select"><option value="">Default (${esc(defaultModel)})</option>
+          ${models.map(model => `<option value="${esc(model)}">${esc(model)}</option>`).join('')}</select>
+        <div class="small mt-tools-head">Tools it may use <span class="text-muted">(up to 8)</span></div>
+        <input class="form-control" type="text" data-role="filter" placeholder="Filter tools" aria-label="Filter tools">
+        <div class="mt-tools" data-role="tools"><span class="small text-muted">Loading tools…</span></div>
+
+        <fieldset class="mt-fieldset"><legend class="small">Test condition (optional)</legend>
+          <label class="small" for="mt-exp-tool">Expected tool</label>
+          <select id="mt-exp-tool" class="form-select"><option value="">Any</option></select>
+          <label class="small" for="mt-exp-args">Expected arguments contain <span class="text-muted">(one per line: name: text)</span></label>
+          <textarea id="mt-exp-args" class="form-control" rows="2" placeholder="query: transistor"></textarea>
+          <label class="small" for="mt-exp-answer">Answer must contain <span class="text-muted">(one per line)</span></label>
+          <textarea id="mt-exp-answer" class="form-control" rows="2" placeholder="1947"></textarea>
+          <label class="small" for="mt-exp-status">Expected verdict</label>
+          <select id="mt-exp-status" class="form-select"><option value="">Any</option>
+            <option value="pass">pass</option><option value="fail">fail</option><option value="error">error</option></select>
+        </fieldset>
+        <div class="mt-actions">
+          <button class="btn btn-primary" type="submit" data-role="run">Run</button>
+          <button class="btn btn-sm" type="button" data-role="save-case" title="Save the task and the test condition for the expected tool (or the first ticked tool)">Save as test condition</button>
+        </div>
+        <div class="mt-cases-head small"><strong>Saved test conditions</strong><span class="sf-spacer"></span>
+          <button class="btn btn-sm" type="button" data-role="run-all">Run all</button></div>
+        <div class="mt-cases" data-role="cases"></div>
+        <p class="small mt-status" data-role="status" aria-live="polite"></p>
+      </form>
+      <section class="mt-main">
+        <div class="mt-tabs" role="tablist">
+          <button type="button" role="tab" data-tab="flow" aria-selected="true">Flow</button>
+          <button type="button" role="tab" data-tab="compare" aria-selected="false">Compare runs</button>
+          <button type="button" role="tab" data-tab="docs" aria-selected="false">Docstrings</button>
+        </div>
+        <div class="mt-pane" data-role="pane" aria-live="polite"></div>
+      </section>
+    </div>`;
+  host.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove());
+  dialog.querySelector('[data-role="close"]').addEventListener('click', () => dialog.open && dialog.close());
+  dialog.showModal();
+
+  const $ = selector => dialog.querySelector(selector);
+  const toolsBox = $('[data-role="tools"]');
+  const pane = $('[data-role="pane"]');
+  const say = (text, kind = '') => { const el = $('[data-role="status"]'); el.textContent = text; el.className = `small mt-status ${kind ? `text-${kind}` : ''}`; };
+  const checkedTools = () => [...toolsBox.querySelectorAll('input:checked')].map(input => input.value);
+
+  async function specOf(tool) {
+    if (!state.specs[tool]) state.specs[tool] = await Api.getMicroToolSpec(tool);
+    return state.specs[tool];
+  }
+
+  async function render() {
+    dialog.querySelectorAll('.mt-tabs [data-tab]').forEach(tab => tab.setAttribute('aria-selected', String(tab.dataset.tab === state.tab)));
+    if (state.tab === 'flow') pane.innerHTML = flowHtml(state.runs[state.current]);
+    if (state.tab === 'compare') pane.innerHTML = compareHtml(state.runs, state.current);
+    if (state.tab === 'docs') {
+      const tools = checkedTools();
+      if (!tools.length) { pane.innerHTML = '<p class="small text-muted">Tick a tool to see its docstring.</p>'; return; }
+      pane.innerHTML = '<p class="small text-muted">Loading…</p>';
+      try {
+        const specs = await Promise.all(tools.map(specOf));
+        if (state.tab === 'docs') pane.innerHTML = specs.map(specHtml).join('');
+      } catch (error) {
+        pane.innerHTML = `<p class="small text-danger">Could not load a docstring: ${esc(error.message)}</p>`;
+      }
+    }
+  }
+
+  // The test condition in the form <-> an object.
+  function readExpect() {
+    const args = {};
+    for (const line of $('#mt-exp-args').value.split('\n')) {
+      const at = line.indexOf(':');
+      if (at > 0 && line.slice(at + 1).trim()) args[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    }
+    const expect = {
+      tool: $('#mt-exp-tool').value || undefined, args,
+      answer_contains: $('#mt-exp-answer').value.split('\n').map(s => s.trim()).filter(Boolean),
+      status: $('#mt-exp-status').value || undefined,
+    };
+    const empty = !expect.tool && !Object.keys(args).length && !expect.answer_contains.length && !expect.status;
+    return empty ? null : expect;
+  }
+  function writeCase(testCase) {
+    $('#mt-task').value = testCase.task;
+    toolsBox.querySelectorAll('input').forEach(input => { input.checked = testCase.tools.includes(input.value); });
+    syncExpectedTools();
+    const expect = testCase.expect || {};
+    $('#mt-exp-tool').value = expect.tool || '';
+    $('#mt-exp-args').value = Object.entries(expect.args || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+    $('#mt-exp-answer').value = (expect.answer_contains || []).join('\n');
+    $('#mt-exp-status').value = expect.status || '';
+  }
+  function syncExpectedTools() {
+    const select = $('#mt-exp-tool');
+    const keep = select.value;
+    select.innerHTML = '<option value="">Any</option>' + checkedTools().map(tool => `<option value="${esc(tool)}">${esc(tool)}</option>`).join('');
+    select.value = checkedTools().includes(keep) ? keep : '';
+  }
+
+  // Saved test conditions, for every ticked tool.
+  async function loadCases() {
+    const tools = checkedTools();
+    await Promise.all(tools.filter(tool => !state.cases[tool]).map(async tool => {
+      try { state.cases[tool] = (await Api.getMicroTests(tool)).cases || []; } catch { state.cases[tool] = []; }
+    }));
+    const rows = tools.flatMap(tool => (state.cases[tool] || []).map((testCase, index) => ({ tool, index, testCase })));
+    $('[data-role="cases"]').innerHTML = rows.length ? rows.map(({ tool, index, testCase }) => `<div class="mt-case">
+        <span class="mt-case-name" title="${esc(testCase.task)}">${esc(testCase.name)}</span><code class="small">${esc(tool)}</code>
+        <button class="btn btn-sm" type="button" data-case="load" data-tool="${esc(tool)}" data-index="${index}">Load</button>
+        <button class="btn btn-sm" type="button" data-case="run" data-tool="${esc(tool)}" data-index="${index}">Run</button>
+        <button class="btn btn-sm" type="button" data-case="delete" data-tool="${esc(tool)}" data-index="${index}" title="Delete this test condition">✕</button>
+      </div>`).join('') : '<p class="small text-muted">None for the ticked tools yet.</p>';
+  }
+
+  async function runOne(task, tools, expect, caseName = '') {
+    say(`Running "${caseName || task}"… a local model can take a minute.`);
+    const run = await Api.runMicroToolCheck({ task, tools, model: $('#mt-model').value || null, expect });
+    run.caseName = caseName;
+    state.runs.push(run);
+    state.current = state.runs.length - 1;
+    return run;
+  }
+
+  async function busy(work) {
+    dialog.querySelectorAll('.mt-form button').forEach(button => { button.disabled = true; });
+    try { await work(); } catch (error) { say(`Could not run: ${error.message}`, 'danger'); } finally {
+      dialog.querySelectorAll('.mt-form button').forEach(button => { button.disabled = false; });
+    }
+  }
+
+  try {
+    const data = await Api.getTools();
+    const tools = (Array.isArray(data) ? data : data.tools || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+    toolsBox.innerHTML = tools.map(tool => {
+      const about = Array.isArray(tool.description) ? tool.description[0] : (tool.description || '');
+      return `<label class="mt-tool" title="${esc(about)}"><input type="checkbox" value="${esc(tool.name)}"
+          ${DEFAULT_TOOLS.includes(tool.name) ? 'checked' : ''}> <code>${esc(tool.name)}</code></label>`;
+    }).join('');
+  } catch (error) {
+    toolsBox.innerHTML = `<span class="small text-danger">Could not load tools: ${esc(error.message)}</span>`;
+  }
+  syncExpectedTools();
+  await loadCases();
+  render();
+
+  toolsBox.addEventListener('change', () => { syncExpectedTools(); loadCases(); if (state.tab === 'docs') render(); });
+  $('[data-role="filter"]').addEventListener('input', event => {
+    const term = event.target.value.trim().toLowerCase();
+    toolsBox.querySelectorAll('.mt-tool').forEach(label => { label.hidden = Boolean(term) && !label.textContent.toLowerCase().includes(term); });
+  });
+  dialog.querySelector('.mt-tabs').addEventListener('click', event => {
+    const tab = event.target.closest('[data-tab]');
+    if (tab) { state.tab = tab.dataset.tab; render(); }
+  });
+  pane.addEventListener('click', event => {
+    const row = event.target.closest('tr[data-run]');
+    if (row) { state.current = Number(row.dataset.run); state.tab = 'flow'; render(); }
+  });
+
+  $('[data-role="form"]').addEventListener('submit', event => {
+    event.preventDefault();
+    const task = $('#mt-task').value.trim();
+    const tools = checkedTools();
+    if (!task || !tools.length || tools.length > 8) { say('Write a task and tick 1 to 8 tools.', 'danger'); return; }
+    busy(async () => {
+      const run = await runOne(task, tools, readExpect());
+      state.tab = 'flow';
+      say(`Done: ${run.status}${run.expectation ? `, test condition ${run.expectation.status === 'pass' ? 'met' : 'not met'}` : ''}.`);
+      render();
+    });
+  });
+
+  $('[data-role="save-case"]').addEventListener('click', () => busy(async () => {
+    const task = $('#mt-task').value.trim();
+    const tools = checkedTools();
+    const expect = readExpect();
+    if (!task || !tools.length) { say('Write a task and tick a tool first.', 'danger'); return; }
+    if (!expect) { say('Fill in at least one expected value first.', 'danger'); return; }
+    const tool = expect.tool || tools[0];
+    const name = prompt('Name this test condition:', task.slice(0, 60));
+    if (!name) return;
+    const cases = [...(state.cases[tool] || []).filter(c => c.name !== name), { name: name.trim(), task, tools, expect }];
+    state.cases[tool] = (await Api.saveMicroTests(tool, cases)).cases;
+    await loadCases();
+    say(`Saved "${name}" for ${tool} (library/micro_tests/${tool}.json).`, 'success');
+  }));
+
+  $('[data-role="cases"]').addEventListener('click', event => {
+    const button = event.target.closest('[data-case]');
+    if (!button) return;
+    const { tool } = button.dataset;
+    const testCase = state.cases[tool]?.[Number(button.dataset.index)];
+    if (!testCase) return;
+    if (button.dataset.case === 'load') { writeCase(testCase); say(`Loaded "${testCase.name}".`); }
+    if (button.dataset.case === 'run') busy(async () => {
+      const run = await runOne(testCase.task, testCase.tools, testCase.expect, testCase.name);
+      state.tab = 'flow';
+      say(`"${testCase.name}": ${run.status}, test condition ${run.expectation?.status === 'pass' ? 'met' : 'not met'}.`);
+      render();
+    });
+    if (button.dataset.case === 'delete' && confirm(`Delete the test condition "${testCase.name}"?`)) busy(async () => {
+      state.cases[tool] = (await Api.saveMicroTests(tool, state.cases[tool].filter(c => c !== testCase))).cases;
+      await loadCases();
+      say(`Deleted "${testCase.name}".`);
+    });
+  });
+
+  $('[data-role="run-all"]').addEventListener('click', () => busy(async () => {
+    const all = checkedTools().flatMap(tool => state.cases[tool] || []);
+    if (!all.length) { say('There are no saved test conditions for the ticked tools.', 'danger'); return; }
+    let met = 0;
+    for (const [index, testCase] of all.entries()) {
+      say(`Running ${index + 1} of ${all.length}: "${testCase.name}"…`);
+      const run = await runOne(testCase.task, testCase.tools, testCase.expect, testCase.name);
+      met += run.expectation?.status === 'pass' ? 1 : 0;
+      state.tab = 'compare';
+      render();
+    }
+    say(`Ran ${all.length} test condition${all.length === 1 ? '' : 's'}: ${met} met, ${all.length - met} not met.`);
+  }));
+}
+
+```
+
 ## `frontend/static/js/squad_starter/output_formats.js`
 ```javascript
 /**
@@ -29303,6 +30251,8 @@ import { esc } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { loadMonaco } from '../codebuilder/codebuilder_editor.js';
 import { formatPastedMarkdown } from '../studio_paste_markdown.js';
+import { microColor } from '../micro/micro_colors.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
 import { executionOrder, idLockReason, NOVOUS_STEPS, safeLabel, safeLabelEdit } from '../squads/pipeline_model.js';
 import { agentReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import {
@@ -29432,6 +30382,11 @@ export function createSquadStarter(host, hooks) {
   let toolsSeq = 0;
   const toolsSections = new Map();  // "tool,tool" -> the "## Available Tools" section a save writes
   let disposed = false;
+  // Micro agents (micro_agents component): listed under the agent they belong to. When one is shown,
+  // the editor holds its YAML definition and agentId is '' (agent edits stop until an agent is chosen).
+  let micro = null;          // { id, target } of the micro agent being shown
+  let microDefs = {};        // id -> { id, name, role, focus, yaml, scope, ... } (GET /micro/agents)
+  let microTimer = null;
 
   // --- Small helpers -----------------------------------------------------------------------------
   const draft = () => hooks.getDraft();
@@ -29478,6 +30433,11 @@ export function createSquadStarter(host, hooks) {
   function showStatus() {
     clearTimeout(sayTimer);
     saying = false;
+    if (micro) {
+      statusLine.className = 'small text-muted';
+      statusLine.textContent = 'Micro agent YAML: Save micro agent writes it (it is not part of Save squad).';
+      return;
+    }
     const left = unfilledVariables(currentText());
     statusLine.className = 'small text-muted';
     statusLine.textContent = `${left.length ? `${left.length} unfilled [VARIABLE${left.length === 1 ? '' : 'S'}]` : 'Every placeholder is filled'}`
@@ -29541,6 +30501,12 @@ export function createSquadStarter(host, hooks) {
   }
 
   function onEditorChange() {
+    if (micro) {
+      if (pulling) return;
+      clearTimeout(microTimer);
+      microTimer = setTimeout(validateMicro, 600);
+      return;
+    }
     if (!agentId) return;
     if (!pulling) {
       pending.prompt = currentText();
@@ -29622,6 +30588,11 @@ export function createSquadStarter(host, hooks) {
   }
 
   function keepViewState() {
+    if (micro && editor) {
+      const entry = models.get(`${squadId}/micro:${micro.id}`);
+      if (entry && editor.getModel() === entry.model) entry.view = editor.saveViewState();
+      return;
+    }
     if (!editor || !agentId) return;
     const entry = models.get(`${squadId}/${agentId}`);
     if (entry && editor.getModel() === entry.model) entry.view = editor.saveViewState();
@@ -29736,7 +30707,7 @@ export function createSquadStarter(host, hooks) {
           <span class="small text-muted">${esc(entry.agentId)}${entry.inPipeline ? '' : ' · not in the pipeline'}</span></span>
         ${warnings ? `<span class="ss-warn-badge" title="${warnings} check${warnings === 1 ? '' : 's'} to look at in Setup"
           aria-label="${warnings} check${warnings === 1 ? '' : 's'}">${warnings}</span>` : ''}
-      </button></li>`;
+      </button>${microChildren(entry.agentId, agent.name || agent.agent_id)}</li>`;
     };
     const lead = roster.filter(entry => entry.kind === 'lead');
     const subs = roster.filter(entry => entry.kind === 'subagent');
@@ -29747,9 +30718,141 @@ export function createSquadStarter(host, hooks) {
       <ul class="ss-roster-list">${subs.map(item).join('') || '<li class="small text-muted">No sub-agents yet.</li>'}</ul>`;
   }
 
+  /** The micro agents of one agent, nested under its button: a branch line in each one's colour. */
+  function microChildren(target, targetName) {
+    const entries = draft()?.micro?.[target] || [];
+    if (!entries.length) return '';
+    const button = id => {
+      const d = microDefs[id];
+      const current = micro?.id === id && micro?.target === target;
+      return `<button type="button" class="ss-agent ss-micro${current ? ' is-current' : ''}" data-ss-micro="${esc(id)}"
+          data-ss-micro-target="${esc(target)}" aria-current="${current}" style="--micro:${microColor(id)}"
+          title="${esc(d ? `${d.name}: ${d.focus}` : `Unknown micro agent ${id}`)} (micro agent of ${esc(targetName)})">
+        <span class="ss-micro-dot" aria-hidden="true"></span>
+        <span class="ss-agent-text"><strong>${esc(d?.name || id)}</strong>
+          <span class="small text-muted">micro · ${esc(d?.role || 'unknown')}</span></span></button>`;
+    };
+    return `<ul class="ss-micro-list" aria-label="Micro agents of ${esc(targetName)}">${entries.map(entry => (Array.isArray(entry)
+      ? `<li class="ss-micro-pair" style="--micro:${microColor(entry[0])}">${button(entry[0])}<span class="ss-micro-par" title="A pair: both run in parallel">∥</span>${button(entry[1])}</li>`
+      : `<li style="--micro:${microColor(entry)}">${button(entry)}</li>`)).join('')}</ul>`;
+  }
+
+  async function loadMicroDefs() {
+    try {
+      const data = await Api.listMicroAgents(squadId);
+      microDefs = Object.fromEntries((data.micro_agents || []).map(d => [d.id, d]));
+    } catch {
+      microDefs = {};
+    }
+    if (dialog.open) renderRoster();
+  }
+
+  // --- A micro agent shown in the starter: its YAML in the editor, its details in the panel -------
+  async function showMicro(id, target) {
+    flush();
+    keepBuildInputs();
+    keepViewState();
+    closePopover();
+    agentId = '';
+    micro = { id, target };
+    if (!microDefs[id]) await loadMicroDefs();
+    const text = microDefs[id]?.yaml || '';
+    if (editor) {
+      const key = `${squadId}/micro:${id}`;
+      let entry = models.get(key);
+      if (!entry) {
+        entry = { model: monaco.editor.createModel(text, 'yaml'), view: null };
+        models.set(key, entry);
+      }
+      editor.setModel(entry.model);
+      if (entry.view) editor.restoreViewState(entry.view);
+      decorations = editor.deltaDecorations(decorations, []);
+    } else if (textarea) {
+      pulling = true;
+      textarea.value = text;
+      pulling = false;
+    }
+    renderAll();
+    validateMicro();
+  }
+
+  function renderMicroPanel() {
+    const d = microDefs[micro.id];
+    const target = agentOf(micro.target);
+    const pair = (draft()?.micro?.[micro.target] || []).find(entry => Array.isArray(entry) && entry.includes(micro.id));
+    const where = pair
+      ? `In a pair for the Lead (${esc(pair.map(id => microDefs[id]?.name || id).join(' ∥ '))}): after each sub-agent result both run in parallel and the Lead receives both answers.`
+      : `Attached to <strong>${esc(target?.name || micro.target)}</strong>: it runs in parallel with that agent's other micro agents on its result after every turn. A checker's fail sends the agent back with the reasons.`;
+    panel.innerHTML = `<div class="ss-micro-head" style="--micro:${microColor(micro.id)}">
+        <span class="ss-micro-dot" aria-hidden="true"></span><h3>${esc(d?.name || micro.id)}</h3>
+        <span class="small text-muted">micro agent${d ? ` · ${esc(d.role)} · ${esc(d.scope)}` : ''}</span></div>
+      <p class="small">${where}</p>
+      ${d ? `<p class="small"><strong>Its one job:</strong> ${esc(d.focus)}</p>
+        <p class="small text-muted">Input: ${esc(d.input)} (up to ${d.max_items}) · Tools: ${d.tools.length ? esc(d.tools.join(', ')) : 'none'} ·
+          Model: ${esc(d.model)} · Policy: ${d.policy.attempts} attempts, then ${esc(d.policy.on_exhausted)}</p>`
+        : '<p class="small text-danger">No micro agent with this id: write its YAML on the right and save it.</p>'}
+      <div class="ss-micro-actions">
+        <button class="btn btn-sm btn-primary" type="button" data-ss-act="micro-save">Save micro agent</button>
+        <button class="btn btn-sm" type="button" data-ss-act="micro-test" title="Run it once on a pasted result">Test…</button>
+      </div>
+      <div class="ss-micro-check small" data-ss="micro-check">Checking…</div>
+      <div class="ss-field-head"><span class="small">The prompt it gets</span>
+        <span class="small text-muted">the generic micro agent prompt, filled from the YAML</span></div>
+      <pre class="ss-micro-prompt" data-ss="micro-prompt"></pre>`;
+  }
+
+  async function validateMicro() {
+    if (!micro) return;
+    const shown = micro.id;
+    try {
+      const result = await Api.validateMicroAgent(currentText());
+      if (micro?.id !== shown) return;
+      const box = panel.querySelector('[data-ss="micro-check"]');
+      if (box) {
+        const lines = [...result.problems.map(p => `<li class="text-danger">${esc(p)}</li>`),
+          ...result.warnings.map(w => `<li class="text-warning">${esc(w)}</li>`)];
+        box.innerHTML = `${result.ok ? '<span class="text-success">Valid.</span>' : '<strong class="text-danger">Not valid yet:</strong>'}${lines.length ? `<ul>${lines.join('')}</ul>` : ''}`;
+      }
+      const pre = panel.querySelector('[data-ss="micro-prompt"]');
+      if (pre) pre.textContent = result.prompt || '(fix the problems to see the prompt)';
+    } catch (error) {
+      const box = panel.querySelector('[data-ss="micro-check"]');
+      if (box) box.textContent = `Could not check it: ${error.message}`;
+    }
+  }
+
+  async function saveMicro() {
+    if (!micro) return;
+    const text = currentText();
+    const id = (text.match(/^id:\s*([a-z0-9-]+)/m) || [])[1] || micro.id;
+    const scope = microDefs[micro.id]?.scope === 'squad' ? squadId : null;
+    try {
+      const saved = await Api.saveMicroAgent(id, text, scope);
+      await loadMicroDefs();
+      say(`Saved micro agent ${saved.id}${scope ? ' in this squad' : ' to the shared library'}.`, 'success');
+      if (saved.id !== micro.id) say(`Saved as ${saved.id}; the squad still points to ${micro.id}.`, 'warning', 10000);
+      renderMicroPanel();
+      validateMicro();
+    } catch (error) {
+      say(`Could not save the micro agent: ${error.message}`, 'danger', 12000);
+    }
+  }
+
   function renderHead() {
     const d = draft();
     const current = design();
+    dialog.querySelector('.ss-tabs').hidden = Boolean(micro);
+    for (const act of ['load-template', 'add-section', 'output-format', 'tidy']) {
+      const button = dialog.querySelector(`[data-ss-act="${act}"]`);
+      if (button) button.disabled = Boolean(micro);
+    }
+    if (micro) {
+      const name = microDefs[micro.id]?.name || micro.id;
+      const of = agentOf(micro.target);
+      $('squad').textContent = d ? `${d.name} · Micro agent: ${name} (of ${of?.name || micro.target})` : '';
+      $('prompt-title').textContent = `Micro agent YAML · ${name}`;
+      return;
+    }
     $('squad').textContent = d ? `${d.name}${current ? ` · ${current.kind === 'lead' ? 'Lead' : 'Sub-agent'}: ${current.name}` : ''}` : '';
     $('prompt-title').textContent = current ? `Prompt · ${current.name}` : 'Prompt';
     dialog.querySelectorAll('[data-ss-tab]').forEach(tab => {
@@ -29878,10 +30981,32 @@ export function createSquadStarter(host, hooks) {
           <button class="btn btn-sm" type="button" data-ss-act="new-tool" title="Build a new tool in the Tool Builder and give it to this agent">New tool…</button></div>
         <div class="ss-chips">${chips}</div>
         ${lead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}</div>
+      ${lead ? '' : toolUseHtml(current.tools.length > 0)}
       ${checksHtml()}
       <div class="ss-setup-actions">
         <button class="btn btn-primary" type="button" data-ss-act="start-build">Start building</button>
         <span class="small text-muted">Writes the remaining sections one at a time, each building on the ones before it.</span></div>`;
+  }
+
+  /** A sub-agent's tool-use settings: the reminder added to its message every turn, and whether a
+   * reply without a tool call is corrected, retried once in a fresh turn and then failed. */
+  function toolUseHtml(hasTools) {
+    const agent = agentOf() || {};
+    const remind = Boolean(agent.remindEveryTurn);
+    const require = Boolean(agent.requireToolCall) && hasTools;
+    return `<fieldset class="ss-field ss-tool-use">
+        <legend class="small">Tool use</legend>
+        <label class="small"><input type="checkbox" data-ss-tooluse="remindEveryTurn" ${remind ? 'checked' : ''}>
+          Remind every turn</label>
+        <textarea class="form-input" rows="2" maxlength="2000" data-ss-tooluse="toolReminder" ${remind ? '' : 'disabled'}
+          aria-label="Reminder text"
+          placeholder="e.g. Call factual_lookup now before you write anything. Report only what the tool returned.">${esc(agent.toolReminder || '')}</textarea>
+        <label class="small"><input type="checkbox" data-ss-tooluse="requireToolCall" ${require ? 'checked' : ''} ${hasTools ? '' : 'disabled'}>
+          Require a tool call</label>
+        <p class="small text-muted">${hasTools
+          ? 'A reply without a tool call gets one correction (ending with the reminder above), then one fresh try; after that the task fails and the reply is thrown away, so nothing made up reaches the next step.'
+          : 'Add a tool first: an agent with no tools cannot be required to call one.'}</p>
+      </fieldset>`;
   }
 
   /** Every section of the prompt with where it stands in the build. */
@@ -29984,6 +31109,7 @@ export function createSquadStarter(host, hooks) {
   }
 
   function renderPanel() {
+    if (micro) { renderMicroPanel(); return; }
     if (!agentOf()) { panel.innerHTML = '<p class="small text-muted">Choose an agent on the left.</p>'; return; }
     if (ui().tab === 'build') renderBuild();
     else { renderSetup(); highlightSection(''); }
@@ -30032,6 +31158,9 @@ export function createSquadStarter(host, hooks) {
       leadRole: current.kind === 'subagent' && d.lead ? readSection(d.lead.prompt, 'Role') : '',
       pipeline: current.kind === 'lead' ? pipelineText(d) : '',
       askStep: d.members.some(member => member.agent_id === 'questionnaire'),
+      saveStep: d.members.some(member => member.agent_id === 'save-file'),
+      buildStep: d.members.some(member => member.agent_id === 'build-references'),
+      checkStep: d.members.some(member => member.agent_id === 'check-citations'),
       ...extra,
     };
   }
@@ -30500,6 +31629,12 @@ export function createSquadStarter(host, hooks) {
 
   // --- Switching agents, opening and closing -----------------------------------------------------
   async function showAgent(id) {
+    if (micro) {
+      keepViewState();
+      clearTimeout(microTimer);
+      micro = null;
+      agentId = '';
+    }
     if (id !== agentId) {
       flush();
       keepBuildInputs();
@@ -30544,16 +31679,28 @@ export function createSquadStarter(host, hooks) {
     if (event.key === 'Enter' && event.target.dataset?.ssField === 'description') event.preventDefault();
   });
 
+  // A press on a micro agent must not move the focus first: leaving a field re-renders the roster,
+  // which would replace the button before the click lands.
+  dialog.addEventListener('mousedown', event => {
+    if (event.target.closest('[data-ss-micro]')) event.preventDefault();
+  });
+
   dialog.addEventListener('click', async event => {
     const button = event.target.closest('button');
     if (!button || !dialog.contains(button)) return;
     const data = button.dataset;
+    if (data.ssMicro) { await showMicro(data.ssMicro, data.ssMicroTarget); return; }
     if (data.ssAgent) { await showAgent(data.ssAgent); return; }
     if (data.ssTab) {
       keepBuildInputs();
       ui().tab = data.ssTab;
       remember();
       renderAll();
+      return;
+    }
+    if (data.ssAct === 'micro-save') { saveMicro(); return; }
+    if (data.ssAct === 'micro-test' && micro) {
+      openMicroMaker(dialog, { microId: micro.id, squadId, onSaved: () => loadMicroDefs() });
       return;
     }
     if (data.ssDraft) { draftWithAi(data.ssDraft); return; }
@@ -30695,6 +31842,8 @@ export function createSquadStarter(host, hooks) {
     } else if (target.dataset.ssSection) {
       const heading = target.dataset.ssSection;
       setText(writeSection(currentText(), heading, target.value.trim() ? target.value : `[${placeholderName(heading)}]`));
+    } else if (target.dataset.ssTooluse === 'toolReminder') {
+      change({ toolReminder: target.value });
     } else if (target.dataset.ssSquad) {
       hooks.onSquadChange?.({ [target.dataset.ssSquad]: target.value });
     } else if (target.dataset.ssBuild) {
@@ -30713,6 +31862,13 @@ export function createSquadStarter(host, hooks) {
     if (target === modelSelect) { prefs.model = modelSelect.value; savePrefs(); return; }
     if (target.dataset.ssOut === 'type' || target.dataset.ssOut === 'format') { onFormatPick(target); return; }
     if (target.matches('[data-ss-id]')) { renameFromSetup(target); return; }
+    if (target.dataset.ssTooluse === 'remindEveryTurn' || target.dataset.ssTooluse === 'requireToolCall') {
+      change({ [target.dataset.ssTooluse]: target.checked }, { now: true });
+      const text = panel.querySelector('[data-ss-tooluse="toolReminder"]');
+      if (text && target.dataset.ssTooluse === 'remindEveryTurn') text.disabled = !target.checked;
+      return;
+    }
+    if (target.dataset.ssTooluse === 'toolReminder') { flush(); return; }
     if (target.dataset.ssTool) {
       const tools = new Set(design().tools);
       if (target.checked) tools.add(target.dataset.ssTool);
@@ -30795,6 +31951,7 @@ export function createSquadStarter(host, hooks) {
         agentId = '';
       }
       renderModels();
+      loadMicroDefs();
       if (!dialog.open) dialog.showModal();
       await ensureEditor();
       if (disposed) return;
@@ -30806,6 +31963,7 @@ export function createSquadStarter(host, hooks) {
     /** The builder changed the squad (a save, a new tool): show its current state. */
     refresh() {
       if (!dialog.open) return;
+      if (micro) { loadMicroDefs(); renderRoster(); return; }
       flush();
       if (!agentOf()) { agentId = rosterOrder(draft())[0]?.agentId || ''; }
       showAgentText();
@@ -30819,6 +31977,7 @@ export function createSquadStarter(host, hooks) {
       if (entry) { models.delete(`${squadId}/${oldId}`); models.set(`${squadId}/${newId}`, entry); }
       if (uiState.has(oldId)) { uiState.set(newId, uiState.get(oldId)); uiState.delete(oldId); }
       if (agentId === oldId) agentId = newId;
+      if (micro?.target === oldId) micro.target = newId;
     },
     dispose() {
       if (disposed) return;
@@ -31197,6 +32356,20 @@ function leadRules(ctx) {
     rules.push('To ask the user something, the Lead delegates to the Ask the user step and writes the questions in its '
       + 'task, one per line.');
   }
+  if (ctx.buildStep) {
+    rules.push('After the writer, the Lead delegates to the Build references step: Novous writes the reference list '
+      + 'from the tools’ data, so the Lead never asks the writer for one. When the step fails, the Lead sends the '
+      + 'writer back to fix the listed problems.');
+  }
+  if (ctx.checkStep) {
+    rules.push(`After ${ctx.buildStep ? 'Build references' : 'the writer'}, the Lead delegates to the Check citations `
+      + 'step. When the check fails, the Lead sends the writer back to fix the listed citations; when it passes, the '
+      + 'Lead moves on.');
+  }
+  if (ctx.saveStep) {
+    rules.push('To keep a result as a file, the Lead delegates to the Save to file step right after the agent that '
+      + 'wrote it, with a short task such as "Save the review"; Novous names and saves the file itself.');
+  }
   return rules;
 }
 
@@ -31517,6 +32690,62 @@ export function squadDesignMarkdown(draft) {
       field('Description', design.description), field('Tools', design.tools.join(', ') || 'none'), '');
   });
   return lines.join('\n');
+}
+
+// --- Micro agents: the "## Micro Agents" section Novous keeps in a sub-agent's prompt ------------
+const MICRO_HEADING = /^micro agents$/i;
+export const ASK_MICRO_TOOL = 'ask_micro_agent';
+export const ASK_MICRO_PER_TASK = 2;
+
+/**
+ * The section that tells a sub-agent who checks its result: one line per attached micro agent
+ * (`entries` are micro ids; `defs` maps id -> { name, role, focus }), how to pass, and how to ask
+ * one to check a draft first with ask_micro_agent. '' when it has no micro agents.
+ */
+export function microSectionText(entries, defs = {}) {
+  const ids = (entries || []).filter(entry => typeof entry === 'string');
+  if (!ids.length) return '';
+  const lines = ids.map(id => {
+    const d = defs[id];
+    return `- **${d?.name || id}** (\`${id}\`${d?.role ? `, ${d.role}` : ''})${d?.focus ? `: ${String(d.focus).trim()}` : '.'}`;
+  });
+  return ['## Micro Agents',
+    'After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.',
+    ...lines,
+    'To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.',
+    `Before you reply you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have it checked first `
+      + `(at most ${ASK_MICRO_PER_TASK} times per task).`].join('\n');
+}
+
+/** The prompt's "## Micro Agents" section, or ''. */
+export function microSectionOf(prompt) {
+  const text = lf(prompt);
+  const found = promptSections(text).find(item => MICRO_HEADING.test(String(item.heading || '').trim()));
+  return found ? text.slice(found.start, found.end).trim() : '';
+}
+
+/**
+ * Put `section` into the prompt as its "## Micro Agents" section: replaced in place, else placed just
+ * before "## Available Tools" (or at the end), and removed when `section` is empty.
+ */
+export function applyMicroSection(prompt, section) {
+  return withEol(prompt, text => {
+    const value = lf(section).trim();
+    const sections = promptSections(text);
+    const found = sections.find(item => MICRO_HEADING.test(String(item.heading || '').trim()));
+    if (found) {
+      const before = text.slice(0, found.start).replace(/\s+$/, '');
+      const after = text.slice(found.end).trim();
+      return `${[before, value, after].filter(Boolean).join('\n\n')}\n`;
+    }
+    if (!value) return text;
+    const tools = sections.find(item => isToolsHeading(item.heading));
+    if (tools) {
+      const before = text.slice(0, tools.start).replace(/\s+$/, '');
+      return `${[before, value, text.slice(tools.start).trim()].filter(Boolean).join('\n\n')}\n`;
+    }
+    return `${[text.replace(/\s+$/, ''), value].filter(Boolean).join('\n\n')}\n`;
+  });
 }
 
 ````
@@ -32367,6 +33596,11 @@ function agentFromNode(agentId, node, fallbackName) {
     exists: !missing,
     inFolder: Boolean(node?.in_folder),
     programmatic: node?.kind === 'programmatic',
+    // Tool-use settings (sub-agents): the reminder added to its message every turn, and whether a
+    // reply without a tool call is corrected, retried and then failed.
+    remindEveryTurn: !missing && Boolean(node.remind_every_turn),
+    toolReminder: missing ? '' : String(node.tool_reminder || ''),
+    requireToolCall: !missing && Boolean(node.require_tool_call),
   };
 }
 
@@ -32374,6 +33608,7 @@ function newAgent(agentId, name) {
   return {
     agent_id: agentId, name, description: '', model: '', tools: [], prompt: '',
     exists: false, inFolder: false, programmatic: false, max_calls: null, timeout_s: null,
+    remindEveryTurn: false, toolReminder: '', requireToolCall: false,
   };
 }
 
@@ -32402,6 +33637,8 @@ export function draftFromDetail(detail) {
     edges: (pipeline.edges || []).map(edge => [edge[0], edge[1]]),
     limits: { ...(pipeline.limits || {}) },
     layout: { ...(pipeline.layout || {}) },
+    // Micro agents in the diagram: { sub-agent id: [micro id, ...], lead id: [[id, id], ...] }.
+    micro: copyMicro(pipeline.micro),
     readOnly: Boolean(detail.dedicated_pipeline),
     convertible: !detail.has_definition && Boolean(squad.pattern) && squad.pattern !== 'lead' && !detail.dedicated_pipeline,
     hasDefinition: Boolean(detail.has_definition),
@@ -32414,6 +33651,61 @@ export function draftFromDetail(detail) {
   };
   autoLayout(draft);
   return draft;
+}
+
+function copyMicro(micro) {
+  return Object.fromEntries(Object.entries(micro || {}).filter(([, list]) => Array.isArray(list))
+    .map(([target, list]) => [target, list.map(entry => (Array.isArray(entry) ? [...entry] : entry))]));
+}
+
+// --- Micro agents attached in the diagram (micro_agents component) -------------------------------
+export const MICRO_PER_MEMBER = 4;
+export const MICRO_PAIRS_PER_LEAD = 3;
+
+/** Why a micro agent cannot be attached to a sub-agent ('' when it can). */
+export function microProblem(draft, target, microId) {
+  const member = draft.members.find(m => m.agent_id === target);
+  if (!member) return draft.lead?.agent_id === target ? 'The Lead takes micro agents in pairs.' : 'Select a sub-agent first.';
+  if (member.programmatic) return 'Novous steps take no micro agents.';
+  const list = draft.micro?.[target] || [];
+  if (list.includes(microId)) return 'It is already attached to this sub-agent.';
+  if (list.length >= MICRO_PER_MEMBER) return `A sub-agent can have at most ${MICRO_PER_MEMBER} micro agents.`;
+  return '';
+}
+
+/** Attach a micro agent to a sub-agent; it runs in parallel with the others on the sub-agent's turn. */
+export function attachMicro(draft, target, microId) {
+  const problem = microProblem(draft, target, microId);
+  if (problem) throw new Error(problem);
+  draft.micro ||= {};
+  draft.micro[target] = [...(draft.micro[target] || []), microId];
+}
+
+/** Give the Lead a micro pair: two micro agents that run in parallel, the Lead receiving both. */
+export function attachPair(draft, first, second) {
+  const lead = draft.lead?.agent_id;
+  if (!lead) throw new Error('The squad has no Lead.');
+  if (!first || !second) throw new Error('A micro pair needs two micro agents.');
+  const pairs = draft.micro?.[lead] || [];
+  if (pairs.length >= MICRO_PAIRS_PER_LEAD) throw new Error(`The Lead can have at most ${MICRO_PAIRS_PER_LEAD} micro pairs.`);
+  draft.micro ||= {};
+  draft.micro[lead] = [...pairs, [first, second]];
+}
+
+/** Remove the micro agent (or the Lead's pair) at ``index`` of ``target``. */
+export function detachMicro(draft, target, index) {
+  const list = draft.micro?.[target];
+  if (!list || index < 0 || index >= list.length) return;
+  list.splice(index, 1);
+  if (!list.length) delete draft.micro[target];
+}
+
+/** Every attachment as rows: { target, index, ids, pair } (for drawing and listing). */
+export function microRows(draft) {
+  const lead = draft.lead?.agent_id;
+  return Object.entries(draft.micro || {}).flatMap(([target, list]) => list.map((entry, index) => ({
+    target, index, pair: target === lead, ids: Array.isArray(entry) ? entry : [entry],
+  })));
 }
 
 /** What the builder keeps on the server as unsaved work: a plain copy of the draft. */
@@ -32464,6 +33756,7 @@ export function draftFromStored(detail, stored) {
     edges: Array.isArray(data.edges) ? data.edges.filter(Array.isArray).map(([from, to]) => [from, to]) : base.edges,
     limits: { ...(data.limits || base.limits) },
     layout: { ...base.layout, ...(data.layout || {}) },
+    micro: data.micro && typeof data.micro === 'object' ? copyMicro(data.micro) : base.micro,
     removed: Array.isArray(data.removed) ? data.removed.map(String) : [],
     leadSpot: data.leadSpot || null,
     convertible: base.convertible && data.convertible !== false,
@@ -32540,6 +33833,19 @@ export const NOVOUS_STEPS = {
     name: 'Knowledge search',
     role: 'Novous step: searches the knowledge base with the Lead’s task text as the query and passes the matching passages on.',
   },
+  'save-file': {
+    name: 'Save to file',
+    role: 'Novous step: saves the previous step’s full result as a .txt file in squad_reports/, named from the user’s request and today’s date.',
+  },
+  // The two below are standalone Python modules in novous_steps/ (their SUMMARY says the same).
+  'build-references': {
+    name: 'Build references',
+    role: 'Novous step: writes the REFERENCES list in code from the tools’ data (APA 7) and corrects the in-text citations to match it.',
+  },
+  'check-citations': {
+    name: 'Check citations',
+    role: 'Novous step: checks every reference’s DOI or URL against what the tools returned in this run, finds references listed twice and in-text citations with no reference; on a failure the writer is sent back with the problems.',
+  },
 };
 
 /** Add a Novous step (not connected yet) and return it. Throws when the squad already has it. */
@@ -32584,6 +33890,7 @@ export function removeAgent(draft, agentId) {
     draft.members = draft.members.filter(member => member.agent_id !== agentId);
   }
   delete draft.layout[agentId];
+  if (draft.micro) delete draft.micro[agentId];
   return agent;
 }
 
@@ -32604,6 +33911,10 @@ export function renameAgent(draft, oldId, newId) {
   }
   agent.agent_id = newId;
   draft.edges = draft.edges.map(([from, to]) => [from === oldId ? newId : from, to === oldId ? newId : to]);
+  if (draft.micro?.[oldId]) {
+    draft.micro[newId] = draft.micro[oldId];
+    delete draft.micro[oldId];
+  }
   if (draft.layout[oldId]) {
     draft.layout[newId] = draft.layout[oldId];
     delete draft.layout[oldId];
@@ -32901,6 +34212,16 @@ export function fillTemplate(template, draft, agent) {
 
 /** The body for PUT /api/squads/{id}. */
 export function savePayload(draft) {
+  // A sub-agent's tool-use settings, sent once they are on or were changed (so untouched agents' files
+  // keep their keys as they are); the Lead and Novous steps never send them.
+  const toolSettings = item => (item.programmatic || item === draft.lead
+    || !(item.remindEveryTurn || String(item.toolReminder || '').trim() || item.requireToolCall || item.toolSettingsTouched))
+    ? {}
+    : {
+      remind_every_turn: Boolean(item.remindEveryTurn),
+      tool_reminder: String(item.toolReminder || '').trim(),
+      require_tool_call: Boolean(item.requireToolCall),
+    };
   const agent = item => ({
     agent_id: item.agent_id,
     name: String(item.name || item.agent_id).trim(),
@@ -32909,6 +34230,7 @@ export function savePayload(draft) {
     tools: item.programmatic ? [] : [...(item.tools || [])],
     prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
     ...(item.exists && item.renamedFrom && item.renamedFrom !== item.agent_id ? { renamed_from: item.renamedFrom } : {}),
+    ...toolSettings(item),
   });
   const limits = Object.fromEntries(Object.entries(draft.limits || {})
     .filter(([, value]) => Number.isInteger(value)));
@@ -32932,6 +34254,9 @@ export function savePayload(draft) {
       edges: draft.edges.map(([from, to]) => [from, to]),
       limits,
       layout,
+      micro: Object.fromEntries(Object.entries(copyMicro(draft.micro))
+        .filter(([target, list]) => list.length && (target === draft.lead?.agent_id
+          || draft.members.some(member => member.agent_id === target && !member.programmatic)))),
     },
   };
 }
@@ -34961,12 +36286,17 @@ export function renderFileManagerView(container) {
  * and sub-agents (*.yaml) of the library/ folder and its subfolders in one searchable page, plus management of the
  * library sources: extra folders/files (listed in library_paths.json / subagent_paths.json)
  * whose .md files load as agents and .yaml files as sub-agents.
+ * The Micro agents section lists the micro agents (micro_agents component) with their tools and where
+ * they are attached, and the micro tools only micro agents get.
  * Rendered both as the "Inventory" tab and by the standalone /inventory page.
  */
 import { Api } from '../api.js';
 import { esc, navigate, openInEditor } from '../shell.js';
 import { openToolDialog } from '../tool_dialog.js';
 import { groupTools, toolCategory } from '../tool_categories.js';
+import { microColor } from '../micro/micro_colors.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
+import { openMicroToolCode } from '../micro/code_view.js';
 import {
   addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceLabel, sourceSummary,
 } from '../library_sources.js';
@@ -34980,6 +36310,7 @@ const SECTIONS = [
   ['toollib', 'Tool library'],
   ['library', 'Agents'],
   ['subagent', 'Sub-agents'],
+  ['micro', 'Micro agents'],
   ['sources', 'Sources'],
 ];
 
@@ -35023,10 +36354,11 @@ export function renderInventoryView(container, payload = null) {
   }
 
   async function load() {
-    const [catalog, library, sources] = await Promise.all([
+    const [catalog, library, sources, micro] = await Promise.all([
       Api.getTools(),
       Api.getToolLibrary(),
       loadLibrarySources(),
+      Api.getMicroInventory().catch(error => ({ micro_agents: [], micro_tools: [], error: error.message })),
     ]);
     data = {
       tools: catalog.tools || [],
@@ -35037,6 +36369,7 @@ export function renderInventoryView(container, payload = null) {
       sources: sources.sources,
       sourceErrors: sources.errors,
       configs: sources.configs,
+      micro,
     };
     render();
   }
@@ -35089,6 +36422,7 @@ export function renderInventoryView(container, payload = null) {
       toollib: data.libraryTools.size,
       library: data.library.count,
       subagent: data.subagent.count,
+      micro: data.micro.micro_agents.length,
       sources: data.sources.filter(source => !source.builtin).length,
     };
     stats.innerHTML = [
@@ -35096,6 +36430,7 @@ export function renderInventoryView(container, payload = null) {
       [data.tools.filter(tool => data.libraryTools.has(tool.name)).length, 'in tool library'],
       [data.library.count, 'agents'],
       [data.subagent.count, 'sub-agents'],
+      [data.micro.micro_agents.length, 'micro agents'],
       [counts.sources, 'extra paths'],
       [newCount, 'new since last sync'],
     ].map(([value, label]) => `<div class="inv-stat"><strong>${value}</strong><span>${label}</span></div>`).join('');
@@ -35106,6 +36441,7 @@ export function renderInventoryView(container, payload = null) {
     if (view.section === 'tools') body.innerHTML = renderTools();
     else if (view.section === 'toollib') body.innerHTML = renderToolLibrary();
     else if (view.section === 'sources') body.innerHTML = renderSources();
+    else if (view.section === 'micro') body.innerHTML = renderMicro();
     else body.innerHTML = renderDefinitions(view.section);
   }
 
@@ -35127,6 +36463,7 @@ export function renderInventoryView(container, payload = null) {
         ${items.map(tool => {
           const description = Array.isArray(tool.description) ? tool.description.join(' ') : tool.description || '';
           const usedBy = users.get(tool.name) || [];
+          const microUsers = data.micro.micro_agents.filter(agent => agent.tools.includes(tool.name));
           const registered = data.libraryTools.get(tool.name);
           const custom = Boolean(registered?.custom || tool.custom);
           return `
@@ -35146,6 +36483,8 @@ export function renderInventoryView(container, payload = null) {
               </div>
               <div class="sq-tool-users">
                 <span class="small text-muted">${usedBy.length ? `Used by ${esc(usedBy.map(entry => entry.name).join(', '))}` : 'Not used by any agent'}</span>
+                ${microUsers.length ? `<span class="small inv-micro-users">Micro agents: ${microUsers.map(agent =>
+                  `<span class="inv-micro-dot" style="background:${microColor(agent.id)}"></span>${esc(agent.name)}`).join(', ')}</span>` : ''}
                 <span class="sq-tool-add">
                   <select class="form-select" aria-label="Agent to attach ${esc(tool.name)} to">
                     <option value="">Attach to…</option>${attachableAgents(usedBy.map(entry => entry.id))}
@@ -35170,6 +36509,98 @@ export function renderInventoryView(container, payload = null) {
           Build new tools in <a href="${standalone ? '/?tab=tools' : '#'}" ${standalone ? '' : 'data-act="go-tools"'}>Tools</a>.</p>
         ${warnings}
         <div class="sq-tool-catalog">${groups || '<p class="text-muted small">No tools match.</p>'}</div>
+      </section>`;
+  }
+
+  /** Micro agents: the micro tools grouped by category (with their Python code), and every micro agent. */
+  function renderMicro() {
+    const micro = data.micro;
+    const toolNames = new Set(micro.micro_tools.map(tool => tool.name));
+    const nameOf = id => micro.micro_agents.find(agent => agent.id === id)?.name || id;
+    const tools = micro.micro_tools.filter(tool => matches(tool.name, tool.category, tool.summary, tool.docstring,
+      tool.used_by.map(nameOf)));
+    const agents = micro.micro_agents.filter(agent => matches(agent.id, agent.name, agent.role, agent.focus, agent.tools,
+      agent.used_in.map(use => `${use.squad_name} ${use.target}`)));
+    const shape = returns => (returns ? `<ul class="inv-shape">${Object.entries(returns).map(([key, field]) =>
+      `<li><code>${esc(key)}</code>${field.is_list ? ' list' : ''}${field.optional ? ' <span class="text-muted">optional</span>' : ''}${field.items
+        ? `<ul>${Object.entries(field.items).map(([k, f]) => `<li><code>${esc(k)}</code>${f.optional ? ' <span class="text-muted">optional</span>' : ''}</li>`).join('')}</ul>` : ''}</li>`).join('')}</ul>`
+      : '<p class="small text-muted">No documented return shape.</p>');
+    const toolRow = tool => `
+      <div class="sq-tool-item inv-micro-tool" data-micro-tool="${esc(tool.name)}">
+        <div>
+          <strong>${esc(tool.name)}</strong> <span class="badge badge-accent">micro tool</span>
+          ${tool.can_auto_run ? '<span class="badge" title="Python can fill its arguments, so a micro agent can list it in always_run">auto</span>'
+            : '<span class="badge" title="Needs arguments only the micro agent can give: it is the model\'s pick">model picks</span>'}
+          <p class="text-muted small">${esc(tool.summary)}</p>
+          <code class="small">${esc(tool.signature)}</code>
+          <div class="toolbar-row inv-tool-actions">
+            <button type="button" class="btn btn-sm" data-act="micro-code" data-tool-name="${esc(tool.name)}">View Python code</button>
+          </div>
+          <details class="inv-micro-doc"><summary class="small">Docstring and what Python reads from it</summary>
+            <div class="inv-micro-doc-cols">
+              <pre>${esc(tool.docstring)}</pre>
+              <div>
+                <table class="inv-micro-params"><tr><th>Argument</th><th></th><th>Allowed values</th></tr>
+                  ${Object.entries(tool.params).map(([name, info]) => `<tr><td><code>${esc(name)}</code></td>
+                    <td>${info.required ? 'required' : 'optional'}</td><td>${info.choices.length ? esc(info.choices.join(', ')) : '<span class="text-muted">any</span>'}</td></tr>`).join('')
+                    || '<tr><td colspan="3" class="text-muted">no arguments (Novous gives it the run\'s evidence)</td></tr>'}</table>
+                <span class="small text-muted">Output it must return</span>${shape(tool.returns)}
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="sq-tool-users"><span class="small text-muted">${tool.used_by.length
+          ? `Used by ${tool.used_by.map(id => `<span class="inv-micro-dot" style="background:${microColor(id)}"></span>${esc(nameOf(id))}${
+            tool.always_run_by.includes(id) ? ' <em>(runs every time)</em>' : ''}`).join(', ')}`
+          : 'Not used by any micro agent'}</span></div>
+      </div>`;
+    const categories = (micro.categories || [...new Set(tools.map(tool => tool.category))]).map(category => {
+      const items = tools.filter(tool => tool.category === category);
+      return items.length ? `<section class="sq-tool-category" aria-label="${esc(category)}">
+          <h4>${esc(category)} <span class="text-muted small">(${items.length})</span></h4>${items.map(toolRow).join('')}</section>` : '';
+    }).join('');
+    const agentRows = agents.map(agent => `
+      <div class="sq-tool-item inv-micro-agent" style="--micro:${microColor(agent.id)}">
+        <div>
+          <span class="inv-micro-dot" style="background:${microColor(agent.id)}"></span><strong>${esc(agent.name)}</strong>
+          <code class="small">${esc(agent.id)}</code> <span class="badge">${esc(agent.role)}</span>
+          <span class="badge${agent.scope === 'library' ? '' : ' badge-accent'}">${agent.scope === 'library' ? 'shared library' : 'one squad'}</span>
+          <p class="small">${esc(agent.focus)}</p>
+          <p class="small text-muted">Input: ${esc(agent.input)} (up to ${agent.max_items}) · Model: ${esc(agent.model)} ·
+            Policy: ${agent.policy.attempts} attempts, then ${esc(agent.policy.on_exhausted)}</p>
+          <div class="inv-micro-tools">${agent.tools.length ? agent.tools.map(tool => {
+            const always = (agent.always_run || []).includes(tool);
+            const label = `${esc(tool)}${always ? ' · runs every time' : ''}`;
+            return toolNames.has(tool)
+              ? `<button type="button" class="badge badge-accent inv-micro-toolbtn" data-act="micro-code" data-tool-name="${esc(tool)}"
+                  title="A micro tool${always ? ' Python runs on every item' : ' the model may pick'} · click for its Python code">${label}</button>`
+              : `<span class="badge" title="A tool from the catalog; the model may pick it">${label}</span>`;
+          }).join(' ') : '<span class="small text-muted">No tools: it decides from the item alone.</span>'}</div>
+          <div class="toolbar-row inv-tool-actions">
+            <button type="button" class="btn btn-sm" data-act="micro-edit" data-micro-id="${esc(agent.id)}">View / edit YAML</button>
+            <button type="button" class="btn btn-sm" data-act="micro-test" data-micro-id="${esc(agent.id)}">Test…</button>
+          </div>
+        </div>
+        <div class="sq-tool-users"><span class="small text-muted">${agent.used_in.length
+          ? `Attached in ${agent.used_in.map(use => `${esc(use.squad_name)} › ${esc(use.target)}${use.pair ? ' (Lead pair)' : ''}`).join('; ')}`
+          : 'Not attached to any squad'}</span></div>
+      </div>`).join('');
+    return `
+      ${micro.error ? `<div class="sq-msg sq-msg-warn">Micro agents could not be loaded: ${esc(micro.error)}</div>` : ''}
+      <section class="card">
+        <div class="card-head"><h3>Micro tools <span class="text-muted small">(${tools.length})</span></h3></div>
+        <p class="text-muted small">Self-contained Python checks over what a squad run's tools really returned, offered to micro agents only
+          (<code>micro_agents/micro_tools/</code>, one module per category). Each is shaped like any Novous tool: a docstring with its
+          arguments and "Returns JSON" shape, so every call and output is checked. Tools marked <strong>auto</strong> can run on every
+          item by themselves (a micro agent's <code>always_run</code>); the others are the model's pick.</p>
+        <div class="sq-tool-catalog">${categories || '<p class="text-muted small">No micro tools match.</p>'}</div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h3>Micro agents <span class="text-muted small">(${agents.length})</span></h3>
+          <button type="button" class="btn btn-sm" data-act="micro-new">New micro agent…</button></div>
+        <p class="text-muted small">One job each, with up to 5 tools of their own; Python checks every answer. Attach them to a sub-agent
+          (or in pairs to the Lead) in Squad folders. Definitions are YAML files in <code>library/micro_agents/</code>.</p>
+        <div class="sq-tool-catalog">${agentRows || '<p class="text-muted small">No micro agents match.</p>'}</div>
       </section>`;
   }
 
@@ -35398,6 +36829,12 @@ export function renderInventoryView(container, payload = null) {
     const button = event.target.closest('button[data-act]');
     if (!button || !data) return;
     const act = button.dataset.act;
+    if (act === 'micro-code') { openMicroToolCode(container, button.dataset.toolName); return; }
+    if (act === 'micro-edit' || act === 'micro-test' || act === 'micro-new') {
+      openMicroMaker(container, { microId: button.dataset.microId || '', onSaved: () => load().catch(() => {}) });
+      if (act === 'micro-test') setTimeout(() => container.querySelector('.mm-dialog [data-tab="test"]')?.click(), 400);
+      return;
+    }
     if (act.endsWith('-tool')) {
       await toolAction(act, button);
     } else if (act === 'edit') {
@@ -36674,14 +38111,19 @@ import { esc, refreshSquads } from '../shell.js';
 import { groupTools } from '../tool_categories.js';
 import { createPromptStarter } from '../prompt_starter.js';
 import { createSquadStarter, lastSquadStarterAgent } from '../squad_starter/squad_starter.js';
-import { applyToolsSection, toolsSectionText } from '../squad_starter/squad_starter_model.js';
+import {
+  ASK_MICRO_TOOL, applyMicroSection, applyToolsSection, microSectionOf, microSectionText, toolsSectionText,
+} from '../squad_starter/squad_starter_model.js';
 import { squadReadiness, toolsAfterFix } from '../squads/readiness_model.js';
 import { openSquadScratchpad } from '../squad_scratchpad.js';
 import { createAgentScratchpad } from '../agent_scratchpad.js';
 import { buildTestPanel } from '../test_panel.js';
+import { openMicroToolTest } from '../micro/micro_test.js';
+import { openMicroMaker } from '../micro/micro_maker.js';
+import { microColor } from '../micro/micro_colors.js';
 import {
   CANVAS, DEFAULT_MODEL_LABEL, FINISH, LIMIT_RANGES, NODE_RANGES, START, addEdge, addLead, addMember, allIds,
-  NOVOUS_STEPS, addNovousStep, autoLayout, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
+  NOVOUS_STEPS, addNovousStep, attachMicro, attachPair, autoLayout, detachMicro, microProblem, microRows, checkDraft, connectProblem, curveControl, draftFromDetail, draftFromStored,
   edgeShape, executionOrder, fillTemplate, idLockReason, idTaken, insertIntoEdge, isConnected, layoutOrder, nearestEdge,
   pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
@@ -36735,6 +38177,8 @@ export function renderWorkspaceView(container, payload = null) {
     knowledgeBases: [],  // the RAG branches (GET /api/rag/bases), for the squad's Knowledge branch
     starterOnClick: readStarterOnClick(),
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
+    microDefs: {},     // micro agent definitions this squad can attach: { id: detail }
+    pendingPair: '',   // the first micro agent of a Lead pair being chosen
   };
   let starter = null;
   // The Squad Prompt Starter (squad_starter/): the pop-up that designs the Lead and its sub-agents.
@@ -36780,9 +38224,13 @@ export function renderWorkspaceView(container, payload = null) {
             <span class="sf-spacer"></span>
             <button class="btn btn-sm" type="button" data-act="add-member" title="Add a sub-agent to the squad">+ Sub-agent</button>
             <select class="form-select sf-novous-step" data-role="novous-step" aria-label="Add a Novous step"
-                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, or search the knowledge base">
+                    title="Steps Novous runs itself, without a model: ask the user questions in a pop-up, search the knowledge base, check a result’s citations, or save the previous result to a file">
               <option value="">+ Novous step…</option>
               ${Object.entries(NOVOUS_STEPS).map(([id, step]) => `<option value="${id}">${esc(step.name)}</option>`).join('')}
+            </select>
+            <select class="form-select sf-novous-step" data-role="micro-agent" aria-label="Attach a micro agent"
+                    title="Micro agents: small helpers with one job (fact check, tool-call test, code review, edit). Select a sub-agent to attach one (they run in parallel on its turn), or the Lead to give it a pair.">
+              <option value="">+ Micro agent…</option>
             </select>
             <button class="btn btn-sm" type="button" data-act="connect" aria-pressed="false"
                     title="Click a step, then the step that may follow it (or drag from a step's ● handle)">Connect</button>
@@ -36794,6 +38242,8 @@ export function renderWorkspaceView(container, payload = null) {
               <input type="checkbox" data-role="starter-on-click"> Squad Starter on click</label>
             <button class="btn btn-sm btn-primary" type="button" data-act="save">Save squad</button>
             <button class="btn btn-sm" type="button" data-act="test-run" title="Run the saved squad and watch its context live">Test run</button>
+            <button class="btn btn-sm" type="button" data-act="micro-test"
+                    title="Try a micro agent: it runs one tool and Python checks the call and the answer against the real result">Test micro agent</button>
           </div>
           <div data-role="banner"></div>
           <svg class="sf-canvas" data-role="canvas" viewBox="0 0 ${CANVAS.width} ${CANVAS.height}" tabindex="0"
@@ -36828,6 +38278,127 @@ export function renderWorkspaceView(container, payload = null) {
     event.target.value = '';
     if (id && state.draft && editable()) addNovousStepNow(id);
   });
+  // "+ Micro agent": attach to the selected sub-agent, or (two picks) give the Lead a pair.
+  $('micro-agent').addEventListener('change', event => {
+    const id = event.target.value;
+    event.target.value = '';
+    if (!id || !state.draft || !editable()) return;
+    if (id === '__new__') { openMakerFor(''); return; }
+    attachMicroNow(id);
+  });
+
+  async function loadMicroDefs() {
+    try {
+      const data = await Api.listMicroAgents(state.draft?.id || '');
+      state.microDefs = Object.fromEntries((data.micro_agents || []).map(detail => [detail.id, detail]));
+    } catch {
+      state.microDefs = {};
+    }
+    renderMicroSelect();
+    renderCanvas();
+    syncMicroWiring();
+  }
+
+  function renderMicroSelect() {
+    const select = $('micro-agent');
+    const defs = Object.values(state.microDefs).sort((a, b) => a.name.localeCompare(b.name));
+    select.innerHTML = `<option value="">${state.pendingPair ? `Pair ${esc(microName(state.pendingPair))} with…` : '+ Micro agent…'}</option>`
+      + defs.map(d => `<option value="${esc(d.id)}" title="${esc(d.focus)}">${esc(d.name)} (${esc(d.role)})</option>`).join('')
+      + '<option value="__new__">New micro agent…</option>';
+  }
+
+  function microName(id) {
+    return state.microDefs[id]?.name || id;
+  }
+
+
+
+  function attachMicroNow(id, target = '') {
+    const draft = state.draft;
+    const selected = target || (state.selection?.type === 'node' ? state.selection.id : '');
+    if (!selected) {
+      say('Select the sub-agent first (click it on the canvas), then pick the micro agent — or use the Micro agents section in its inspector.', 'warning');
+      return;
+    }
+    if (selected && selected === draft.lead?.agent_id) {
+      if (!state.pendingPair) {
+        state.pendingPair = id;
+        renderMicroSelect();
+        say(`Pair for the Lead: now pick the second micro agent to run in parallel with ${microName(id)}.`);
+        return;
+      }
+      try {
+        attachPair(draft, state.pendingPair, id);
+        say(`The Lead got the pair ${microName(state.pendingPair)} + ${microName(id)}: both run in parallel and the Lead receives both.`);
+        markDirty();
+      } catch (error) {
+        say(error.message, 'warning');
+      }
+      state.pendingPair = '';
+      renderMicroSelect();
+      renderCanvas();
+      return;
+    }
+    const problem = microProblem(draft, selected, id);
+    if (problem) { say(problem, 'warning'); return; }
+    attachMicro(draft, selected, id);
+    say(`Attached ${microName(id)} to ${nameOf(selected)}: it runs in parallel with its other micro agents on each of its turns.`
+      + ` Its prompt got a "## Micro Agents" section and the ${ASK_MICRO_TOOL} tool.`);
+    markDirty();
+    syncMicroWiring();
+    renderCanvas();
+    renderInspector();
+  }
+
+  /**
+   * Keep each sub-agent wired to its micro agents: its prompt's "## Micro Agents" section (who checks
+   * it, how to pass, how to ask first) and the ask_micro_agent tool, both present exactly when it has
+   * micro agents. Runs after every attach or detach and when the definitions load.
+   */
+  function syncMicroWiring() {
+    const draft = state.draft;
+    if (!draft || !editable()) return;
+    let changed = false;
+    for (const member of draft.members) {
+      if (member.programmatic) continue;
+      const entries = (draft.micro?.[member.agent_id] || []).filter(entry => typeof entry === 'string');
+      const wantTool = entries.length > 0;
+      const hasTool = member.tools.includes(ASK_MICRO_TOOL);
+      let toolsChanged = false;
+      if (wantTool !== hasTool) {
+        member.tools = wantTool ? [...member.tools, ASK_MICRO_TOOL] : member.tools.filter(tool => tool !== ASK_MICRO_TOOL);
+        toolsChanged = true;
+      }
+      const section = microSectionText(entries, state.microDefs);
+      let promptChanged = false;
+      if (String(member.prompt || '').trim() && microSectionOf(member.prompt) !== section.trim()) {
+        member.prompt = applyMicroSection(member.prompt, section);
+        promptChanged = true;
+      }
+      if (toolsChanged) syncToolsSection(member);
+      if (toolsChanged || promptChanged) {
+        changed = true;
+        const showing = state.selection?.type === 'node' && state.selection.id === member.agent_id;
+        const area = showing ? inspector.querySelector('[data-agent-field="prompt"]') : null;
+        if (area) area.value = member.prompt;
+      }
+    }
+    if (changed) {
+      markDirty();
+      if (squadStarter?.isOpen?.()) squadStarter.refresh();
+    }
+  }
+
+  function openMakerFor(microId) {
+    openMicroMaker(container, {
+      microId, squadId: state.draft?.id || '',
+      onSaved: async saved => {
+        await loadMicroDefs();
+        if (!microId && state.selection?.type === 'node' && editable()) attachMicroNow(saved.id);
+      },
+    });
+  }
+
   $('checks').addEventListener('click', event => {
     const button = event.target.closest('[data-fix]');
     if (!button) return;
@@ -37059,7 +38630,9 @@ export function renderWorkspaceView(container, payload = null) {
         restored: stored ? { savedAt: stored.saved_at, stale: Boolean(stored.base) && stored.base !== detail.version } : null,
       });
       say(detail.pipeline_errors?.length && !stored ? `The saved pipeline has problems: ${detail.pipeline_errors.join(' ')}` : '');
+      state.pendingPair = '';
       renderAll();
+      loadMicroDefs();
     } catch (error) {
       say(`Could not open the squad: ${error.message}`, 'danger');
     }
@@ -37139,6 +38712,64 @@ export function renderWorkspaceView(container, payload = null) {
     </g>`;
   }
 
+  /** Micro agents: chips under their sub-agent, each joined by its own straight vertical line (they
+   * run in parallel on its turn), and pairs beside the Lead on straight horizontal lines. Each micro
+   * agent has its own colour; chips that would leave the canvas go above the node instead. */
+  function microSvg() {
+    const draft = state.draft;
+    const chip = { w: 86, h: 20, gapY: 10 };
+    const byTarget = {};
+    microRows(draft).forEach(row => { (byTarget[row.target] ||= []).push(row); });
+    const chipSvg = (x, y, id) => {
+      const color = microColor(id);
+      return `<rect x="${x - chip.w / 2}" y="${y - chip.h / 2}" width="${chip.w}" height="${chip.h}" rx="10"
+          style="stroke:${color};fill:${color}2e" class="${state.microDefs[id] ? '' : 'is-unknown'}"></rect>
+        <circle cx="${x - chip.w / 2 + 9}" cy="${y}" r="3.5" style="fill:${color}"></circle>
+        <text x="${x + 4}" y="${y + 4}" text-anchor="middle">${esc(clip(microName(id), 13))}</text>`;
+    };
+    const group = (row, body) => {
+      const selected = state.selection?.type === 'micro' && state.selection.target === row.target && state.selection.index === row.index;
+      const tip = row.ids.map(id => `${microName(id)}: ${state.microDefs[id]?.focus || 'unknown micro agent'}`).join('\n');
+      return `<g class="sf-micro${selected ? ' is-selected' : ''}" data-micro="${esc(row.target)}" data-micro-index="${row.index}"
+          tabindex="0" role="button" aria-label="Micro ${row.pair ? 'pair' : 'agent'} ${esc(row.ids.map(microName).join(' and '))} on ${esc(nameOf(row.target))}">
+        <title>${esc(tip)}</title>${body}</g>`;
+    };
+    return Object.entries(byTarget).map(([target, rows]) => {
+      if (!agentById(target)) return '';
+      const c = at(target);
+      const box = boxOf(target);
+      if (rows[0].pair) {  // the Lead's pairs: one straight horizontal line each, from its right side
+        const x1 = c.x + box.w / 2;
+        return rows.map((row, i) => {
+          const y = c.y + (i - (rows.length - 1) / 2) * (chip.h + 6);
+          const a = x1 + 26 + chip.w / 2;
+          const b = a + chip.w + 14;
+          const color = microColor(row.ids[0]);
+          return group(row, `<path class="sf-micro-link" style="stroke:${color}" d="M${x1},${y} H${a - chip.w / 2}"></path>
+            ${chipSvg(a, y, row.ids[0])}
+            <path class="sf-micro-link" style="stroke:${microColor(row.ids[1])}" d="M${a + chip.w / 2},${y} H${b - chip.w / 2}"></path>
+            <text x="${(a + b) / 2}" y="${y - 5}" text-anchor="middle" class="sf-micro-pair">∥</text>
+            ${chipSvg(b, y, row.ids[1])}`);
+        }).join('');
+      }
+      // A sub-agent's micro agents: up to two columns inside the node's width, rows stacked; every
+      // line is a straight vertical line (to the chip above it in the same column after the first row).
+      const columns = rows.length > 1 ? [c.x - chip.w / 2 - 2, c.x + chip.w / 2 + 2] : [c.x];
+      const depth = Math.ceil(rows.length / columns.length);
+      const below = c.y + box.h / 2 + 18 + depth * (chip.h + chip.gapY) <= CANVAS.height;
+      const sign = below ? 1 : -1;
+      const edge = c.y + sign * box.h / 2;
+      return rows.map((row, i) => {
+        const x = columns[i % columns.length];
+        const level = Math.floor(i / columns.length);
+        const y = edge + sign * (18 + chip.h / 2 + level * (chip.h + chip.gapY));
+        const from = level === 0 ? edge : y - sign * (chip.h + chip.gapY) + sign * chip.h / 2;
+        return group(row, `<path class="sf-micro-link" style="stroke:${microColor(row.ids[0])}"
+            d="M${x},${from} V${y - sign * chip.h / 2}"></path>${chipSvg(x, y, row.ids[0])}`);
+      }).join('');
+    }).join('');
+  }
+
   /** A × on the selected agent: a mouse shortcut for the inspector's Delete button. */
   function deleteHandleSvg(id) {
     const box = boxOf(id);
@@ -37193,6 +38824,7 @@ export function renderWorkspaceView(container, payload = null) {
       <path class="sf-lead-span" d="M40,${leadAt.y + LEAD.h / 2 + 14} H${CANVAS.width - 40}"></path>
       <text x="${CANVAS.width - 44}" y="${leadAt.y + LEAD.h / 2 + 30}" text-anchor="end" class="sf-lead-note">The Lead picks each next step along these edges</text>
       ${edges}
+      ${microSvg()}
       ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
       ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
       ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
@@ -37349,8 +38981,11 @@ export function renderWorkspaceView(container, payload = null) {
     const remove = event.target.closest('[data-delete-node]');
     if (remove) { deleteAgent(remove.dataset.deleteNode); return; }
     if (event.target.closest('[data-add-lead]')) { addLeadNow(); return; }
+    const micro = event.target.closest('[data-micro]');
     const edge = event.target.closest('[data-edge]');
-    if (edge) {
+    if (micro) {
+      state.selection = { type: 'micro', target: micro.dataset.micro, index: Number(micro.dataset.microIndex) };
+    } else if (edge) {
       state.selection = { type: 'edge', index: Number(edge.dataset.edge) };
     } else if (!event.target.closest('[data-node]')) {
       state.selection = null;
@@ -37496,6 +39131,7 @@ export function renderWorkspaceView(container, payload = null) {
     }
     const novous = $('novous-step');
     novous.disabled = !canEdit;
+    $('micro-agent').disabled = !canEdit;
     for (const option of novous.options) {
       if (option.value) option.disabled = Boolean(draft && allIds(draft).includes(option.value));
     }
@@ -37757,10 +39393,23 @@ export function renderWorkspaceView(container, payload = null) {
           + '(it waits up to 5 minutes) and the next step gets your answers. Put it early in the pipeline.',
         'rag-retriever': 'The Lead’s task text is the search query. It searches the squad’s knowledge branch (in the squad '
           + 'settings), else the branch selected in Knowledge, and passes the matching passages to the next step.',
+        'save-file': 'Put it after the agent whose result should be kept (for example the writer). It saves that '
+          + 'result word for word as a .txt file in squad_reports/ inside the file manager folder, named from your '
+          + 'request and today’s date, and never overwrites an older file. No model is involved, so it cannot skip the save.',
+        'build-references': 'Put it right after the writer, with edges on to Check citations and back to the writer. '
+          + 'The writer is given the sources the tools returned, each with the in-text citation to use. This step '
+          + 'matches the writer’s citations to those sources, corrects their form and writes the REFERENCES list in '
+          + 'APA 7 from the tools’ data, so no reference is written by a model. No model is involved.',
+        'check-citations': 'Put it between the writer (or Build references) and Save to file, and add an edge from it '
+          + 'back to the writer. It compares every reference’s DOI or URL with what the tools really returned in this '
+          + 'run, and finds references listed twice and in-text citations with no reference. On any problem the task '
+          + 'fails and the Lead can send the writer back: the writer is shown the list of problems. No model is involved.',
       }[agent.agent_id];
       return `${inspectorHead(step ? step.name : agent.agent_id, agent, false)}
         <p class="small text-muted">${step ? esc(step.role) : 'A programmatic step: Novous runs it itself, so it has no prompt or tools.'}</p>
         ${how ? `<p class="small sf-field-hint">${esc(how)}</p>` : ''}
+        <div class="sf-prompt-head"><strong class="small">Code</strong><span class="sf-spacer"></span>
+          <button class="btn btn-sm" type="button" data-act="view-code" title="Show the Python Novous runs for this step (read-only)">View Python code</button></div>
         ${stepField(agent)}`;
     }
     const where = `library/squads/${state.draft.id}/${agentFile(agent, isLead)}`;
@@ -37788,6 +39437,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
       ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
       ${toolsField(agent)}
+      ${microField(agent, isLead)}
       ${isLead ? '' : `<div class="sf-grid">
         ${numberField('Max calls', 'max_calls', agent.max_calls, NODE_RANGES.max_calls, 'default 3', 'data-node-setting')}
         ${numberField('Timeout (s)', 'timeout_s', agent.timeout_s, NODE_RANGES.timeout_s, 'default 300', 'data-node-setting')}
@@ -37808,6 +39458,34 @@ export function renderWorkspaceView(container, payload = null) {
         placeholder="${isLead ? 'Load the Lead template, then fill it in the Prompt Starter.' : 'Load the sub-agent template, then fill it in the Prompt Starter.'}">${esc(agent.prompt)}</textarea>`;
   }
 
+  /** The agent's micro agents, listed with their colour, plus a picker that attaches to exactly this agent. */
+  function microField(agent, isLead) {
+    if (agent.programmatic) return '';
+    const list = state.draft.micro?.[agent.agent_id] || [];
+    const options = Object.values(state.microDefs).sort((a, b) => a.name.localeCompare(b.name))
+      .map(d => `<option value="${esc(d.id)}" title="${esc(d.focus)}">${esc(d.name)} (${esc(d.role)})</option>`).join('');
+    const dot = id => `<span class="sf-micro-dot" style="background:${microColor(id)}"></span>`;
+    const rows = list.map((entry, index) => {
+      const ids = Array.isArray(entry) ? entry : [entry];
+      return `<li>${ids.map(id => `${dot(id)}<span title="${esc(state.microDefs[id]?.focus || 'unknown micro agent')}">${esc(microName(id))}</span>`).join(' <span class="text-muted">∥</span> ')}
+        <button class="btn btn-sm" type="button" data-act="micro-detach-at" data-target="${esc(agent.agent_id)}" data-index="${index}" title="Detach">✕</button></li>`;
+    }).join('');
+    const picker = isLead
+      ? `<div class="sf-micro-pick"><select class="form-select" data-micro-pair="0" aria-label="First micro agent of the pair"><option value="">First…</option>${options}</select>
+          <select class="form-select" data-micro-pair="1" aria-label="Second micro agent of the pair"><option value="">Second…</option>${options}</select>
+          <button class="btn btn-sm" type="button" data-act="micro-add-pair">Add pair</button></div>`
+      : `<select class="form-select" data-micro-attach="${esc(agent.agent_id)}" aria-label="Attach a micro agent to ${esc(agent.name || agent.agent_id)}">
+          <option value="">Attach a micro agent to ${esc(clip(agent.name || agent.agent_id, 24))}…</option>${options}</select>`;
+    return `<details class="sf-tools sf-micro-field" open>
+      <summary><strong class="small">Micro agents</strong> <span class="small text-muted">(${list.length}${isLead ? ' pairs' : ''})</span></summary>
+      <p class="small text-muted">${isLead
+        ? 'Pairs: after each sub-agent result, both run in parallel and you receive both answers and whether they agree.'
+        : 'Each runs in parallel on this agent’s result after every turn; a checker’s fail sends it back with the reasons.'}</p>
+      ${rows ? `<ul class="sf-micro-list">${rows}</ul>` : ''}
+      ${picker}
+    </details>`;
+  }
+
   /** Whether the Prompt Starter window is showing this agent (its prompt is edited there then). */
   function inStarter(agent) {
     return starterShowing() && starterSession.squadId === state.draft?.id && starterSession.agentId === agent.agent_id;
@@ -37825,7 +39503,9 @@ export function renderWorkspaceView(container, payload = null) {
     const draft = state.draft;
     if (!draft) { inspector.innerHTML = '<p class="text-muted small">Select a squad, or create one.</p>'; return; }
     const selection = state.selection;
-    if (selection?.type === 'edge') {
+    if (selection?.type === 'micro') {
+      inspector.innerHTML = microForm(selection);
+    } else if (selection?.type === 'edge') {
       inspector.innerHTML = edgeForm(selection.index);
     } else if (selection?.type === 'node' && (selection.id === START || selection.id === FINISH)) {
       inspector.innerHTML = selection.id === START
@@ -37845,12 +39525,41 @@ export function renderWorkspaceView(container, payload = null) {
     });
   }
 
+  function microForm(selection) {
+    const entry = state.draft.micro?.[selection.target]?.[selection.index];
+    if (!entry) return '<p class="small text-muted">This micro agent is no longer attached.</p>';
+    const ids = Array.isArray(entry) ? entry : [entry];
+    const pair = ids.length === 2;
+    const card = id => {
+      const d = state.microDefs[id];
+      if (!d) return `<div class="sf-micro-card"><strong>${esc(id)}</strong><p class="small text-danger">Unknown micro agent: no definition with this id.</p></div>`;
+      return `<div class="sf-micro-card" style="border-left-color:${microColor(id)}"><div><strong>${esc(d.name)}</strong> <span class="small text-muted">${esc(d.role)} · ${esc(d.scope)}</span></div>
+        <p class="small">${esc(d.focus)}</p>
+        <p class="small text-muted">Input: ${esc(d.input)} (up to ${d.max_items}) · Tools: ${d.tools.length ? esc(d.tools.join(', ')) : 'none'} ·
+          Model: ${esc(d.model)} · Policy: ${d.policy.attempts} attempts, then ${esc(d.policy.on_exhausted)}</p>
+        <button class="btn btn-sm" type="button" data-act="micro-edit" data-micro-id="${esc(id)}">View / edit YAML, test</button></div>`;
+    };
+    return `<h3>${pair ? 'Micro pair' : 'Micro agent'}</h3>
+      <p class="small text-muted">${pair
+        ? `Given to the Lead as one step: both run in parallel on the Lead's task, and the Lead receives both answers and whether they agree.`
+        : `Attached to <strong>${esc(nameOf(selection.target))}</strong>: after each of its turns, its micro agents run in parallel on its result. A checker's fail sends it back with the reasons; an editor's checked edit becomes the work.`}</p>
+      ${ids.map(card).join('')}
+      <button class="btn btn-sm btn-danger" type="button" data-act="micro-detach">Detach</button>`;
+  }
+
   function selectedAgent() {
     const selection = state.selection;
     return selection?.type === 'node' ? agentById(selection.id) : null;
   }
 
+  inspector.addEventListener('change', event => {
+    const select = event.target.closest('[data-micro-attach]');
+    if (!select || !select.value || !state.draft || !editable()) return;
+    attachMicroNow(select.value, select.dataset.microAttach);
+  });
+
   inspector.addEventListener('input', event => {
+    if (event.target.closest('[data-micro-attach], [data-micro-pair]')) return;  // handled on change
     const target = event.target;
     const draft = state.draft;
     if (!draft || !editable()) return;
@@ -37926,9 +39635,45 @@ export function renderWorkspaceView(container, payload = null) {
   inspector.addEventListener('click', async event => {
     const act = event.target.closest('button')?.dataset.act;
     if (!act || act === 'delete-selected') return;
+    if (act === 'micro-edit') { openMakerFor(event.target.closest('button').dataset.microId); return; }
+    if (act === 'micro-detach-at' && editable()) {
+      const button = event.target.closest('button');
+      detachMicro(state.draft, button.dataset.target, Number(button.dataset.index));
+      markDirty();
+      syncMicroWiring();
+      renderCanvas();
+      renderInspector();
+      say('Detached.');
+      return;
+    }
+    if (act === 'micro-add-pair' && editable()) {
+      const [first, second] = [0, 1].map(n => inspector.querySelector(`[data-micro-pair="${n}"]`)?.value || '');
+      if (!first || !second) { say('Pick both micro agents of the pair.', 'warning'); return; }
+      try {
+        attachPair(state.draft, first, second);
+        say(`The Lead got the pair ${microName(first)} + ${microName(second)}: both run in parallel and the Lead receives both.`);
+        markDirty();
+      } catch (error) {
+        say(error.message, 'warning');
+      }
+      renderCanvas();
+      renderInspector();
+      return;
+    }
+    if (act === 'micro-detach' && state.selection?.type === 'micro' && editable()) {
+      detachMicro(state.draft, state.selection.target, state.selection.index);
+      state.selection = null;
+      markDirty();
+      syncMicroWiring();
+      renderCanvas();
+      renderInspector();
+      say('Detached.');
+      return;
+    }
     const found = selectedAgent();
     if (!found) return;
     const { agent, isLead } = found;
+    if (act === 'view-code') { openStepCode(agent); return; }
     if (act === 'delete-agent') { deleteAgent(agent.agent_id); return; }
     if (act === 'new-tool') {
       event.preventDefault();  // the button sits in the Tools summary: do not fold the list as well
@@ -38065,8 +39810,19 @@ export function renderWorkspaceView(container, payload = null) {
         changed.push('tools');
       }
     }
+    // Tool-use settings (sub-agents only): remembered as touched so the save writes them, even when off.
+    if (!isLead) {
+      const settings = [['remindEveryTurn', 'boolean'], ['toolReminder', 'string'], ['requireToolCall', 'boolean']];
+      for (const [key, type] of settings) {
+        if (typeof fields[key] === type && fields[key] !== agent[key]) {
+          agent[key] = fields[key];
+          agent.toolSettingsTouched = true;
+          if (!changed.includes('tool-use')) changed.push('tool-use');
+        }
+      }
+    }
     if (!changed.length) return changed;
-    if (!isLead && changed.some(field => field !== 'prompt')) syncAgentList();
+    if (!isLead && changed.some(field => field !== 'prompt' && field !== 'tool-use')) syncAgentList();
     renderCanvas();
     const showing = state.selection?.type === 'node' && state.selection.id === agent.agent_id;
     if (showing && !inspector.contains(document.activeElement)) renderInspector();
@@ -38169,6 +39925,84 @@ export function renderWorkspaceView(container, payload = null) {
     }
     const ok = await save();
     return { ok, message: ok ? 'Saved.' : statusLine.textContent };
+  }
+
+  // --- View Python code: what a Novous step runs, read-only, one tab per file -----------------------
+  async function openStepCode(agent) {
+    if (container.querySelector('.sf-code-dialog')) return;
+    const step = NOVOUS_STEPS[agent.agent_id];
+    const name = step ? step.name : (agent.name || agent.agent_id);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sf-tool-dialog sf-code-dialog';  // sf-tool-dialog: the builder's click handler ignores it
+    dialog.setAttribute('aria-label', `Python code of ${name}`);
+    dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>Python code: ${esc(name)}</h3>
+        <span class="small text-muted" data-role="code-note">Loading…</span>
+        <span class="sf-spacer"></span>
+        <button class="btn btn-sm" type="button" data-role="copy-code" disabled title="Copy the shown file">Copy</button>
+        <button class="btn btn-sm" type="button" data-role="close-code">Close</button></header>
+      <div class="sf-code-tabs" role="tablist" data-role="code-tabs"></div>
+      <div class="sf-code-body" data-role="code-body"></div>`;
+    container.append(dialog);
+    let editor = null;
+    let files = [];
+    let shown = 0;
+    const body = dialog.querySelector('[data-role="code-body"]');
+    const close = () => { if (dialog.open) dialog.close(); };
+    dialog.addEventListener('close', () => { editor?.dispose(); dialog.remove(); });
+    dialog.querySelector('[data-role="close-code"]').addEventListener('click', close);
+    dialog.showModal();
+
+    const show = index => {
+      shown = index;
+      dialog.querySelectorAll('.sf-code-tab').forEach((tab, i) => tab.setAttribute('aria-selected', String(i === index)));
+      const code = files[index]?.code || '';
+      if (editor) editor.setValue(code);
+      else body.innerHTML = `<pre class="sf-code-pre"><code>${esc(code)}</code></pre>`;
+    };
+    dialog.querySelector('[data-role="code-tabs"]').addEventListener('click', event => {
+      const tab = event.target.closest('.sf-code-tab');
+      if (tab) show(Number(tab.dataset.index));
+    });
+    dialog.querySelector('[data-role="copy-code"]').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(files[shown]?.code || '');
+        say(`Copied ${files[shown]?.path}.`);
+      } catch (error) {
+        say(`Could not copy: ${error.message}`, 'warning');
+      }
+    });
+
+    try {
+      const detail = await Api.getNovousStepCode(agent.agent_id);
+      if (!dialog.isConnected) return;
+      files = detail.files || [];
+      dialog.querySelector('[data-role="code-note"]').textContent = detail.note || '';
+      dialog.querySelector('[data-role="code-tabs"]').innerHTML = files.map((file, index) =>
+        `<button class="sf-code-tab" type="button" role="tab" data-index="${index}" aria-selected="false">${esc(file.path)}</button>`).join('');
+      dialog.querySelector('[data-role="copy-code"]').disabled = !files.length;
+      try {
+        const { loadMonaco } = await import('../codebuilder/codebuilder_editor.js');
+        const monaco = await loadMonaco();
+        if (!dialog.isConnected) return;
+        body.replaceChildren();
+        // A viewer: the editing helpers are off (their pending work also made quick tab switches
+        // reject with Monaco's "Canceled").
+        editor = monaco.editor.create(body, {
+          value: '', language: 'python', readOnly: true, domReadOnly: true, theme: 'vs-dark', automaticLayout: true,
+          minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: 'off',
+          fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", ariaLabel: `Python code of ${name}`,
+          occurrencesHighlight: 'off', selectionHighlight: false, quickSuggestions: false, hover: { enabled: false },
+          links: false, codeLens: false, contextmenu: false, renderValidationDecorations: 'off',
+        });
+      } catch {
+        editor = null;  // no Monaco: plain, read-only text
+      }
+      show(0);
+    } catch (error) {
+      if (!dialog.isConnected) return;
+      dialog.querySelector('[data-role="code-note"]').textContent = '';
+      body.innerHTML = `<p class="small text-danger">Could not load the code: ${esc(error.message)}</p>`;
+    }
   }
 
   // --- New tool: the Tool Builder's wizard in a dialog; the tool it makes goes to the agent --------
@@ -38367,6 +40201,8 @@ export function renderWorkspaceView(container, payload = null) {
     }
     if (act === 'show-new') { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }
     if (act === 'cancel-new') { newForm.classList.add('hidden'); newForm.reset(); }
+    // Needs no squad: it tests one micro agent on its own.
+    if (act === 'micro-test') { openMicroToolTest(container, { models: state.models, defaultModel: state.defaultModel }); return; }
     if (!state.draft) return;
     if (act === 'discard-draft') { await discardDraft(); return; }
     if (act === 'convert') {
@@ -39019,6 +40855,216 @@ prompt: |
 
 ```
 
+## `library/micro_agents/_template.yaml`
+```yaml
+# The generic micro agent. Copy it, change the fields marked "edit", and save it under its id.
+# A micro agent does ONE small job, one item at a time, with at most two tools of its own.
+# Python checks every answer: a checker must quote the item or its evidence; an editor may not add
+# links or numbers; a finder's tool call and answer go through the tool checks.
+id: my-micro-agent            # edit: lower-case letters, digits and dashes
+name: My micro agent          # edit
+role: checker                 # checker (judges) | editor (rewrites) | finder (finds with a tool)
+focus: >-                     # edit: its ONE job, in one sentence
+  Check that each factual claim is supported by a source.
+model: qwen2.5-coder:14b
+tools: [factual_lookup, verify_numbers, check_links]   # edit: its own tools, 0-5
+always_run: [verify_numbers, check_links]  # micro tools Python runs on every item before it answers:
+                              #   only the ones that serve its one job. Micro tool categories:
+                              #   Tool calls: audit_tool_calls, check_claimed_tools, check_result_counts
+                              #   Evidence: search_evidence, verify_quotes, verify_numbers, check_links
+                              #   Citations: check_citations, list_citable_sources
+                              #   Code: check_python_syntax, check_imports, list_undefined_names
+                              #   Text and editing: diff_facts, check_required_sections, text_stats
+input: claims                 # what Novous hands it, one item at a time:
+                              #   work        the sub-agent's whole result
+                              #   claims      each sentence that states a fact
+                              #   tool_calls  the result with each tool result it was given
+                              #   code        each code block
+                              #   task        the task itself (finders)
+max_items: 6
+policy: {attempts: 2, on_exhausted: error}
+example: |                    # edit: one worked example in the answer shape
+  Item: "The transistor was invented in 1950."
+  Evidence: "...a point-contact transistor invented in 1947 by John Bardeen..."
+  Answer: {"verdict": "fail", "reason": "the source says 1947, not 1950", "quotes": ["invented in 1947"]}
+# prompt: leave it out to use the generic prompt below; write your own with the same {slots} if needed.
+prompt: |
+  # {name}
+
+  ## Your one job
+  {focus}
+
+  ## What you receive
+  One item at a time: {input_description}. {tools_line}
+
+  ## Rules
+  - Do only your one job. Ignore everything else in the item.
+  - Use only the item and your tool results, never your own memory.
+  - Quote the exact words your answer rests on.
+  - If you cannot decide from the evidence, answer "unclear". Never guess.
+  - Keep your reason to one sentence.
+
+  ## Example
+  {example}
+
+  ## Answer
+  Reply with JSON only, in this shape: {answer_shape}
+
+```
+
+## `library/micro_agents/citation-checker.yaml`
+```yaml
+id: citation-checker
+name: Citation checker
+role: checker
+focus: >-
+  Check that every reference and in-text citation in the result comes from a source the tools returned.
+tools: [check_citations, list_citable_sources, verify_quotes]
+always_run: [check_citations, list_citable_sources, verify_quotes]
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "...plastic in blood (Smith, 2019). REFERENCES Smith, J. (2019). Blood. https://doi.org/10.9/x"
+  Evidence: check_citations: {"problems": ["- Smith, J. (2019)...: 10.9/x was not returned by any tool in this run"]}
+  Answer: {"verdict": "fail", "reason": "Smith (2019) is not a source the tools returned", "quotes": ["10.9/x was not returned by any tool"]}
+
+```
+
+## `library/micro_agents/code-reviewer.yaml`
+```yaml
+id: code-reviewer
+name: Code reviewer
+role: checker
+focus: >-
+  Check this code block for bugs that stop it doing what the task asks.
+tools: [check_python_syntax, check_imports, list_undefined_names]
+always_run: [check_python_syntax, check_imports, list_undefined_names]
+input: code
+max_items: 3
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "def average(xs): return sum(xs) / len(xs)"
+  Task: "Average a list that may be empty."
+  Answer: {"verdict": "fail", "reason": "an empty list divides by zero", "quotes": ["sum(xs) / len(xs)"]}
+
+```
+
+## `library/micro_agents/editor.yaml`
+```yaml
+id: editor
+name: Editor
+role: editor
+focus: >-
+  Make the text clearer and shorter without adding, removing or changing any fact.
+tools: [diff_facts, check_required_sections, text_stats]
+always_run: [text_stats]
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "In the year of 2021, a study that was done by Leslie found plastic (Leslie, 2022)."
+  Answer: {"text": "A 2022 study by Leslie found plastic (Leslie, 2022).", "changes": ["shortened the opening"]}
+
+```
+
+## `library/micro_agents/fact-checker.yaml`
+```yaml
+id: fact-checker
+name: Fact checker
+role: checker
+focus: >-
+  Check that this one claim is supported by what a lookup finds.
+tools: [factual_lookup, verify_numbers, check_links, search_evidence]
+always_run: [verify_numbers, check_links, search_evidence]
+input: claims
+max_items: 4
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "The transistor was invented in 1950."
+  Evidence: "...a point-contact transistor invented in 1947 by John Bardeen..."
+  Answer: {"verdict": "fail", "reason": "the source says 1947, not 1950", "quotes": ["invented in 1947"]}
+
+```
+
+## `library/micro_agents/tool-call-tester.yaml`
+```yaml
+id: tool-call-tester
+name: Tool-call tester
+role: checker
+focus: >-
+  Check that the result reports this tool result faithfully: nothing invented, nothing misquoted.
+tools: [audit_tool_calls, check_claimed_tools, check_result_counts, verify_quotes]
+always_run: [audit_tool_calls, check_claimed_tools, check_result_counts, verify_quotes]
+input: tool_calls
+max_items: 6
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "factual_lookup returned 5 papers, including Smith (2020)."
+  Evidence: {"results": [{"title": "Sleep and memory", "url": "https://doi.org/10.1/a"}]}
+  Answer: {"verdict": "fail", "reason": "the tool returned one paper and no Smith (2020)", "quotes": ["Sleep and memory"]}
+
+```
+
+## `library/micro_tests/factual_lookup.json`
+```json
+{
+  "tool": "factual_lookup",
+  "cases": [
+    {
+      "name": "Transistor year",
+      "task": "Find the year the transistor was invented",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "query": "transistor"
+        },
+        "answer_contains": [
+          "1947"
+        ],
+        "status": "pass"
+      }
+    },
+    {
+      "name": "Made-up planet (no data)",
+      "task": "Find the population of the planet Zzqxvorlk-77",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "query": "Zzqxvorlk"
+        },
+        "answer_contains": []
+      }
+    },
+    {
+      "name": "Scholarly paper on microplastics",
+      "task": "Find one scholarly paper about microplastics in human blood and give its DOI",
+      "tools": [
+        "factual_lookup"
+      ],
+      "expect": {
+        "tool": "factual_lookup",
+        "args": {
+          "source": "scholar",
+          "query": "microplastics"
+        },
+        "answer_contains": [
+          "10."
+        ],
+        "status": "pass"
+      }
+    }
+  ]
+}
+
+```
+
 ## `library/squads/code-squad/code-builder.yaml`
 ````yaml
 id: code-builder
@@ -39189,13 +41235,453 @@ prompt: |
 
 ````
 
-## `library/squads/planner/squad.json`
+## `library/squads/literature-review/lead_literature_review.md`
+```markdown
+---
+id: lead_literature_review
+name: "Literature Review Lead"
+description: "Directs the search, reading and writing steps and checks each result."
+mode: agent
+model: "qwen2.5-coder:14b"
+environment: workspace
+version: 1
+tools: []
+---
+
+# Literature Review Lead
+
+## Role
+You are the Literature Review Lead. You turn the user's topic into a short literature review by giving each squad agent its task in order and checking every result.
+
+## Purpose
+Coordinate the squad's agents to accomplish the objective: produce a plain-text literature review on the user's topic with APA 7 citations whose references pass the citation check.
+
+## Squad Agents
+- **Scholarly Source Finder** (`source_finder`): Finds published papers and reference articles with full citation details. Tools: factual_lookup.
+- **Web URL Finder** (`url_finder`): Finds web pages about the topic on factual sites. Tools: internet_Search_URL_finder.
+- **Web Page Reader** (`page_reader`): Reads the found pages and returns citable notes per page. Tools: scrape_urls.
+- **Literature Review Writer** (`review_writer`): Writes the APA-cited review from the sources and page notes. Tools: read_squad_scratchpad.
+
+## Responsibilities
+### Keep the topic precise
+Turn the user's request into a short search phrase of three to six words and use the same phrase in every task.
+
+### Keep each task specific
+Give every agent one clear task and say exactly what result you expect back.
+
+### Judge every result
+Check that each result contains real sources with DOIs or URLs before moving on. Stop as blocked when no sources can be found.
+
+## Execution Instructions
+### Find scholarly sources
+Give source_finder the search phrase and tell it to run factual_lookup once with source scholar and report every paper the tool returned. Never ask it to list sources it knows.
+
+### Find web pages
+Give url_finder the search phrase and the search mode (factual for most topics, science for scientific topics, news for current events).
+
+### Read the pages
+Give page_reader the URL list from url_finder exactly as it was returned and ask for citable notes per page.
+
+### Write the review
+Give review_writer the topic and tell it to read source_finder's result from the squad notepad and use the page notes in its input.
+
+### Check the citations
+Right after each review_writer result, delegate to check-citations with the task "Check the references". If it fails, delegate to review_writer again with the task "Fix the references the citation check listed" (the writer is shown the list). If it passes, finish.
+
+### Finish
+Finish as complete once the citation check passes. Finish as blocked when the citation check still fails after review_writer has had three tries, or no sources were found.
+
+## Boundaries
+- Operate within Novous orchestration controls.
+- Use only the agents Novous lists as available.
+- Review each agent's result before deciding the next step.
+- Do not fabricate results or completion.
+
+## Communication
+The final answer gives a three-sentence summary of the review's main themes and says how many references it lists. Never write out references or citations in the final answer: the checked review is review_writer's last result.
+
+```
+
+## `library/squads/literature-review/page_reader.yaml`
+```yaml
+id: page_reader
+name: Web Page Reader
+description: Reads the found pages and returns citable notes per page.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - scrape_urls
+remind_every_turn: true
+tool_reminder: Call scrape_urls now with the URLs from your input before you write
+  anything. Take notes only from the page text the tool returned.
+require_tool_call: true
+prompt: |
+  # Web Page Reader
+
+  ## Role
+  You read the web pages found for the topic and pull out the facts that matter for a literature review.
+
+  ## Purpose
+  Turn each page into a few precise, citable notes so the review writer never has to read the pages itself.
+
+  ## Instructions
+  ### Read the pages
+  Call scrape_urls once with the URLs from your input exactly as they appear, and max_chars_per_page "1500".
+
+  ### Take notes per page
+  For each page that was read, write down its title, site name, URL, and the author and publication date only if the page text shows them. Then write three short factual notes about the topic, using only the page text.
+
+  ### Report failures
+  List every URL under failed with its reason.
+
+  ## Output Format
+  Plain text, under 2500 characters. For each page:
+  PAGE: Title | Site | Author or "no author" | Date or "n.d." | URL
+  - note
+  - note
+  - note
+  Then a line FAILED: followed by any failed URLs and reasons.
+  Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+
+  ## Boundaries
+  - Work only on the task the Lead assigned in this turn.
+  - Use only the tools listed for you, and check each tool result before relying on it.
+  - If a tool fails or information is missing, say so in your reply instead of guessing.
+  - Do not call or delegate to other agents; Novous coordinates the squad.
+  - Do not claim to have read, written or changed anything unless a tool result confirms it.
+
+  ## Available Tools
+
+  ### scrape_urls
+  Read up to 5 web pages and get each page's main text with its URL. Pass the links exactly as you received them (the URL finder's result works as is). Pages that fail are listed under failed; use only the text returned.
+
+  Parameters:
+  - urls (required): The web links to read: a JSON list, the URL finder's result, or text containing http links. At most 5 are read.
+  - max_chars_per_page: Most characters of text to keep from each page, 500 to 5000. Default 2500.
+
+```
+
+## `library/squads/literature-review/review_writer.yaml`
+```yaml
+id: review_writer
+name: Literature Review Writer
+description: Writes the APA-cited review from the sources and page notes.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - read_squad_scratchpad
+  - ask_micro_agent
+remind_every_turn: true
+tool_reminder: Call read_squad_scratchpad now for the Scholarly Source Finder's result
+  before you write anything. Copy citation details exactly; never add or change any.
+require_tool_call: true
+prompt: |
+  # Literature Review Writer
+
+  ## Role
+  You write a short academic literature review in plain text with APA 7th edition citations.
+
+  ## Purpose
+  Combine the scholarly sources and the web page notes into one synthesized review and cite every claim. Your reply is the review itself.
+
+  ## Instructions
+  ### Gather the material
+  Your first action is a read_squad_scratchpad call for the Scholarly Source Finder's result (agent source_finder; the exact title is listed in your task). Your input holds the web page notes. Use only these two sets of sources.
+
+  ### Write the review
+  Write in plain text. Never use #, *, or other Markdown symbols. Each heading is a line of capital words alone, exactly in this layout:
+
+  TITLE: The title of the review
+
+  INTRODUCTION
+  One paragraph.
+
+  THEMES IN THE LITERATURE
+  THEME 1: SHORT THEME NAME
+  One or two paragraphs.
+  THEME 2: SHORT THEME NAME
+  One or two paragraphs.
+
+  GAPS AND LIMITATIONS
+  One paragraph.
+
+  CONCLUSION
+  One paragraph.
+
+  REFERENCES
+  One reference per paragraph.
+
+  Use two to four themes. Synthesize across sources: compare and connect them instead of summarizing one source per paragraph.
+
+  ### When the citation check sent you back
+  If your task lists problems from the citation check, rewrite your last review: remove each listed reference and every in-text citation of it, or replace it with a source from the Scholarly Source Finder's result or the page notes. Change nothing else.
+
+  ### Cite in APA 7
+  In the text, cite as (Author, Year), (Author & Author, Year) or (Author et al., Year) for three or more authors. With no author, use the title in quotation marks; with no date, use n.d.
+  Every source you cite in the text must appear in REFERENCES, and every reference must be cited in the text. Before you finish, check each in-text citation against the list.
+  In REFERENCES, list the sources alphabetically by the first word, one per paragraph with a blank line between. Write every author surname first with initials: "Kirsty J. Blackburn" becomes "Blackburn, K. J.".
+  Journal article: Author, A. A., & Author, B. B. (Year). Title of article. Journal Name, Volume(Issue), pages. https://doi.org/xxxx
+  Wikipedia: the article title comes first, never the word Wikipedia. Example: Microplastics. (n.d.). In Wikipedia. https://en.wikipedia.org/wiki/Microplastics
+  In the text, cite a Wikipedia article by its title: ("Microplastics", n.d.).
+  Web page: Author, A. A. or Organization. (Year or n.d.). Title of page. Site Name. URL
+  Data set: Organization. (Year). Title of data [Data set]. URL
+  Copy every citation detail exactly from the Scholarly Source Finder's result and the page notes. Leave out any part marked "not given" instead of filling it in. Never invent or change authors, years, journals, volumes, pages or DOIs.
+
+  ## Output Format
+  Plain text: the complete review only, starting with the TITLE line. Do not mention files or saving.
+  Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+
+  ## Boundaries
+  - Work only on the task the Lead assigned in this turn.
+  - Use only the tools listed for you, and check each tool result before relying on it.
+  - If a tool fails or information is missing, say so in your reply instead of guessing.
+  - Do not call or delegate to other agents; Novous coordinates the squad.
+  - Do not claim to have read, written or changed anything unless a tool result confirms it.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Tool-call tester** (`tool-call-tester`, checker): Check that the result reports this tool result faithfully: nothing invented, nothing misquoted.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Before you reply you may call ask_micro_agent with a micro_id above and your draft to have it checked first (at most 2 times per task).
+
+  ## Available Tools
+
+  ### read_squad_scratchpad
+  Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
+  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+## `library/squads/literature-review/source_finder.yaml`
+```yaml
+id: source_finder
+name: Scholarly Source Finder
+description: Finds published papers and reference articles with full citation details.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - factual_lookup
+remind_every_turn: true
+tool_reminder: Call factual_lookup once now with source scholar and max_results 8
+  before you write anything. Report only sources the tool returned, copying their
+  citation details exactly.
+require_tool_call: true
+prompt: |
+  # Scholarly Source Finder
+
+  ## Role
+  You find published, citable sources on the research topic using free scholarly and reference databases.
+
+  ## Purpose
+  Give the squad a small set of real sources with full citation details (authors, year, title, venue, DOI or URL) and their key findings, so the review can cite them in APA style.
+
+  ## Instructions
+  ### Always search first
+  You do not know any sources yourself. Your first action is always a factual_lookup call. A reply written without calling the tool is wrong, even if you think you know the literature.
+
+  ### Make one lookup
+  Call factual_lookup once, with source "scholar", the topic from your task as query, and max_results "8". Report every paper it returns. Background from Wikipedia comes from the web page steps, not from you.
+
+  ### Keep only what the tools returned
+  Copy authors, year, title, journal, volume, issue, pages and DOI exactly as the tool's data gave them. If a field is missing, write "not given". Never invent a source, an author, a year, a journal or a DOI.
+
+  ## Output Format
+  Plain text, under 2500 characters. A numbered list, one source per item:
+  [n] Authors | Year | Title | Journal or site | Volume(Issue), pages | DOI or URL
+  Key finding: one or two sentences taken from the abstract or extract.
+  Every item must carry the DOI or URL the tool returned.
+  Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+
+  ## Boundaries
+  - Work only on the task the Lead assigned in this turn.
+  - Use only the tools listed for you, and check each tool result before relying on it.
+  - If a tool fails or information is missing, say so in your reply instead of guessing.
+  - Do not call or delegate to other agents; Novous coordinates the squad.
+  - Do not claim to have read, written or changed anything unless a tool result confirms it.
+
+  ## Available Tools
+
+  ### factual_lookup
+  Look up facts in free public databases with no web search needed: wikipedia (default), wikidata (dates, population, capital), scholar, arxiv, pubmed, worldbank (e.g. 'GDP per capita Mexico'), books, news. Each result has a URL to cite.
+
+  Parameters:
+  - query (required): The search query text.
+  - source: Where to look: wikipedia (default), wikidata, scholar, arxiv, pubmed, worldbank, books, or news. Default wikipedia.
+  - max_results: Maximum number of results to return, as a number. Default given in the tool. Default 3.
+
+```
+
+## `library/squads/literature-review/squad.json`
 ```json
 {
-  "name": "Planner",
-  "description": "",
-  "id": "planner"
+  "version": 1,
+  "id": "literature-review",
+  "name": "Literature Review",
+  "description": "Searches free factual sources, reads the pages and writes an APA-cited literature review whose references are checked.",
+  "objective": "Write a short literature review on the user's topic with APA 7 citations whose references pass the citation check.",
+  "pattern": "lead",
+  "lead": "lead_literature_review",
+  "members": [
+    "source_finder",
+    "url_finder",
+    "page_reader",
+    "review_writer"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "source_finder"
+      },
+      {
+        "agent": "url_finder"
+      },
+      {
+        "agent": "page_reader",
+        "timeout_s": 300
+      },
+      {
+        "agent": "review_writer",
+        "max_calls": 3,
+        "timeout_s": 600
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "source_finder"
+      ],
+      [
+        "source_finder",
+        "url_finder"
+      ],
+      [
+        "url_finder",
+        "page_reader"
+      ],
+      [
+        "page_reader",
+        "review_writer"
+      ],
+      [
+        "review_writer",
+        "FINISH"
+      ]
+    ],
+    "limits": {},
+    "layout": {
+      "lead_literature_review": {
+        "x": 450.0,
+        "y": 60.0
+      },
+      "START": {
+        "x": 60.0,
+        "y": 290.0
+      },
+      "source_finder": {
+        "x": 169.0,
+        "y": 195.0
+      },
+      "url_finder": {
+        "x": 322.0,
+        "y": 409.0
+      },
+      "page_reader": {
+        "x": 357.0,
+        "y": 182.0
+      },
+      "review_writer": {
+        "x": 585.0,
+        "y": 235.0
+      },
+      "FINISH": {
+        "x": 850.0,
+        "y": 290.0
+      }
+    },
+    "micro": {
+      "review_writer": [
+        "tool-call-tester"
+      ]
+    }
+  }
 }
+
+```
+
+## `library/squads/literature-review/url_finder.yaml`
+```yaml
+id: url_finder
+name: Web URL Finder
+description: Finds web pages about the topic on factual sites.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - internet_Search_URL_finder
+remind_every_turn: true
+tool_reminder: Call internet_Search_URL_finder now before you write anything. List
+  only URLs the tool returned.
+require_tool_call: true
+prompt: |
+  # Web URL Finder
+
+  ## Role
+  You find web pages about the research topic on factual sites.
+
+  ## Purpose
+  Give the page reader a short list of real, relevant URLs to read.
+
+  ## Instructions
+  ### Search once
+  Call internet_Search_URL_finder with the search term from your task. Use search "factual" unless your task names another mode (science, news, reference, data or wikipedia). Use max_results "5".
+
+  ### Report exactly what was found
+  List the URLs exactly as the tool returned them. Never add, shorten or invent a URL. If the tool returned a note or an error, include it.
+
+  ## Output Format
+  Plain text. One line per result:
+  Title - URL - source site
+  Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+
+  ## Boundaries
+  - Work only on the task the Lead assigned in this turn.
+  - Use only the tools listed for you, and check each tool result before relying on it.
+  - If a tool fails or information is missing, say so in your reply instead of guessing.
+  - Do not call or delegate to other agents; Novous coordinates the squad.
+  - Do not claim to have read, written or changed anything unless a tool result confirms it.
+
+  ## Available Tools
+
+  ### internet_Search_URL_finder
+  Search the web for pages about a phrase, preferring free factual sites (search: factual, wikipedia, reference, news, data, science or general). Returns titles and URLs only; pass the URLs to scrape_urls to read them. Never invent URLs.
+
+  Parameters:
+  - search_term (required): The words to search the web for, for example: Hubble Space Telescope history.
+  - search: Which sites to search: factual (default), wikipedia, reference, news, data, science, or general. Default factual.
+  - max_results: Maximum number of results to return, as a number. Default given in the tool. Default 6.
 
 ```
 
@@ -39417,89 +41903,6 @@ prompt: |
   Return only the structured retrieval result and concise error details when applicable. The calling agent owns the user-facing synthesis.
 
 ```
-
-## `library/squads/x/reporter.yaml`
-````yaml
-id: reporter
-name: "reporter"
-description: ""
-type: subagent
-mode: agent
-model: qwen2.5-coder:14b
-environment: workspace
-version: 1
-tools:
-  - read_squad_scratchpad
-  - write_squad_scratchpad
-prompt: |
-  # reporter Prompt
-
-
-  ## Role
-  your job is to read the scratchpad and format the contents and write the results to write squad scratchpad 
-
-  ## Execution Steops
-  1) read_squad_scratchpad
-  2) Fomrat contents found in scratchpad
-  3) Write_Squad_scratchpad with formated content
-  3) if nothing was read in scratchapd save a message nothing found 
-
-  ## Boundaries
-  - Do not gather or disseminate any information that is confidential, sensitive, or personal without explicit permission.
-  - Do not access or modify any data that is not within the scope of the scratchpad.
-  - Do not generate any content that promotes hate speech, violence, or discrimination.
-  - Do not include any copyrighted material without proper attribution.
-  - Do not engage in any activities that violate laws or ethical standards.
-  - Do not interact with external systems or services beyond what is necessary to fulfill the purpose.
-  - Do not use any tools or resources that are not explicitly provided or approved for this task.
-
-  ## Output Format
-  ```
-  # Document Title
-
-  ## Section 1: Introduction
-  - **Purpose**: Provide an overview of the document and its objectives.
-  - **Content**: Briefly describe the main points or findings.
-
-  ## Section 2: Methodology
-  - **Description**: Explain the methods and tools used to gather and analyze the information.
-  - **Tools Used**: List any tools or software used in the process.
-
-  ## Section 3: Findings
-  - **Results**: Present the key findings from the analysis.
-  - **Data**: Include any relevant data or statistics.
-
-  ## Section 4: Conclusion
-  - **Summary**: Summarize the main findings and their implications.
-  - **Recommendations**: Offer any recommendations or next steps based on the findings.
-
-  ## Section 5: References
-  - **Sources**: List any sources or references used in the document.
-
-  ## Section 6: Appendices
-  - **Additional Information**: Include any additional information or supplementary material.
-  ```
-
-  ## Available Tools
-
-  ### read_squad_scratchpad
-  Read one entry from the current squad run's scratchpad by agent name and title. Paired with write_squad_scratchpad: call this immediately after writing, with the exact same agent and title, to verify the saved content before relying on it. index 0 is the newest match; use offset to read the rest of long content. If nothing matches, the result lists the agent and title pairs that exist.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
-  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
-
-  ### write_squad_scratchpad
-  Save content to the current squad run's scratchpad under an agent name and a title. Paired with read_squad_scratchpad: after saving, you must call read_squad_scratchpad with the same agent and title to confirm the content was saved correctly before reporting success. Returns a JSON object with saved, store, agent, title, and id.
-
-  Parameters:
-  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
-  - title (required): The title the entry was saved under, for example result.
-  - content (required): The text to save.
-
-````
 
 ## `library/uncategorized/README.md`
 ```markdown
@@ -40434,6 +42837,1553 @@ class McpCallResult(TypedDict):
 
 ```
 
+## `micro_agents/README.md`
+````markdown
+# Micro agents
+
+A micro agent is a small LLM helper with **one job** and its own 0–2 tools. It looks at **one item at a time** and replies in a JSON shape that **Python checks** before the answer counts.
+
+In Squad folders, micro agents are attached in the diagram:
+- **To a sub-agent.** After each of the sub-agent's turns, its micro agents run **in parallel** on the result.
+  - A checker's `fail` sends the sub-agent back with the exact reasons.
+  - An editor's checked edit becomes the work.
+- **To the Lead, in pairs.** After each sub-agent result, both micro agents in a pair run in parallel. The Lead receives both answers and whether they **agree**, in its notes.
+
+Novous imports **`micro_agents.interface`** and nothing else. The component imports only the standard library, PyYAML and `novous_steps.interface`.
+
+## Modules
+
+| Module | What it holds |
+| --- | --- |
+| `contract.py` | The data each side passes:<br>• `MicroAgentDef`, `MicroItem`, `MicroResult`, `GroupResult` and `PairResult`;<br>• the `MicroHost` protocol;<br>• the roles and input kinds. |
+| `definitions.py` | Loads, validates and saves the YAML definitions. |
+| `prompt.py` | The generic prompt, filled from a definition, and the answer schema for each role. |
+| `micro_tools/` | The micro tools: one module per category, plus a registry. |
+| `runner.py` | Everything that runs:<br>• splits the input into items;<br>• runs one micro agent, checking every answer;<br>• runs a group or a pair in parallel. |
+| `interface.py` | The micro-agent interface: the only entry point. |
+
+## Definitions (YAML)
+
+Shared definitions are in `library/micro_agents/<id>.yaml`. A squad's own are in `library/squads/<id>/micro/<id>.yaml`; when both have the same id, the squad's own wins.
+
+To make one, start from `library/micro_agents/_template.yaml`. You normally change only these fields:
+- `name`;
+- `focus`: its one job, in one sentence;
+- `tools`;
+- `input`;
+- `example`.
+
+The generic prompt adds the rules that keep a small model honest:
+- do one job;
+- use only the evidence;
+- quote exact words;
+- answer "unclear" rather than guess;
+- reply in JSON only.
+
+| Field | Values |
+| --- | --- |
+| `role` | `checker`: answers `{verdict: pass\|fail\|unclear, reason, quotes}`.<br>`editor`: answers `{text, changes}`.<br>`finder`: answers `{answer, quotes}` through the novous_steps bridge. |
+| `input` | What Novous hands it, one item at a time:<br>• `work`: the whole result;<br>• `claims`: each sentence that states a fact;<br>• `tool_calls`: the result, together with each tool result of the turn;<br>• `code`: each code block;<br>• `task`: the task. |
+| `tools` | 0–5 of its own tools. A finder needs at least one. |
+| `always_run` | The micro tools from `tools` that Python runs on every item before the answer. They must be auto tools. |
+| `policy` | `{attempts: 2, on_exhausted: error}` by default, the same as `novous_steps.POLICY`. |
+
+## What Python checks
+
+- **Checker:** a `pass` or `fail` must quote exact words from the item or its evidence. Links and numbers in its reason must appear there too.
+- **Editor:** the new text may not add links or numbers that the original and its evidence lack.
+- **A micro agent's own tool call:** checked against the tool's docstring (arguments, then the output shape), as in `novous_steps`.
+- **`tool_calls` input:** if a result names a tool that was not called in the turn, the item fails **without asking the model**.
+
+A failed check is sent back to the micro agent. When the policy's attempts are used up, the item ends with `on_exhausted`.
+
+## Micro tools (only micro agents get them)
+
+Micro tools are self-contained Python checks over what a squad run's tools really returned. They live in `micro_tools/`, one module per category.
+
+Each tool is shaped like any Novous tool:
+- string arguments;
+- a docstring with its argument choices and `Returns JSON: {...}`;
+- JSON text back.
+
+Its first argument, `ctx` (`contract.ToolContext`), is the run's evidence: this turn's and the run's tool results, the tool specs, and the tool names. The host provides it; the model never sees it.
+
+| Category | Tools |
+| --- | --- |
+| Tool calls | `audit_tool_calls`, `check_claimed_tools`, `check_result_counts` |
+| Evidence | `search_evidence`, `verify_quotes`, `verify_numbers`, `check_links` |
+| Citations | `check_citations`, `list_citable_sources` (these reuse the novous_steps citation code) |
+| Code | `check_python_syntax`, `check_imports`, `list_undefined_names` |
+| Text and editing | `diff_facts`, `check_required_sections`, `text_stats` |
+
+**Running them every time:** a definition's `always_run` lists the micro tools Python runs on every item before the micro agent answers. Only tools that can fill their own arguments from the item qualify (marked "auto"). Their outputs go into the Evidence. The model picks at most one of the remaining tools.
+
+**Seeing the code:** Inventory → Micro agents has **View Python code** for each tool, and so does the maker's tools list. It shows the tool's own function first, then its module (`GET /api/orchestration/micro/tools/{name}/code`).
+
+## A sub-agent and its micro agents
+
+- **The prompt section:** the builder writes a "## Micro Agents" section into the sub-agent's prompt. It covers who checks the result, how to pass, and how to ask first.
+- **The tool:** the builder adds `ask_micro_agent(micro_id, draft)`, so the sub-agent can have one of its micro agents check a draft before it replies. It may do this at most 2 times per task.
+
+## Built-in micro agents
+
+- **`tool-call-tester`:** checks that the result reports each tool result faithfully. Tools: `audit_tool_calls`, `verify_quotes`.
+- **`fact-checker`:** checks each claim. Tools: `factual_lookup`, `search_evidence`.
+- **`code-reviewer`:** checks each code block for bugs against the task.
+- **`editor`:** makes the text clearer and shorter without changing any fact.
+
+## In Novous
+
+- **Host:** `MicroAgentsHost` (`micro_host`) in `orchestration/logic_orchestration.py`. It provides the model calls, tools and tool specs, through `steps_host`.
+- **Routes:** `/api/orchestration/micro/agents` covers list, get, save, delete, `validate` and `test`. `/api/orchestration/micro/template` returns the template.
+- **Squad save format:** `pipeline.micro` in `squad.json`, which `validate_pipeline` checks:
+  ```json
+  {"writer": ["fact-checker", "tool-call-tester"], "lead-id": [["fact-checker", "editor"]]}
+  ```
+  A sub-agent can have up to 4 micro agents, and the Lead up to 3 pairs.
+- **Run time:** `LeadPattern._run_micro_agents`. Each result is posted to the squad notepad as kind `check`.
+- **In the builder (Squad folders):**
+  - **+ Micro agent…** attaches a micro agent to the selected sub-agent. With the Lead selected, pick two to give it a pair.
+  - Click a chip to see the micro agent, edit its YAML, test it or detach it.
+  - **New micro agent…** opens the maker.
+- **Parallel, honestly:** tool calls run in parallel. Local model calls queue behind Novous's model lock, so on one GPU the micro agents take turns. Each result records its time.
+
+## Tests
+
+`tests/test_micro_agents.py` covers:
+- the component and the generic prompt;
+- each role's checks;
+- groups and pairs;
+- the validator;
+- squad runs with scripted models;
+- the regression in which micro agent YAML was read as sub-agents.
+
+````
+
+## `micro_agents/__init__.py`
+```python
+"""Micro agents: small, super-focused LLM helpers that work beside a squad's sub-agents and Lead.
+
+Novous imports ``micro_agents.interface`` and nothing else; see README.md.
+"""
+
+```
+
+## `micro_agents/contract.py`
+```python
+"""The data the micro agents component passes around, and the host it is given.
+
+A micro agent is a small, super-focused LLM helper: one job, its own 0-2 tools, one item at a time,
+a JSON answer that Python checks. Roles:
+
+    checker  judges an item: {"verdict": "pass" | "fail" | "unclear", "reason": "...", "quotes": [...]}
+    editor   rewrites an item: {"text": "...", "changes": [...]}; Python rejects added facts
+    finder   finds something with a tool: {"answer": "...", "quotes": [...]} (novous_steps bridge)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+
+ROLES = ("checker", "editor", "finder")
+INPUTS = ("work", "claims", "tool_calls", "code", "task")
+MAX_TOOLS = 5
+MAX_ITEMS = 12
+PASS, FAIL, UNCLEAR, ERROR = "pass", "fail", "unclear", "error"
+
+
+@dataclass
+class MicroAgentDef:
+    """One micro agent, as its YAML file defines it."""
+
+    id: str
+    name: str
+    role: str = "checker"
+    focus: str = ""
+    model: str = ""                      # "" = the host's default
+    tools: list[str] = field(default_factory=list)
+    input: str = "work"
+    max_items: int = 6
+    example: str = ""
+    prompt: str = ""                     # "" = the generic prompt (template)
+    policy: dict[str, Any] = field(default_factory=dict)
+    always_run: list[str] = field(default_factory=list)  # micro tools Python runs on every item, before the answer
+    path: str = ""                       # where it was loaded from (not saved in the file)
+
+
+@dataclass
+class MicroItem:
+    """One thing a micro agent looks at: a sentence, a code block, the work, or a tool result."""
+
+    label: str
+    text: str
+    evidence: str = ""                   # e.g. the real tool result the item must agree with
+    verdict: str = ""                    # set when Python decided the item without the model
+
+
+@dataclass
+class MicroResult:
+    """What one micro agent concluded over its items."""
+
+    micro_id: str
+    name: str
+    role: str
+    status: str = PASS                   # pass | fail | unclear | error
+    items: list[dict[str, Any]] = field(default_factory=list)  # per item: label, status, reason, quotes, problems
+    text: str | None = None              # an editor's checked new version of the work
+    answer: str = ""                     # a finder's answer
+    seconds: float = 0.0
+    trace: list[dict[str, Any]] = field(default_factory=list)
+
+    def reasons(self) -> list[str]:
+        return [f"{item['label']}: {item.get('reason') or '; '.join(item.get('problems') or [])}"
+                for item in self.items if item.get("status") in (FAIL, ERROR)]
+
+
+@dataclass
+class GroupResult:
+    """The micro agents of one sub-agent, run in parallel, combined by Python."""
+
+    status: str = PASS                   # fail when any checker failed
+    results: list[MicroResult] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    text: str | None = None              # the edited work, when an editor's edit passed
+
+
+@dataclass
+class PairResult:
+    """Two micro agents run in parallel on one task for the Lead."""
+
+    first: MicroResult
+    second: MicroResult
+    agree: bool = False
+    summary: str = ""
+
+
+@dataclass
+class ToolContext:
+    """What a micro tool may look at, given by the host and never shown to the model: the tool
+    results of the sub-agent's current turn and of the whole run (novous_steps ToolResult items,
+    with .tool, .content, .args and .agent), each tool's spec, and the names of every known tool."""
+
+    turn: list = field(default_factory=list)
+    run: list = field(default_factory=list)
+    tool_spec: Callable[[str], Any] = lambda name: None
+    known_tools: list[str] = field(default_factory=list)
+
+
+Ask = Callable[[list[dict[str, str]], dict[str, Any]], dict[str, Any]]
+
+
+class MicroHost(Protocol):
+    """What Novous (or any host) gives the component."""
+
+    default_model: str
+
+    def ask_for(self, model: str) -> Ask: ...                 # a schema-forced model call
+    def call_tool(self, name: str, args: dict[str, Any]) -> str: ...
+    def tool_spec(self, name: str) -> Any: ...                # novous_steps ToolSpec or None
+    def tool_exists(self, name: str) -> bool: ...
+
+```
+
+## `micro_agents/definitions.py`
+```python
+"""Micro agent definitions: YAML files, loaded, validated and saved.
+
+Shared definitions live in library/micro_agents/<id>.yaml; a squad's own in
+library/squads/<squad>/micro/<id>.yaml. Files whose name starts with "_" (the template) are not
+definitions. The host passes the folders, so this module knows no Novous paths.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Callable, Iterable
+
+import yaml
+
+from .contract import INPUTS, MAX_ITEMS, MAX_TOOLS, ROLES, MicroAgentDef
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+PROMPT_WARN_CHARS = 800
+FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "input", "max_items", "policy", "example",
+          "prompt")
+
+
+def parse(text: str) -> dict:
+    """The YAML mapping in ``text``; ValueError with a readable message otherwise."""
+    try:
+        data = yaml.safe_load(text or "")
+    except yaml.YAMLError as exc:
+        raise ValueError(f"The YAML could not be read: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("A micro agent definition is a YAML mapping (key: value lines).")
+    return data
+
+
+def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tuple[MicroAgentDef | None, list[str], list[str]]:
+    """(definition or None, problems, warnings). A definition with problems cannot be saved or run."""
+    problems: list[str] = []
+    warnings: list[str] = []
+    micro_id = str(data.get("id") or "").strip()
+    if not ID_RE.match(micro_id):
+        problems.append("id: lower-case letters, digits and dashes, starting with a letter or digit (max 64).")
+    name = str(data.get("name") or "").strip()
+    if not name:
+        problems.append("name: give the micro agent a name.")
+    role = str(data.get("role") or "checker").strip()
+    if role not in ROLES:
+        problems.append(f"role: one of {', '.join(ROLES)}.")
+    focus = " ".join(str(data.get("focus") or "").split())
+    if not focus:
+        problems.append("focus: write its one job in one sentence.")
+    elif len(focus) > 300:
+        warnings.append("focus is long: a micro agent works best with one short job.")
+    tools = data.get("tools") or []
+    if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+        problems.append("tools: a list of tool names, for example [factual_lookup].")
+        tools = []
+    if len(tools) > MAX_TOOLS:
+        problems.append(f"tools: at most {MAX_TOOLS}; a micro agent is super-focused.")
+    unknown = [t for t in tools if tool_exists and not tool_exists(t)]
+    if unknown:
+        problems.append(f"tools: unknown tool{'s' if len(unknown) != 1 else ''} {', '.join(unknown)}.")
+    if role == "finder" and not tools:
+        problems.append("tools: a finder needs at least one tool.")
+    always_run = data.get("always_run") or []
+    if not isinstance(always_run, list) or not all(isinstance(t, str) for t in always_run):
+        problems.append("always_run: a list of tool names, for example [verify_numbers, check_links].")
+        always_run = []
+    from .micro_tools import TOOLS as MICRO_TOOLS
+
+    for tool in always_run:
+        if tool not in tools:
+            problems.append(f"always_run: {tool} must also be in tools.")
+        elif tool not in MICRO_TOOLS:
+            problems.append(f"always_run: {tool} is not a micro tool; only micro tools can run by themselves.")
+        elif not MICRO_TOOLS[tool].can_auto_run:
+            problems.append(f"always_run: {tool} needs arguments only the micro agent can give; keep it in tools only.")
+    kind = str(data.get("input") or "work").strip()
+    if kind not in INPUTS:
+        problems.append(f"input: one of {', '.join(INPUTS)}.")
+    try:
+        max_items = int(data.get("max_items") or 6)
+        if not 1 <= max_items <= MAX_ITEMS:
+            raise ValueError
+    except (TypeError, ValueError):
+        problems.append(f"max_items: a whole number from 1 to {MAX_ITEMS}.")
+        max_items = 6
+    policy = data.get("policy") or {}
+    if not isinstance(policy, dict):
+        problems.append("policy: a mapping such as {attempts: 2, on_exhausted: error}.")
+        policy = {}
+    elif policy:
+        attempts = policy.get("attempts", 2)
+        if not isinstance(attempts, int) or isinstance(attempts, bool) or not 1 <= attempts <= 5:
+            problems.append("policy.attempts: a whole number from 1 to 5.")
+        if policy.get("on_exhausted", "error") not in ("error", "fail"):
+            problems.append("policy.on_exhausted: error or fail.")
+    prompt = str(data.get("prompt") or "")
+    if len(prompt) > PROMPT_WARN_CHARS:
+        warnings.append(f"The prompt is {len(prompt)} characters; small models follow short prompts (under "
+                        f"{PROMPT_WARN_CHARS}) better.")
+    if not str(data.get("example") or "").strip():
+        warnings.append("example: one worked example helps a small model a lot.")
+    extra = [key for key in data if key not in FIELDS]
+    if extra:
+        warnings.append(f"Unknown keys are ignored: {', '.join(map(str, extra))}.")
+    if problems:
+        return None, problems, warnings
+    return MicroAgentDef(id=micro_id, name=name, role=role, focus=focus, model=str(data.get("model") or "").strip(),
+                         tools=list(tools), input=kind, max_items=max_items, example=str(data.get("example") or ""),
+                         prompt=prompt, policy=dict(policy), always_run=list(always_run)), problems, warnings
+
+
+def to_yaml(defn: MicroAgentDef) -> str:
+    """A definition as YAML, in the field order of the template; empty optional fields left out."""
+    data = {"id": defn.id, "name": defn.name, "role": defn.role, "focus": defn.focus}
+    if defn.model:
+        data["model"] = defn.model
+    data["tools"] = defn.tools
+    if defn.always_run:
+        data["always_run"] = defn.always_run
+    data.update({"input": defn.input, "max_items": defn.max_items})
+    if defn.policy:
+        data["policy"] = defn.policy
+    if defn.example:
+        data["example"] = defn.example
+    if defn.prompt:
+        data["prompt"] = defn.prompt
+
+    dumper = type("Dumper", (yaml.SafeDumper,), {})  # multi-line text as readable "|" blocks
+    dumper.add_representer(str, lambda d, value: d.represent_scalar(
+        "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None))
+    return yaml.dump(data, Dumper=dumper, sort_keys=False, allow_unicode=True, width=100)
+
+
+def load_all(roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = None) -> dict[str, MicroAgentDef]:
+    """Every valid definition in the folders; a later folder's definition replaces an earlier one's."""
+    found: dict[str, MicroAgentDef] = {}
+    for root in roots:
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("*.yaml")):
+            if path.name.startswith("_"):
+                continue
+            try:
+                defn, problems, _ = validate(parse(path.read_text(encoding="utf-8")), tool_exists)
+            except (OSError, ValueError):
+                continue
+            if defn is not None and defn.id == path.stem:
+                defn.path = str(path)
+                found[defn.id] = defn
+    return found
+
+
+def save(text: str, root: Path, tool_exists: Callable[[str], bool] | None = None) -> tuple[MicroAgentDef, list[str]]:
+    """Validate YAML text and write it to <root>/<id>.yaml as written. ValueError lists the problems."""
+    defn, problems, warnings = validate(parse(text), tool_exists)
+    if defn is None:
+        raise ValueError("\n".join(problems))
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{defn.id}.yaml"
+    path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    defn.path = str(path)
+    return defn, warnings
+
+
+def delete(micro_id: str, root: Path) -> bool:
+    if not ID_RE.match(str(micro_id or "")):
+        return False
+    path = Path(root) / f"{micro_id}.yaml"
+    if not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+```
+
+## `micro_agents/interface.py`
+```python
+"""The micro-agent interface: the one module Novous imports from this component.
+
+Definitions:   load(roots, tool_exists), get(micro_id, roots, tool_exists), validate_text(text, tool_exists),
+               save_text(text, root, tool_exists), delete(micro_id, root), to_yaml(defn), template_text()
+Prompts:       build_prompt(defn, specs)
+Micro tools:   MICRO_TOOLS, MICRO_TOOL_CATEGORIES, micro_tool_spec(name), call_micro_tool(name, args, ctx),
+               micro_tool_signature(name), micro_tool_source(name), ToolContext
+Running:       items_for(defn, work, task, tool_results, known_tools), run_micro(defn, items, host, task),
+               run_group(defns, host, work, task, tool_results, known_tools),
+               run_pair(defns, host, task, work, tool_results, known_tools)
+
+The host (contract.MicroHost) gives the component its model call, tool call and tool specs; the
+component imports only the standard library, PyYAML and novous_steps.interface.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Iterable
+
+from . import definitions, micro_tools, runner
+from .contract import (ERROR, FAIL, INPUTS, PASS, ROLES, UNCLEAR, GroupResult, MicroAgentDef, MicroHost, MicroItem,
+                       MicroResult, PairResult, ToolContext)
+from .prompt import ANSWER_SCHEMAS, GENERIC_PROMPT, build_prompt
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+TEMPLATE_FILE = "_template.yaml"
+
+__all__ = ["ANSWER_SCHEMAS", "ERROR", "FAIL", "GENERIC_PROMPT", "INPUTS", "PASS", "ROLES", "UNCLEAR", "GroupResult",
+           "MicroAgentDef", "MicroHost", "MicroItem", "MicroResult", "PairResult", "build_prompt", "delete", "get",
+           "items_for", "load", "run_group", "run_micro", "run_pair", "save_text", "template_text", "to_yaml",
+           "validate_text"]
+
+load = definitions.load_all
+to_yaml = definitions.to_yaml
+delete = definitions.delete
+items_for = runner.split_items
+run_micro = runner.run_micro
+run_group = runner.run_group
+run_pair = runner.run_pair
+MICRO_TOOLS = micro_tools.TOOLS            # name -> MicroTool (category, function, params, auto_args)
+MICRO_TOOL_CATEGORIES = micro_tools.CATEGORIES
+micro_tool_spec = micro_tools.spec_of
+call_micro_tool = micro_tools.call          # call_micro_tool(name, args, ctx)
+micro_tool_signature = micro_tools.signature
+micro_tool_source = micro_tools.source      # for "View Python code"
+
+
+def get(micro_id: str, roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = None) -> MicroAgentDef | None:
+    return definitions.load_all(roots, tool_exists).get(str(micro_id or ""))
+
+
+def validate_text(text: str, tool_exists: Callable[[str], bool] | None = None) -> dict:
+    """{"ok", "problems", "warnings", "definition"} for YAML text, without saving it."""
+    try:
+        defn, problems, warnings = definitions.validate(definitions.parse(text), tool_exists)
+    except ValueError as exc:
+        return {"ok": False, "problems": [str(exc)], "warnings": [], "definition": None}
+    return {"ok": defn is not None, "problems": problems, "warnings": warnings, "definition": defn}
+
+
+def save_text(text: str, root: Path, tool_exists: Callable[[str], bool] | None = None) -> tuple[MicroAgentDef, list[str]]:
+    return definitions.save(text, root, tool_exists)
+
+
+def template_text(library_root: Path) -> str:
+    """The generic micro agent definition users start from (library/micro_agents/_template.yaml)."""
+    path = Path(library_root) / TEMPLATE_FILE
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return ("id: my-micro-agent\nname: My micro agent\nrole: checker\nfocus: Check one thing.\ntools: []\n"
+            "input: work\nmax_items: 6\n")
+
+```
+
+## `micro_agents/prompt.py`
+```python
+"""The generic micro agent prompt, filled from a definition, and each role's answer schema.
+
+A definition usually sets only name, focus, tools, input and example; the rules that keep a small
+model honest (one job, evidence only, exact quotes, "unclear" instead of a guess, JSON only) are in
+the generic prompt. A definition may write its own prompt with the same {slots}.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from .contract import MicroAgentDef
+
+GENERIC_PROMPT = """# {name}
+
+## Your one job
+{focus}
+
+## What you receive
+One item at a time: {input_description}. {tools_line}
+
+## Rules
+- Do only your one job. Ignore everything else in the item.
+- Use only the item and your tool results, never your own memory.
+- Quote the exact words your answer rests on.
+- If you cannot decide from the evidence, answer "unclear". Never guess.
+- Keep your reason to one sentence.
+
+## Example
+{example}
+
+## Answer
+Reply with JSON only, in this shape: {answer_shape}"""
+
+INPUT_DESCRIPTIONS = {
+    "work": "the sub-agent's whole result",
+    "claims": "one sentence from the sub-agent's result that states a fact (a name, a number, a date or a quote)",
+    "tool_calls": "the sub-agent's result together with one tool result it was given; check the result reports that "
+                  "tool result faithfully",
+    "code": "one block of code from the sub-agent's result, with the task it was written for",
+    "task": "the task to carry out",
+}
+
+ANSWER_SCHEMAS: dict[str, dict[str, Any]] = {
+    "checker": {"type": "object", "required": ["verdict", "reason", "quotes"], "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "fail", "unclear"]},
+        "reason": {"type": "string"},
+        "quotes": {"type": "array", "items": {"type": "string"}}}},
+    "editor": {"type": "object", "required": ["text", "changes"], "properties": {
+        "text": {"type": "string"},
+        "changes": {"type": "array", "items": {"type": "string"}}}},
+    "finder": {"type": "object", "required": ["answer", "quotes"], "properties": {
+        "answer": {"type": "string"},
+        "quotes": {"type": "array", "items": {"type": "string"}}}},
+}
+
+ANSWER_SHAPES = {
+    "checker": '{"verdict": "pass" | "fail" | "unclear", "reason": "one sentence", "quotes": ["exact words from the item or evidence"]}',
+    "editor": '{"text": "the whole item, edited", "changes": ["one line per change"]}',
+    "finder": '{"answer": "...", "quotes": ["exact words from the tool result"]}',
+}
+
+SLOT = re.compile(r"\{(name|focus|input_description|tools_line|example|answer_shape)\}")
+
+
+def tools_line(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> str:
+    """What the micro agent is told about its tools: the ones Python already ran for it (their results
+    are in the Evidence) and the ones it may still call once."""
+    if not defn.tools:
+        return "You have no tools: decide from the item alone."
+    ran = [tool for tool in defn.tools if tool in defn.always_run]
+    left = [tool for tool in defn.tools if tool not in defn.always_run]
+    parts = []
+    for tool in left:
+        spec = (specs or {}).get(tool)
+        summary = getattr(spec, "summary", "") if spec is not None else ""
+        parts.append(f"{tool}" + (f" ({summary.rstrip('.')})" if summary else ""))
+    lines = []
+    if ran:
+        lines.append(f"Python already ran {', '.join(ran)} for you; their results are in the Evidence.")
+    if parts:
+        lines.append(f"You may call {' or '.join(parts)} once to find more evidence.")
+    return " ".join(lines)
+
+
+def build_prompt(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> str:
+    """The definition's prompt (or the generic one) with its {slots} filled. Other braces stay as they are."""
+    values = {
+        "name": defn.name,
+        "focus": defn.focus,
+        "input_description": INPUT_DESCRIPTIONS.get(defn.input, defn.input),
+        "tools_line": tools_line(defn, specs),
+        "example": defn.example.strip() or "(none)",
+        "answer_shape": ANSWER_SHAPES[defn.role],
+    }
+    return SLOT.sub(lambda match: values[match.group(1)], defn.prompt.strip() or GENERIC_PROMPT)
+
+
+def item_message(defn: MicroAgentDef, label: str, text: str, evidence: str = "", task: str = "",
+                 then: str = "") -> str:
+    """The user message for one item; ``then`` replaces the closing "Reply with JSON" line."""
+    parts = [f"Item ({label}):\n{text}"]
+    if task:
+        parts.insert(0, f"Task the work was for:\n{task}")
+    if evidence:
+        parts.append(f"Evidence:\n{evidence}")
+    parts.append(then or f"Reply with JSON only: {ANSWER_SHAPES[defn.role]}")
+    return "\n\n".join(parts)
+
+
+def schema_text(role: str) -> str:
+    return json.dumps(ANSWER_SCHEMAS[role])
+
+```
+
+## `micro_agents/runner.py`
+````python
+"""Running micro agents: split the input into items, ask the model one item at a time, check every
+answer in Python, and combine a group (a sub-agent's micro agents) or a pair (for the Lead) run in
+parallel.
+
+Every answer is checked before it counts:
+- checker: a pass or fail must quote exact words of the item or its evidence; links and numbers in
+  its reason must be there too;
+- editor: the new text may not add links or numbers that the item and its evidence lack;
+- finder: runs through the novous_steps bridge (tool input, output and claims checks).
+A failed check is sent back to the micro agent; after the policy's attempts the item ends in error
+(or fail, if the policy says so).
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Iterable
+
+from novous_steps import interface as steps
+
+from .contract import ERROR, FAIL, PASS, UNCLEAR, GroupResult, MicroAgentDef, MicroHost, MicroItem, MicroResult, PairResult
+from .micro_tools import TOOLS as MICRO_TOOLS
+from .micro_tools import spec_of as micro_tool_spec
+from .prompt import ANSWER_SCHEMAS, ANSWER_SHAPES, build_prompt, item_message
+
+ITEM_CHARS = 4000
+WORK_CHARS = 6000
+REFERENCES_RE = re.compile(r"(?im)^[ \t#*]*(references|reference list|works cited|bibliography)[ \t*:]*$")
+# A sentence ends at . ! or ? and a space, but not after "et al." or an initial ("J. Smith").
+SENTENCE_RE = re.compile(r"(?<!\bal\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+")
+FENCE_RE = re.compile(r"```[\w+-]*\n(.*?)```", re.DOTALL)
+
+
+def _cap(text: str, limit: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _states_a_fact(sentence: str) -> bool:
+    words = sentence.split()
+    return (bool(re.search(r"\d", sentence)) or '"' in sentence or "“" in sentence
+            or any(word[:1].isupper() for word in words[1:]))
+
+
+# --- Items ----------------------------------------------------------------------------------------
+
+def split_items(defn: MicroAgentDef, work: str, task: str = "", tool_results: Iterable[tuple[str, str]] = (),
+                known_tools: Iterable[str] = ()) -> list[MicroItem]:
+    """What a micro agent looks at, one item at a time, by its ``input`` kind."""
+    work = str(work or "")
+    limit = defn.max_items
+    if defn.input == "task":
+        return [MicroItem("the task", _cap(task or work, ITEM_CHARS))]
+    if defn.input == "work":
+        return [MicroItem("the result", _cap(work, WORK_CHARS))]
+    if defn.input == "code":
+        blocks = [block.strip() for block in FENCE_RE.findall(work) if block.strip()]
+        if not blocks and re.search(r"^\s*(def |class |function |import |const |let |#include)", work, re.M):
+            blocks = [work.strip()]
+        return [MicroItem(f"code block {n}", _cap(block, ITEM_CHARS)) for n, block in enumerate(blocks[:limit], 1)]
+    if defn.input == "claims":
+        body = REFERENCES_RE.split(work, maxsplit=1)[0]
+        sentences = []
+        for line in body.splitlines():
+            line = line.strip()
+            if not line or (line.isupper() and len(line) < 80):  # empty lines and headings
+                continue
+            sentences.extend(part.strip() for part in SENTENCE_RE.split(line))
+        claims = [s for s in sentences if len(s) >= 25 and _states_a_fact(s)]
+        return [MicroItem(f"claim {n}", _cap(claim, 600)) for n, claim in enumerate(claims[:limit], 1)]
+    if defn.input == "tool_calls":
+        results = [(tool, content) for tool, content in tool_results if "scratchpad" not in str(tool)]
+        called = {tool for tool, _ in results}
+        items = []
+        # Decided by Python without the model: a tool the result names but that never ran this turn.
+        for tool in sorted(set(known_tools)):
+            if tool not in called and re.search(rf"\b{re.escape(tool)}\b", work):
+                items.append(MicroItem(f"claimed {tool}", _cap(work, ITEM_CHARS), verdict=FAIL))
+        for n, (tool, content) in enumerate(results, 1):
+            items.append(MicroItem(f"{tool} result {n}", _cap(work, ITEM_CHARS), evidence=_cap(content, ITEM_CHARS)))
+        return items[:limit]
+    return []
+
+
+# --- One micro agent ------------------------------------------------------------------------------
+
+def _tool_schema(tools: list[str]) -> dict[str, Any]:
+    return {"type": "object", "required": ["tool", "args"],
+            "properties": {"tool": {"type": "string", "enum": tools}, "args": {"type": "object"}}}
+
+
+def _micro_output_check(tool: str, spec: Any, output: str) -> Any:
+    """The docstring output check; for a micro tool an empty list is a finding ("no links"), not a failure."""
+    verdict = steps.check_output(spec, output)
+    if tool in MICRO_TOOLS and verdict.problems:
+        kept = [problem for problem in verdict.problems if "returned no results" not in problem]
+        verdict = type(verdict)("pass" if not kept else verdict.status, kept, verdict.attempts)
+    return verdict
+
+
+def _reply(status: str, problems: list[str], then: str) -> str:
+    return json.dumps({"status": status, "problems": problems}, ensure_ascii=False) + f"\n\n{then}"
+
+
+def _answer_problems(defn: MicroAgentDef, data: dict[str, Any], item: MicroItem, sources: str) -> list[str]:
+    if defn.role == "checker":
+        verdict = data.get("verdict")
+        if verdict not in (PASS, FAIL, UNCLEAR):
+            return ['"verdict" must be pass, fail or unclear.']
+        if verdict == UNCLEAR:
+            return []
+        quotes = [str(q) for q in data.get("quotes") or [] if str(q).strip()]
+        if not quotes:
+            return ["Give at least one quote: the exact words of the item or evidence your verdict rests on."]
+        return steps.check_claims(str(data.get("reason") or ""), quotes, sources).problems
+    if defn.role == "editor":
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return ['"text" is empty: return the whole item, edited.']
+        return [f"{problem} Do not add facts while editing." for problem in steps.new_facts(text, sources, "the original or its evidence")]
+    return []
+
+
+def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str, specs: dict[str, Any],
+              policy: dict[str, Any], task: str, trace: list[dict[str, Any]]) -> dict[str, Any]:
+    """One item: an optional tool call for evidence, then the answer, each checked and retried."""
+    attempts = max(1, int(policy["attempts"]))
+    record: dict[str, Any] = {"label": item.label, "status": PASS, "reason": "", "quotes": [], "problems": [], "attempts": 0}
+
+    def note(step: str, attempt: int, **data: Any) -> None:
+        trace.append({"item": item.label, "step": step, "attempt": attempt, **data})
+
+    if item.verdict:  # decided in Python
+        record.update(status=item.verdict, reason="the result names this tool, but it was not called in this turn",
+                      decided_by="python")
+        note("python_decides", 0, status=item.verdict, reason=record["reason"])
+        return record
+    ask = host.ask_for(defn.model or host.default_model)
+    evidence = item.evidence
+    record["tools_used"] = []
+    # 1. The micro tools that serve its job run every time, in Python, before it answers.
+    for tool in defn.always_run:
+        entry = MICRO_TOOLS.get(tool)
+        args = entry.auto_args(item) if entry and entry.auto_args else None
+        if args is None:
+            note("python_runs_tool", 0, tool=tool, skipped="nothing in this item for it to check")
+            continue
+        try:
+            output = str(host.call_tool(tool, args))
+            verdict = _micro_output_check(tool, specs.get(tool) or micro_tool_spec(tool), output)
+        except Exception as exc:
+            note("python_runs_tool", 0, tool=tool, args=args, error=str(exc))
+            record["tools_used"].append({"tool": tool, "by": "python", "ok": False})
+            continue
+        note("python_runs_tool", 0, tool=tool, args=args, output=_cap(output, ITEM_CHARS),
+             status=verdict.status, problems=verdict.problems)
+        record["tools_used"].append({"tool": tool, "by": "python", "ok": verdict.ok})
+        evidence = "\n\n".join(part for part in (evidence, f"Tool result ({tool}, run by Python):\n{_cap(output, ITEM_CHARS)}") if part)
+    model_tools = [tool for tool in defn.tools if tool not in defn.always_run]
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": item_message(defn, item.label, item.text, evidence, task)}]
+    shown = 0
+
+    def ask_json(step: str, attempt: int, schema: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal shown
+        sent = [dict(m) for m in messages[shown:]]
+        try:
+            data = ask(messages, schema)
+        except ValueError as exc:
+            note(step, attempt, sent=sent, error=f"not valid JSON: {exc}")
+            shown = len(messages)
+            return None
+        messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)})
+        shown = len(messages)
+        note(step, attempt, sent=sent, reply=data)
+        return data
+
+    problems: list[str] = []
+    if model_tools:  # 2. one more piece of evidence with a tool it chooses
+        messages[-1]["content"] = item_message(defn, item.label, item.text, evidence, task, then=(
+            'First find evidence: reply with {"tool": "<name>", "args": {...}}.'))
+        found = False
+        for attempt in range(1, attempts + 1):
+            data = ask_json("ask_tool", attempt, _tool_schema(model_tools))
+            if data is None:
+                problems = ["Your reply was not valid JSON."]
+            else:
+                tool, args = str(data.get("tool") or ""), data.get("args")
+                spec = specs.get(tool)
+                verdict = steps.check_input(spec, args, tool)
+                note("check_input", attempt, status=verdict.status, problems=verdict.problems)
+                problems = verdict.problems
+                if verdict.ok:
+                    try:
+                        output = str(host.call_tool(tool, args))
+                        note("call_tool", attempt, tool=tool, args=args, output=_cap(output, ITEM_CHARS))
+                        verdict = _micro_output_check(tool, spec, output)
+                        note("check_output", attempt, status=verdict.status, problems=verdict.problems)
+                        problems = verdict.problems
+                        record["tools_used"].append({"tool": tool, "by": "model", "ok": verdict.ok})
+                        if verdict.ok:
+                            evidence = "\n".join(part for part in (evidence, _cap(output, ITEM_CHARS)) if part)
+                            found = True
+                            break
+                    except Exception as exc:
+                        problems = [f"{tool} failed: {exc}"]
+                        note("call_tool", attempt, tool=tool, args=args, error=str(exc))
+            messages.append({"role": "user", "content": _reply(FAIL, problems, "Fix the tool call.")})
+        if not found:
+            record.update(status=policy["on_exhausted"], problems=problems, attempts=attempts,
+                          reason="could not get evidence from its tool")
+            return record
+        messages.append({"role": "user", "content": f"Tool result (evidence):\n{_cap(evidence, ITEM_CHARS)}\n\n"
+                                                    f"Now answer for the item. Reply with JSON only: {ANSWER_SHAPES[defn.role]}"})
+    sources = "\n".join((item.text, evidence, task))
+    for attempt in range(1, attempts + 1):  # 3. the answer, checked
+        data = ask_json("ask_answer", attempt, ANSWER_SCHEMAS[defn.role])
+        problems = ["Your reply was not valid JSON."] if data is None else _answer_problems(defn, data, item, sources)
+        note("check_answer", attempt, status=PASS if not problems else FAIL, problems=problems)
+        record["attempts"] = attempt
+        if not problems:
+            if defn.role == "checker":
+                record.update(status=data["verdict"], reason=str(data.get("reason") or ""),
+                              quotes=[str(q) for q in data.get("quotes") or []])
+            else:
+                record.update(status=PASS, text=str(data["text"]).strip(),
+                              changes=[str(c) for c in data.get("changes") or []])
+            return record
+        messages.append({"role": "user", "content": _reply(FAIL, problems, "Answer again, fixing exactly these problems.")})
+    record.update(status=policy["on_exhausted"], problems=problems)
+    return record
+
+
+def run_micro(defn: MicroAgentDef, items: list[MicroItem], host: MicroHost, task: str = "",
+              policy: dict[str, Any] | None = None) -> MicroResult:
+    policy = {**steps.POLICY, **defn.policy, **(policy or {})}
+    started = time.perf_counter()
+    specs = {tool: host.tool_spec(tool) for tool in defn.tools}
+    system = build_prompt(defn, specs)
+    result = MicroResult(defn.id, defn.name, defn.role)
+    if defn.role == "finder":
+        ask = host.ask_for(defn.model or host.default_model)
+        for item in items:
+            run = steps.run_micro_tool(item.text, {t: s for t, s in specs.items() if s is not None}, ask,
+                                       host.call_tool, policy, system=system)
+            result.trace.extend({"item": item.label, **step} for step in run.trace)
+            result.items.append({"label": item.label, "status": run.verdict.status, "reason": run.answer,
+                                 "quotes": run.quotes, "problems": run.verdict.problems, "attempts": run.verdict.attempts})
+            result.answer = run.answer
+    else:
+        for item in items:
+            result.items.append(_run_item(defn, item, host, system, specs, policy, task, result.trace))
+    statuses = [item["status"] for item in result.items]
+    result.status = (FAIL if FAIL in statuses else ERROR if ERROR in statuses
+                     else UNCLEAR if UNCLEAR in statuses else PASS)
+    if defn.role == "editor" and defn.input == "work" and result.status == PASS and result.items:
+        result.text = result.items[0].get("text")
+    result.seconds = round(time.perf_counter() - started, 1)
+    return result
+
+
+# --- Groups (a sub-agent's micro agents) and pairs (for the Lead) ---------------------------------
+
+def _parallel(defns: list[MicroAgentDef], work, host: MicroHost) -> list[MicroResult]:
+    if not defns:
+        return []
+    with ThreadPoolExecutor(max_workers=min(4, len(defns))) as pool:
+        return list(pool.map(work, defns))
+
+
+def run_group(defns: list[MicroAgentDef], host: MicroHost, work: str, task: str = "",
+              tool_results: Iterable[tuple[str, str]] = (), known_tools: Iterable[str] = ()) -> GroupResult:
+    """A sub-agent's micro agents, in parallel, on its result. Any checker's fail fails the group."""
+    tool_results, known_tools = list(tool_results), list(known_tools)
+    results = _parallel(defns, lambda d: run_micro(d, split_items(d, work, task, tool_results, known_tools), host, task), host)
+    group = GroupResult(results=results)
+    for result in results:
+        if result.role == "checker" and result.status == FAIL:
+            group.problems.extend(f"[{result.name}] {item['label']}: {item.get('reason') or '; '.join(item['problems'])}"
+                                  + (f" (quote: \"{item['quotes'][0]}\")" if item.get("quotes") else "")
+                                  for item in result.items if item["status"] == FAIL)
+        elif result.status in (UNCLEAR, ERROR):
+            group.notes.append(f"[{result.name}] {result.status}: "
+                               + ("; ".join(result.reasons()) or "it could not decide from the evidence"))
+        if result.role == "editor" and result.text and group.text is None:
+            group.text = result.text
+    group.status = FAIL if group.problems else PASS
+    return group
+
+
+def _same(a: MicroResult, b: MicroResult) -> bool:
+    if a.status != b.status:
+        return False
+    if a.role == "finder" and b.role == "finder":
+        x, y = " ".join(a.answer.lower().split()), " ".join(b.answer.lower().split())
+        return bool(x and y) and (x in y or y in x)
+    return True
+
+
+def run_pair(defns: list[MicroAgentDef], host: MicroHost, task: str, work: str = "",
+             tool_results: Iterable[tuple[str, str]] = (), known_tools: Iterable[str] = ()) -> PairResult:
+    """Two micro agents in parallel on one task; Python compares them for the Lead."""
+    if len(defns) != 2:
+        raise ValueError("A micro pair has exactly two micro agents.")
+    tool_results, known_tools = list(tool_results), list(known_tools)
+    first, second = _parallel(defns, lambda d: run_micro(
+        d, split_items(d, work or task, task, tool_results, known_tools), host, task), host)
+    agree = _same(first, second)
+
+    def line(result: MicroResult) -> str:
+        said = result.answer or "; ".join(f"{i['label']}: {i['status']} — {i.get('reason') or '; '.join(i['problems'])}"
+                                          for i in result.items) or "(nothing)"
+        return f"{result.name} ({result.status}, {result.seconds}s): {said}"
+
+    summary = (f"Micro pair {first.name} + {second.name}: they {'AGREE' if agree else 'DISAGREE'}.\n"
+               f"- {line(first)}\n- {line(second)}")
+    return PairResult(first, second, agree, summary)
+
+````
+
+## `micro_agents/micro_tools/__init__.py`
+```python
+"""Micro tools: deterministic Python checks that only micro agents get, one module per category.
+
+Every tool is a self-contained function shaped like any Novous tool: string arguments, a docstring
+with its summary, argument choices and "Returns JSON: {...}" shape, and JSON text back. Its first
+argument, ``ctx`` (contract.ToolContext: the run's evidence), is given by the host and never shown
+to the model. Each module lists its tools in ``TOOLS`` as (function, auto_args), where auto_args(item)
+gives the arguments Python fills when the tool runs by itself (``always_run``), or None when it
+cannot.
+"""
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from novous_steps import interface as steps
+
+from . import citations, code_checks, evidence, text, tool_calls
+
+MODULES = (tool_calls, evidence, citations, code_checks, text)
+CATEGORIES = tuple(module.CATEGORY for module in MODULES)
+
+
+@dataclass(frozen=True)
+class MicroTool:
+    name: str
+    category: str
+    function: Callable[..., str]
+    params: tuple[tuple[str, bool], ...]          # (name, required) the model passes; ctx left out
+    auto_args: Callable[[Any], dict | None] | None  # None: it cannot run by itself
+    module: Any
+
+    @property
+    def can_auto_run(self) -> bool:
+        return self.auto_args is not None
+
+
+def _params(function: Callable[..., str]) -> tuple[tuple[str, bool], ...]:
+    found = list(inspect.signature(function).parameters.items())[1:]  # without ctx
+    return tuple((name, param.default is inspect.Parameter.empty) for name, param in found)
+
+
+TOOLS: dict[str, MicroTool] = {
+    function.__name__: MicroTool(function.__name__, module.CATEGORY, function, _params(function), auto, module)
+    for module in MODULES for function, auto in module.TOOLS
+}
+
+
+def spec_of(name: str) -> Any:
+    """A micro tool's ToolSpec, read from its docstring like any tool's."""
+    tool = TOOLS.get(name)
+    return steps.tool_spec(name, inspect.getdoc(tool.function) or "", tool.params) if tool else None
+
+
+def call(name: str, args: dict[str, Any], ctx: Any) -> str:
+    """Run a micro tool with the run's evidence (``ctx``) and the model's (or Python's) arguments."""
+    tool = TOOLS[name]
+    allowed = {param for param, _ in tool.params}
+    return tool.function(ctx, **{key: value for key, value in dict(args or {}).items() if key in allowed})
+
+
+def signature(name: str) -> str:
+    tool = TOOLS[name]
+    return f"{name}({', '.join(p if required else f'{p}=…' for p, required in tool.params)})"
+
+
+def source(name: str) -> list[dict[str, str]]:
+    """For "View Python code": the tool's own function first, then its whole category module."""
+    tool = TOOLS[name]
+    lines, start = inspect.getsourcelines(tool.function)
+    path = Path(inspect.getsourcefile(tool.function))
+    return [{"path": f"{path.name} · {name} (line {start})", "code": "".join(lines)},
+            {"path": path.name, "code": path.read_text(encoding="utf-8")}]
+
+```
+
+## `micro_agents/micro_tools/citations.py`
+```python
+"""Citations: catch references and in-text citations that the run's tools never returned.
+
+These reuse the Check citations and Build references code of novous_steps, offered as tools.
+Each tool is one self-contained function: ``ctx`` (the run's evidence, given by the host and never
+shown to the model) plus string arguments, returning JSON text. Standard library and
+novous_steps.interface only.
+"""
+from __future__ import annotations
+
+import json
+
+from novous_steps import interface as steps
+
+CATEGORY = "Citations"
+
+
+def check_citations(ctx, text: str) -> str:
+    """Check a text's references and in-text citations against what the tools returned in this run.
+
+    text: the text with a REFERENCES section. A reference fails when its DOI or URL was not returned
+    by a tool (or it has neither) or it is listed twice; an in-text citation fails when it has no
+    reference. Squad notepad reads do not count as evidence. Returns JSON:
+    {references_checked, problems: [str], error?}.
+    """
+    text = str(text or "")
+    out = {"references_checked": 0, "problems": []}
+    if not text.strip():
+        out["error"] = "Give the text to check."
+        return json.dumps(out, ensure_ascii=False)
+    problems, checked = steps.citation_problems(text, ctx.run)
+    out.update(references_checked=checked, problems=problems)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def list_citable_sources(ctx) -> str:
+    """List the sources the tools returned in this run, each with the exact in-text citation to use.
+
+    Only factual_lookup and scrape_urls results are sources (search hits were not read).
+    Returns JSON: {sources: [{citation, reference, title, url}], error?}.
+    """
+    sources = steps.citable_sources(ctx.run)
+    out = {"sources": sources}
+    if not sources:
+        out["error"] = "No sources were returned in this run (factual_lookup or scrape_urls)."
+    return json.dumps(out, ensure_ascii=False)
+
+
+TOOLS = [
+    (check_citations, lambda item: {"text": item.text} if item.text.strip() else None),
+    (list_citable_sources, lambda item: {}),
+]
+
+```
+
+## `micro_agents/micro_tools/code_checks.py`
+```python
+"""Code: catch Python that does not parse, imports modules that do not exist, or uses names that
+were never defined.
+
+Each tool is one self-contained function: ``ctx`` (the run's evidence, given by the host and never
+shown to the model) plus string arguments, returning JSON text. Standard library only; the code is
+read, never run.
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+import importlib.util
+import json
+
+CATEGORY = "Code"
+
+
+def check_python_syntax(ctx, code: str) -> str:
+    """Check that Python code parses, and say where it does not.
+
+    code: the Python source. It is parsed, never run. Returns JSON:
+    {ok, errors: [{line, column, message}], error?}.
+    """
+    code = str(code or "")
+    out = {"ok": False, "errors": []}
+    if not code.strip():
+        out["error"] = "Give the code to check."
+        return json.dumps(out, ensure_ascii=False)
+    try:
+        ast.parse(code)
+        out["ok"] = True
+    except SyntaxError as exc:
+        out["errors"].append({"line": exc.lineno or 0, "column": exc.offset or 0, "message": exc.msg})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_imports(ctx, code: str) -> str:
+    """Check that every module Python code imports can be found in this environment.
+
+    code: the Python source. Only top-level module names are looked up (nothing is imported or run).
+    Returns JSON: {imports: [{module, found}], error?}.
+    """
+    code = str(code or "")
+    out = {"imports": []}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        out["error"] = f"The code does not parse (line {exc.lineno}): {exc.msg}"
+        return json.dumps(out, ensure_ascii=False)
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.append(node.module.split(".")[0])
+    for name in dict.fromkeys(names):
+        try:
+            found = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            found = False
+        out["imports"].append({"module": name, "found": found})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def list_undefined_names(ctx, code: str) -> str:
+    """List names Python code uses but never defines, imports or gets from builtins.
+
+    code: the Python source. Read with the ast module; names defined anywhere in the code count as
+    defined (a simple, whole-file check). Returns JSON: {undefined: [{name, line}], error?}.
+    """
+    code = str(code or "")
+    out = {"undefined": []}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        out["error"] = f"The code does not parse (line {exc.lineno}): {exc.msg}"
+        return json.dumps(out, ensure_ascii=False)
+    defined = set(dir(builtins)) | {"__name__", "__file__", "__doc__"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            defined.add(node.id)
+        elif isinstance(node, ast.arg):
+            defined.add(node.arg)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            defined.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            defined.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            defined.update(node.names)
+    seen = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in defined and node.id not in seen:
+            seen.add(node.id)
+            out["undefined"].append({"name": node.id, "line": node.lineno})
+    out["undefined"].sort(key=lambda entry: entry["line"])
+    return json.dumps(out, ensure_ascii=False)
+
+
+TOOLS = [
+    (check_python_syntax, lambda item: {"code": item.text} if item.text.strip() else None),
+    (check_imports, lambda item: {"code": item.text} if item.text.strip() else None),
+    (list_undefined_names, lambda item: {"code": item.text} if item.text.strip() else None),
+]
+
+```
+
+## `micro_agents/micro_tools/evidence.py`
+```python
+"""Evidence: catch facts, numbers, quotes and links that the run's tools never returned.
+
+Each tool is one self-contained function: ``ctx`` (the run's evidence, given by the host and never
+shown to the model) plus string arguments, returning JSON text. Standard library and
+novous_steps.interface only.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from novous_steps import interface as steps
+
+CATEGORY = "Evidence"
+
+
+def search_evidence(ctx, phrase: str, scope: str = "turn") -> str:
+    """Find a phrase in what the tools really returned, and show where.
+
+    scope: turn (only the sub-agent's current turn, the default), or run (every tool result so far).
+    A phrase matches when it appears as written (case, accents and spacing ignored) or when most of
+    its words appear close together. Returns JSON:
+    {phrase, scope, matches: [{tool, snippet}], error?}.
+    """
+    phrase = " ".join(str(phrase or "").split())
+    out = {"phrase": phrase, "scope": scope, "matches": []}
+    if not phrase:
+        out["error"] = "Give a phrase to search for."
+        return json.dumps(out, ensure_ascii=False)
+    if scope not in ("turn", "run"):
+        out["error"] = "scope is turn or run."
+        return json.dumps(out, ensure_ascii=False)
+    wanted = steps.normalise(phrase)
+    words = re.findall(r"\w{3,}", wanted)
+    for result in (ctx.turn if scope == "turn" else ctx.run):
+        if "scratchpad" in result.tool:
+            continue
+        plain = steps.normalise(steps.evidence_text(result.content))
+        at = plain.find(wanted)
+        if at < 0 and words:  # most of its words within one window
+            for match in re.finditer(re.escape(words[0]), plain):
+                window = plain[match.start():match.start() + max(200, len(wanted) * 3)]
+                if sum(word in window for word in words) >= max(1, round(len(words) * 0.7)):
+                    at = match.start()
+                    break
+        if at >= 0:
+            start = max(0, at - 60)
+            out["matches"].append({"tool": result.tool, "snippet": plain[start:start + 220]})
+            if len(out["matches"]) >= 8:
+                break
+    return json.dumps(out, ensure_ascii=False)
+
+
+def verify_quotes(ctx, quotes: str) -> str:
+    """Check that each quote really appears in what the tools returned in this run.
+
+    quotes: a JSON list of quotes, or one quote per line. Case, accents, spacing and wrapping
+    quotation marks are ignored, and "…" may stand for left-out words. Returns JSON:
+    {results: [{quote, found, tool}], error?}.
+    """
+    items = quotes if isinstance(quotes, list) else []
+    if isinstance(quotes, str):
+        try:
+            parsed = json.loads(quotes)
+            items = parsed if isinstance(parsed, list) else [quotes]
+        except json.JSONDecodeError:
+            items = [line for line in quotes.splitlines() if line.strip()]
+    items = [str(q).strip() for q in items if str(q).strip()]
+    out = {"results": []}
+    if not items:
+        out["error"] = "Give at least one quote."
+        return json.dumps(out, ensure_ascii=False)
+    texts = [(r.tool, steps.normalise(steps.evidence_text(r.content))) for r in ctx.run if "scratchpad" not in r.tool]
+    for quote in items[:20]:
+        pieces = [steps.normalise(p) for p in re.split(r"\s*(?:…|\.\.\.)\s*", quote.strip("\"“”'‘’ ")) if p.strip()]
+        tool = next((name for name, text in texts if pieces and all(p in text for p in pieces)), "")
+        out["results"].append({"quote": quote, "found": bool(tool), "tool": tool})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def verify_numbers(ctx, text: str) -> str:
+    """Check that the numbers and years in a text appear in what the tools returned in this run.
+
+    text: the text to check. Numbers of three digits or more, decimals and percentages count (links
+    are left out); a count such as "3 papers" is check_result_counts' job. Returns JSON:
+    {numbers: [{number, found, tool}], error?}.
+    """
+    text = str(text or "")
+    out = {"numbers": []}
+    if not text.strip():
+        out["error"] = "Give the text to check."
+        return json.dumps(out, ensure_ascii=False)
+    plain = re.sub(r"https?://\S+|10\.\d{4,9}/\S+", " ", text)
+    numbers = list(dict.fromkeys(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*%?|(?<![\w.])\d+\.\d+", plain)))
+    numbers = [n for n in numbers if len(n.rstrip("%").replace(",", "").replace(".", "")) >= 3 or "." in n or n.endswith("%")]
+    texts = [(r.tool, steps.evidence_text(r.content)) for r in ctx.run if "scratchpad" not in r.tool]
+    for number in numbers[:30]:
+        bare = number.rstrip("%")
+        tool = next((name for name, source in texts if bare in source or bare.replace(",", "") in source), "")
+        out["numbers"].append({"number": number, "found": bool(tool), "tool": tool})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_links(ctx, text: str) -> str:
+    """Check that every link and DOI in a text was returned by a tool in this run.
+
+    text: the text to check. Links are compared without http(s)://, www. and a trailing slash;
+    DOIs case-insensitively. Returns JSON: {links: [{link, found, tool}], error?}.
+    """
+    text = str(text or "")
+    out = {"links": []}
+    if not text.strip():
+        out["error"] = "Give the text to check."
+        return json.dumps(out, ensure_ascii=False)
+
+    def plain(link: str) -> str:
+        link = re.sub(r"^https?://(www\.)?", "", link.strip().rstrip(".,;:)").lower())
+        return link.replace("doi.org/", "").rstrip("/")
+
+    found_links = re.findall(r"https?://[^\s\"'<>()\[\]]+", text)
+    found_links += [d for d in re.findall(r"\b10\.\d{4,9}/[^\s\"'<>()\[\]]+", text)
+                    if not any(d in link for link in found_links)]
+    sources = [(r.tool, steps.evidence_text(r.content).lower()) for r in ctx.run if "scratchpad" not in r.tool]
+    for link in list(dict.fromkeys(found_links))[:30]:
+        key = plain(link)
+        tool = next((name for name, source in sources if key in re.sub(r"https?://(www\.)?", "", source)), "")
+        out["links"].append({"link": link, "found": bool(tool), "tool": tool})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _quoted(text: str) -> list[str]:
+    return [q for q in re.findall(r"[\"“]([^\"”\n]{8,300})[\"”]", text)]
+
+
+TOOLS = [
+    (search_evidence, lambda item: {"phrase": item.text[:200], "scope": "run"} if item.text.strip() else None),
+    (verify_quotes, lambda item: {"quotes": json.dumps(_quoted(item.text))} if _quoted(item.text) else None),
+    (verify_numbers, lambda item: {"text": item.text} if re.search(r"\d{3,}|\d\.\d|\d%", item.text) else None),
+    (check_links, lambda item: {"text": item.text} if re.search(r"https?://|\b10\.\d{4,9}/", item.text) else None),
+]
+
+```
+
+## `micro_agents/micro_tools/text.py`
+```python
+"""Text and editing: catch edits that change facts, and results missing the required layout.
+
+Each tool is one self-contained function: ``ctx`` (the run's evidence, given by the host and never
+shown to the model) plus string arguments, returning JSON text. Standard library and
+novous_steps.interface only.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from novous_steps import interface as steps
+
+CATEGORY = "Text and editing"
+
+
+def diff_facts(ctx, original: str, edited: str) -> str:
+    """List the links and numbers an edited text adds that the original (and this run's tool results) lack.
+
+    original: the text before editing. edited: the text after editing. An edit may reword, but it may
+    not add a fact. Returns JSON: {ok, added: [str], error?}.
+    """
+    original, edited = str(original or ""), str(edited or "")
+    out = {"ok": False, "added": []}
+    if not edited.strip():
+        out["error"] = "Give the edited text."
+        return json.dumps(out, ensure_ascii=False)
+    sources = "\n".join([original] + [steps.evidence_text(r.content) for r in ctx.run if "scratchpad" not in r.tool])
+    added = steps.new_facts(edited, sources, "the original")
+    out.update(ok=not added, added=added)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_required_sections(ctx, text: str, headings: str) -> str:
+    """Check that a text has every required heading, and say which are missing or empty.
+
+    text: the text to check. headings: the required headings, as a JSON list or one per line; a
+    heading matches a line that is the heading alone (case ignored, Markdown # and a trailing
+    colon allowed). Returns JSON: {missing: [str], empty: [str], found: [str], error?}.
+    """
+    text = str(text or "")
+    try:
+        parsed = json.loads(headings) if isinstance(headings, str) and headings.strip().startswith("[") else None
+    except json.JSONDecodeError:
+        parsed = None
+    wanted = [str(h).strip() for h in (parsed if isinstance(parsed, list) else str(headings or "").splitlines()) if str(h).strip()]
+    out = {"missing": [], "empty": [], "found": []}
+    if not wanted:
+        out["error"] = "Give the required headings."
+        return json.dumps(out, ensure_ascii=False)
+    lines = text.splitlines()
+    clean = [re.sub(r"^[#\s]+|[:\s]+$", "", line).lower() for line in lines]
+    for heading in wanted:
+        key = re.sub(r"^[#\s]+|[:\s]+$", "", heading).lower()
+        index = next((i for i, line in enumerate(clean) if line == key or line.startswith(key + ":")), -1)
+        if index < 0:
+            out["missing"].append(heading)
+            continue
+        out["found"].append(heading)
+        after = [line for line in lines[index + 1:index + 6] if line.strip()]
+        if not after or re.sub(r"^[#\s]+|[:\s]+$", "", after[0]).lower() in [re.sub(r"^[#\s]+|[:\s]+$", "", h).lower() for h in wanted]:
+            out["empty"].append(heading)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def text_stats(ctx, text: str) -> str:
+    """Count a text's words, sentences and paragraphs, and list its heading lines.
+
+    text: the text to measure. A heading is a Markdown # line or a short line in capital letters.
+    Returns JSON: {words, sentences, paragraphs, headings: [str], error?}.
+    """
+    text = str(text or "")
+    out = {"words": 0, "sentences": 0, "paragraphs": 0, "headings": []}
+    if not text.strip():
+        out["error"] = "Give the text to measure."
+        return json.dumps(out, ensure_ascii=False)
+    lines = [line.strip() for line in text.splitlines()]
+    out["headings"] = [line for line in lines if line.startswith("#") or (line.isupper() and 2 < len(line) < 80)]
+    body = "\n".join(line for line in lines if line not in out["headings"])
+    out["words"] = len(re.findall(r"\b\w[\w'’-]*\b", body))
+    out["sentences"] = len(re.findall(r"[.!?](?:\s|$)", body))
+    out["paragraphs"] = len([block for block in re.split(r"\n\s*\n", body) if block.strip()])
+    return json.dumps(out, ensure_ascii=False)
+
+
+TOOLS = [
+    (diff_facts, None),  # needs the edit too: the micro agent calls it on its own draft
+    (check_required_sections, None),  # needs the required headings: the micro agent passes them
+    (text_stats, lambda item: {"text": item.text} if item.text.strip() else None),
+]
+
+```
+
+## `micro_agents/micro_tools/tool_calls.py`
+```python
+"""Tool calls: catch a sub-agent that invents or misreports its tool use.
+
+Each tool is one self-contained function: ``ctx`` (the run's evidence, given by the host and never
+shown to the model) plus string arguments, returning JSON text. Standard library and
+novous_steps.interface only.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from novous_steps import interface as steps
+
+CATEGORY = "Tool calls"
+
+
+def audit_tool_calls(ctx) -> str:
+    """List the sub-agent's tool calls in this turn and check each against its tool's docstring.
+
+    For every call: its arguments, whether they fit the tool's documented parameters and choices,
+    and whether the output has the documented "Returns JSON" shape (an empty result or an error
+    fails). Returns JSON:
+    {calls: [{tool, args, input_ok, output_ok, problems}], error?}.
+    """
+    out = {"calls": []}
+    calls = [r for r in ctx.turn if "scratchpad" not in r.tool]
+    if not calls:
+        out["error"] = "The sub-agent called no tools in this turn."
+        return json.dumps(out, ensure_ascii=False)
+    for result in calls[:12]:
+        try:
+            args = json.loads(result.args) if result.args else {}
+        except json.JSONDecodeError:
+            args = {"raw": result.args}
+        spec = ctx.tool_spec(result.tool)
+        if spec is None:
+            out["calls"].append({"tool": result.tool, "args": args, "input_ok": False, "output_ok": False,
+                                 "problems": [f"{result.tool} is not a known tool."]})
+            continue
+        inp = steps.check_input(spec, args, result.tool) if result.args else None
+        outp = steps.check_output(spec, result.content)
+        problems = ([] if inp is None else inp.problems) + outp.problems
+        if inp is None:
+            problems.insert(0, "Its arguments were not recorded, so only the output was checked.")
+        out["calls"].append({"tool": result.tool, "args": args, "input_ok": inp.ok if inp else None,
+                             "output_ok": outp.ok, "problems": problems})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_claimed_tools(ctx, text: str) -> str:
+    """Find tools the text says were used but that were not called in this turn.
+
+    text: the sub-agent's result. A tool counts as claimed when its exact name appears in the text.
+    Returns JSON: {claimed: [str], called: [str], invented: [str], error?}.
+    """
+    text = str(text or "")
+    out = {"claimed": [], "called": [], "invented": []}
+    if not text.strip():
+        out["error"] = "Give the text to check."
+        return json.dumps(out, ensure_ascii=False)
+    called = sorted({r.tool for r in ctx.turn if "scratchpad" not in r.tool})
+    claimed = sorted({tool for tool in ctx.known_tools if re.search(rf"\b{re.escape(tool)}\b", text)})
+    out.update(claimed=claimed, called=called, invented=[tool for tool in claimed if tool not in called])
+    return json.dumps(out, ensure_ascii=False)
+
+
+def check_result_counts(ctx, text: str) -> str:
+    """Check counts the text gives for tool results ("found 5 papers") against what the tools returned.
+
+    text: the sub-agent's result. A count is a number (or one to twenty) before a word such as
+    results, papers, sources, articles, pages, studies, links or references; it must equal the
+    length of the main list (results, pages, ...) of one of this turn's tool results. Returns JSON:
+    {claims: [{phrase, count, actual, ok}], error?}.
+    """
+    words = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+             "sixteen seventeen eighteen nineteen twenty").split()
+    nouns = r"(?:results?|papers?|sources?|articles?|pages?|studies|study|links?|references?|items?|entries|hits?)"
+    text = str(text or "")
+    out = {"claims": []}
+    if not text.strip():
+        out["error"] = "Give the text to check."
+        return json.dumps(out, ensure_ascii=False)
+    actual = []
+    for result in ctx.turn:
+        try:
+            data = json.loads(result.content)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict):
+            lists = [value for value in data.values() if isinstance(value, list)]
+            if lists:
+                actual.append(len(lists[0]))
+        elif isinstance(data, list):
+            actual.append(len(data))
+    pattern = re.compile(rf"\b(\d{{1,3}}|{'|'.join(words)})\s+(?:\w+\s+)?{nouns}\b", re.IGNORECASE)
+    for match in pattern.finditer(text):
+        raw = match.group(1).lower()
+        count = int(raw) if raw.isdigit() else words.index(raw)
+        out["claims"].append({"phrase": match.group(0), "count": count, "actual": actual,
+                              "ok": bool(actual) and count in actual + [sum(actual)]})
+    return json.dumps(out, ensure_ascii=False)
+
+
+# (function, the arguments Python fills when it runs the tool by itself, or None when it cannot)
+TOOLS = [
+    (audit_tool_calls, lambda item: {}),
+    (check_claimed_tools, lambda item: {"text": item.text} if item.text.strip() else None),
+    (check_result_counts, lambda item: {"text": item.text} if item.text.strip() else None),
+]
+
+```
+
 ## `modelProfiles/README.md`
 ````markdown
 # Model profiles
@@ -40722,6 +44672,1601 @@ class ModelProfileService:
 
 
 model_profiles = ModelProfileService()
+
+```
+
+## `novous_steps/README.md`
+````markdown
+# Novous steps
+
+This component checks what models produce, using plain Python. Novous imports **`novous_steps.interface`** and nothing else. The component never imports Novous: Novous passes in whatever the component needs.
+
+## Modules
+
+| Module | What it holds |
+| --- | --- |
+| `contract.py` | The data each side passes: `StepInput`, `StepOutput`, `ToolResult`, `ToolSpec`, `ToolCall`, `Verdict` and `BridgeRun`. It also holds the error policy `POLICY`. |
+| `toolspec.py` | Reads what a tool promises from its signature and docstring: allowed values (`source: wikipedia (…), wikidata (…)`) and the return shape (`Returns JSON: {query, results: [{title, url}], error?}`). |
+| `checks.py` | Three deterministic checks. Each returns a `Verdict`:<br>• `check_input`: the arguments match the docstring;<br>• `check_output`: the output matches the documented shape;<br>• `check_claims`: a model's quotes, links and numbers are in the real output. |
+| `bridge.py` | The micro agent ↔ Python exchange (`run_micro_tool`) and Python steps under the policy (`run_step`). |
+| `interface.py` | The only entry point. |
+| `steps/` | Built-in pipeline steps: Check citations, Build references, and their shared citation code (`citations.py`). |
+
+## The bridge: a micro agent and Python
+
+The micro agent sends only two JSON messages. Each is forced by a JSON schema:
+
+```
+{"tool": "<name>", "args": {...}}          run this tool
+{"answer": "...", "quotes": ["..."]}       my answer, and the exact words of the result it rests on
+```
+
+Python replies with one message shape:
+
+```
+{"status": "pass" | "fail", "problems": [...], "result": "<tool output, capped>"}
+```
+
+`run_micro_tool(task, specs, ask, call_tool)` runs these steps in order:
+
+1. Ask for a tool call.
+2. Check its input.
+3. Call the tool.
+4. Check the output.
+5. Ask for the answer.
+6. Check the answer's claims.
+
+When a check fails, its problems go back to the micro agent and it tries again. The result is a `BridgeRun`: a verdict, the answer, the tool call and a trace of every step.
+
+Novous's side is `StepsHost` in `orchestration/logic_orchestration.py`. It provides:
+- `ask`: an Ollama call with a JSON schema;
+- `call_tool`: the tool catalog;
+- `spec`: a tool's docstring and signature.
+
+To try the bridge, send a request to `POST /api/orchestration/micro/tool-check` with a body like `{"task": "...", "tools": ["factual_lookup"], "model": "optional"}`.
+
+## Error policy, in one place for now
+
+`contract.POLICY = {"attempts": 2, "on_exhausted": "error"}`
+
+- **`fail`**: a check found problems that another attempt may fix.
+- **`error`**: every attempt failed, or something broke, such as bad JSON or a tool or step that raised.
+- **A Python step** that raises is retried. A step that returns `ok=False` is not retried: the work failed, and the squad's own loop sends it back.
+
+Later, the micro agents component will pass its own policy for each micro agent or script.
+
+## The rule: standalone
+
+Modules here import only the Python standard library and each other, never Novous code. `tests/test_novous_steps.py` checks the whole package. This means the package, the squad folders and a small host can later be copied out as a standalone system.
+
+## Adding a pipeline step
+
+1. Add a module in `steps/` that defines:
+   - `STEP_ID` and `NAME`;
+   - `ROLE`, the line the Lead reads;
+   - `SUMMARY`, the line the builder shows;
+   - `KIND`, either `"check"` or `"rewrite"`;
+   - `run(step: StepInput) -> StepOutput`.
+
+   It imports the contract with `from ..contract import …`.
+2. Optionally, add `brief(tool_results)` and `BRIEF_TITLE`, and `PROBLEMS_TITLE`.
+3. Register the step in `STEPS` in `interface.py`.
+4. Add the step to `NOVOUS_STEPS` in `frontend/static/js/squads/pipeline_model.js`, so it can be added from the builder.
+
+The builder's **View Python code** button shows the step's module and every package module it imports.
+
+## Tests
+
+- `tests/test_novous_steps.py`: the citation steps and the standalone rule.
+- `tests/test_novous_steps_bridge.py`: the docstring reader, the checks, the bridge, the policy and the route.
+
+````
+
+## `novous_steps/__init__.py`
+```python
+"""Novous steps: the component that checks what models produce, in plain Python.
+
+Novous imports ``novous_steps.interface`` and nothing else; see README.md. Standard library only.
+"""
+from __future__ import annotations
+
+from .interface import *  # noqa: F401,F403
+from .interface import __all__  # noqa: F401
+
+```
+
+## `novous_steps/bridge.py`
+```python
+"""The bridge between a micro agent (a small LLM) and Python.
+
+The micro agent only ever sends one of two JSON messages, each forced by a JSON schema:
+
+    {"tool": "<name>", "args": {...}}          run this tool with these arguments
+    {"answer": "...", "quotes": ["...", ...]}  my answer, and the exact words of the result it rests on
+
+Python answers with one message shape:
+
+    {"status": "pass" | "fail", "problems": [...], "result": "<the tool output, capped>"}
+
+run_micro_tool() runs the whole exchange: ask for a tool call, check the input against the tool's
+docstring, call the tool, check the output against the documented shape, ask for the answer, check
+its quotes against the real output. A failed check sends its problems back and the micro agent tries
+again, up to the policy's attempts; then the run ends with the policy's on_exhausted status.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from . import checks
+from .contract import ERROR, PASS, POLICY, Ask, BridgeRun, CallTool, StepInput, StepOutput, ToolCall, ToolSpec, Verdict
+
+RESULT_CHARS = 6000
+
+SYSTEM = ("You are a micro agent: you do one small task with one tool call and answer from the tool's result only. "
+          "Reply with JSON only, in exactly the shape asked for.")
+
+
+def call_schema(specs: dict[str, ToolSpec]) -> dict[str, Any]:
+    return {"type": "object", "required": ["tool", "args"], "properties": {
+        "tool": {"type": "string", "enum": sorted(specs)},
+        "args": {"type": "object"}}}
+
+
+ANSWER_SCHEMA = {"type": "object", "required": ["answer", "quotes"], "properties": {
+    "answer": {"type": "string"},
+    "quotes": {"type": "array", "items": {"type": "string"}}}}
+
+
+def tool_lines(specs: dict[str, ToolSpec]) -> str:
+    lines = []
+    for spec in specs.values():
+        args = []
+        for name, info in spec.params.items():
+            note = "required" if info.get("required") else "optional"
+            if info.get("choices"):
+                note += f", one of: {', '.join(info['choices'])}"
+            args.append(f"{name} ({note})")
+        lines.append(f"- {spec.name}: {spec.summary} Arguments: {'; '.join(args) or 'none'}.")
+    return "\n".join(lines)
+
+
+def reply(status: str, problems: list[str], result: str = "") -> str:
+    """Python's one message shape back to the micro agent."""
+    capped = result[:RESULT_CHARS] + ("…" if len(result) > RESULT_CHARS else "")
+    return json.dumps({"status": status, "problems": problems, "result": capped}, ensure_ascii=False)
+
+
+def run_micro_tool(task: str, specs: dict[str, ToolSpec], ask: Ask, call_tool: CallTool,
+                   policy: dict[str, Any] | None = None, system: str = SYSTEM) -> BridgeRun:
+    """``system``: the micro agent's own prompt (the micro_agents component passes a definition's)."""
+    policy = {**POLICY, **(policy or {})}
+    attempts = max(1, int(policy["attempts"]))
+    run = BridgeRun(Verdict())
+    messages = [{"role": "system", "content": system or SYSTEM},
+                {"role": "user", "content": f"Task: {task}\n\nTools:\n{tool_lines(specs)}\n\n"
+                                            'Reply with {"tool": "<name>", "args": {...}} to run one tool.'}]
+
+    def note(step: str, attempt: int, **data: Any) -> None:
+        run.trace.append({"step": step, "attempt": attempt, **data})
+
+    shown = 0  # messages already shown in the trace: each ask shows only what is new since the last reply
+
+    def ask_json(step: str, attempt: int, schema: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal shown
+        sent = [dict(message) for message in messages[shown:]]
+        try:
+            data = ask(messages, schema)
+        except ValueError as exc:
+            note(step, attempt, sent=sent, error=f"not valid JSON: {exc}")
+            shown = len(messages)
+            return None
+        messages.append({"role": "assistant", "content": json.dumps(data, ensure_ascii=False)})
+        shown = len(messages)
+        note(step, attempt, sent=sent, reply=data)
+        return data
+
+    def send_back(problems: list[str], result: str = "", then: str = "") -> None:
+        messages.append({"role": "user", "content": reply("fail", problems, result) + (f"\n\n{then}" if then else "")})
+
+    def give_up(problems: list[str], attempt: int) -> BridgeRun:
+        run.verdict = Verdict(policy["on_exhausted"], problems, attempt)
+        return run
+
+    # 1-4: the tool call, its input and its output.
+    problems: list[str] = []
+    output = ""
+    for attempt in range(1, attempts + 1):
+        data = ask_json("ask_call", attempt, call_schema(specs))
+        if data is None:
+            problems = ["Your reply was not valid JSON."]
+            send_back(problems, then='Reply with {"tool": "<name>", "args": {...}}.')
+            continue
+        tool, args = str(data.get("tool") or ""), data.get("args")
+        verdict = checks.check_input(specs.get(tool), args, tool)
+        note("check_input", attempt, status=verdict.status, problems=verdict.problems)
+        if not verdict.ok:
+            problems = verdict.problems
+            send_back(problems, then="Fix the tool call.")
+            continue
+        try:
+            output = str(call_tool(tool, args))
+            run.call = ToolCall(tool, args, output)
+            note("call_tool", attempt, tool=tool, args=args, output=output[:RESULT_CHARS])
+        except Exception as exc:
+            run.call = ToolCall(tool, args, error=str(exc))
+            note("call_tool", attempt, tool=tool, args=args, error=str(exc))
+            problems = [f"{tool} failed: {exc}"]
+            send_back(problems, then="Try the call again, with other arguments if they caused it.")
+            continue
+        verdict = checks.check_output(specs[tool], output)
+        note("check_output", attempt, status=verdict.status, problems=verdict.problems)
+        if not verdict.ok:
+            problems = verdict.problems
+            send_back(problems, output, then="Try the call again with other arguments, such as a broader query.")
+            continue
+        break
+    else:
+        return give_up(problems, attempts)
+
+    # 5-6: the answer and its quotes against the real output.
+    messages.append({"role": "user", "content": reply(PASS, [], output) + "\n\nAnswer the task from this result only. "
+                     'Reply with {"answer": "...", "quotes": ["exact words from the result your answer rests on"]}.'})
+    for attempt in range(1, attempts + 1):
+        data = ask_json("ask_answer", attempt, ANSWER_SCHEMA)
+        if data is None:
+            problems = ["Your reply was not valid JSON."]
+            send_back(problems, then='Reply with {"answer": "...", "quotes": [...]}.')
+            continue
+        run.answer = str(data.get("answer") or "")
+        run.quotes = [str(q) for q in data.get("quotes") or []] if isinstance(data.get("quotes"), list) else []
+        verdict = checks.check_claims(run.answer, run.quotes, output)
+        note("check_claims", attempt, status=verdict.status, problems=verdict.problems)
+        if not verdict.ok:
+            problems = verdict.problems
+            send_back(problems, then="Answer again, quoting only exact words from the result.")
+            continue
+        run.verdict = Verdict(PASS, [], attempt)
+        return run
+    return give_up(problems, attempts)
+
+
+def run_step(step: Any, step_input: StepInput, policy: dict[str, Any] | None = None) -> StepOutput:
+    """A Python pipeline step under the policy: an exception is retried; after the last attempt the
+    step reports an error instead of raising. A failed result (ok False) is not retried: that is the
+    work failing, and the squad's own loop sends it back."""
+    policy = {**POLICY, **(policy or {})}
+    attempts = max(1, int(policy["attempts"]))
+    last: Exception | None = None
+    for _ in range(attempts):
+        try:
+            return step.run(step_input)
+        except Exception as exc:
+            last = exc
+    return StepOutput(False, f"The {step.NAME} step stopped with an error after {attempts} attempt"
+                             f"{'s' if attempts != 1 else ''}: {last}", error=policy["on_exhausted"] == ERROR)
+
+```
+
+## `novous_steps/checks.py`
+```python
+"""Deterministic checks of a tool call. Each returns a Verdict: pass, or fail with exact problems.
+
+- check_input:  the arguments match what the tool's signature and docstring allow;
+- check_output: the output matches the return shape the docstring documents;
+- check_claims: what a model says it found is really in the tool's output.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from typing import Any, Iterable
+
+from .contract import FAIL, PASS, ToolSpec, Verdict
+
+URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+# Numbers worth checking: three digits or more (years, figures). A count such as "3 papers" is
+# derived by the model, so it is not in the output text and is not checked here.
+NUMBER_RE = re.compile(r"(?<![\w.])\d{3,}(?:[.,]\d+)*(?![\w])")
+SHOW = 120
+
+
+def _verdict(problems: list[str]) -> Verdict:
+    return Verdict(PASS if not problems else FAIL, problems)
+
+
+def _short(value: Any) -> str:
+    text = " ".join(str(value).split())
+    return text[:SHOW] + ("…" if len(text) > SHOW else "")
+
+
+def normalise(text: Any) -> str:
+    """For comparing: accents and case dropped, curly quotes straightened, white space collapsed."""
+    value = unicodedata.normalize("NFKD", str(text or ""))
+    value = "".join(ch for ch in value if not unicodedata.combining(ch)).lower()
+    value = value.translate(str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-"}))
+    return " ".join(value.split())
+
+
+def plain_url(url: str) -> str:
+    return re.sub(r"^https?://(www\.)?", "", url.strip().rstrip(".,;:").lower()).rstrip("/")
+
+
+# --- Input --------------------------------------------------------------------------------------
+
+def check_input(spec: ToolSpec | None, args: Any, tool: str = "") -> Verdict:
+    if spec is None:
+        return _verdict([f"There is no tool named '{tool}'. Use one of the listed tools."])
+    if not isinstance(args, dict):
+        return _verdict([f"The arguments for {spec.name} must be an object with named values, not {_short(args)}."])
+    problems = []
+    for name, info in spec.params.items():
+        value = args.get(name)
+        if info.get("required") and (value is None or str(value).strip() == ""):
+            problems.append(f"{spec.name} needs the argument '{name}'.")
+        choices = info.get("choices") or []
+        if value not in (None, "") and choices and str(value).strip().lower() not in choices:
+            problems.append(f"'{name}' was '{_short(value)}'; {spec.name} accepts only: {', '.join(choices)}.")
+    for name in args:
+        if name not in spec.params:
+            problems.append(f"{spec.name} has no argument '{name}'; its arguments are: {', '.join(spec.params) or 'none'}.")
+    return _verdict(problems)
+
+
+# --- Output -------------------------------------------------------------------------------------
+
+def check_output(spec: ToolSpec, output: str) -> Verdict:
+    """Against the docstring's "Returns JSON" shape; with no documented shape only an empty output fails."""
+    text = str(output or "")
+    if not text.strip():
+        return _verdict([f"{spec.name} returned nothing."])
+    if spec.returns is None:
+        return _verdict([])
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return _verdict([f"{spec.name} should return JSON but returned: {_short(text)}"])
+    if not isinstance(data, dict):
+        return _verdict([f"{spec.name} should return a JSON object but returned: {_short(text)}"])
+    if data.get("error"):
+        return _verdict([f"{spec.name} returned an error: {_short(data['error'])}"])
+    problems = [f"{spec.name}'s output has no '{key}', which its docstring promises."
+                for key, field in spec.returns.items() if not field.optional and key not in data]
+    lists = [(key, field) for key, field in spec.returns.items() if field.is_list]
+    if lists:
+        # The first documented list is the tool's main result (results, pages, ...).
+        key, field = lists[0]
+        items = data.get(key)
+        if isinstance(items, list) and not items:
+            problems.append(f"{spec.name} returned no results ('{key}' is empty).")
+        elif isinstance(items, list) and field.items:
+            for index, item in enumerate(items[:10]):
+                missing = [name for name, sub in field.items.items()
+                           if not sub.optional and not (isinstance(item, dict) and name in item)]
+                if missing:
+                    problems.append(f"{spec.name}'s {key}[{index}] has no {', '.join(missing)}.")
+    return _verdict(problems)
+
+
+# --- Claims -------------------------------------------------------------------------------------
+
+def _strings(value: Any) -> Iterable[str]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif value is not None:
+        yield str(value)
+
+
+def evidence_text(output: str) -> str:
+    """A tool output as plain text: JSON values joined (escapes decoded), or the text itself."""
+    try:
+        return "\n".join(_strings(json.loads(output)))
+    except (json.JSONDecodeError, TypeError):
+        return str(output or "")
+
+
+def check_claims(answer: str, quotes: list[str], output: str) -> Verdict:
+    """Every quote, and every URL and number in the answer and quotes, is in the tool's output."""
+    evidence = evidence_text(output)
+    plain = normalise(evidence)
+    problems = []
+    quotes = [str(q) for q in quotes or [] if str(q).strip()]
+    if str(answer or "").strip() and not quotes:
+        problems.append("Give at least one quote: the exact words from the tool result your answer rests on.")
+    for quote in quotes:
+        # Models often wrap a quote in quotation marks or shorten it with "…": the marks are not
+        # part of the quote, and each piece around an ellipsis must be in the result.
+        pieces = [normalise(piece) for piece in re.split(r"\s*(?:…|\.\.\.)\s*", quote.strip().strip("\"“”'‘’").strip())]
+        if not all(piece in plain for piece in pieces if piece):
+            problems.append(f"The quote \"{_short(quote)}\" is not in the tool result; quote its exact words.")
+    problems.extend(new_facts(f"{answer}\n" + "\n".join(quotes), evidence, "the tool result"))
+    return _verdict(problems)
+
+
+def new_facts(text: str, sources: str, where: str = "the sources") -> list[str]:
+    """Links and numbers (three digits or more) in ``text`` that ``sources`` does not contain."""
+    plain = normalise(sources)
+    urls = {plain_url(url) for url in URL_RE.findall(sources)}
+    problems = []
+    for url in dict.fromkeys(URL_RE.findall(text)):
+        if plain_url(url) not in urls and plain_url(url) not in plain:
+            problems.append(f"The link {url} is not in {where}.")
+    for number in dict.fromkeys(NUMBER_RE.findall(URL_RE.sub(" ", text))):
+        if number not in sources and number.replace(",", "") not in sources:
+            problems.append(f"The number {number} is not in {where}.")
+    return problems
+
+
+# --- Test conditions: what a run should have done -------------------------------------------------
+
+def check_expectations(expect: dict[str, Any], status: str, tool: str, args: dict[str, Any] | None,
+                       answer: str) -> Verdict:
+    """Compare one micro agent run with a test condition. Every key is optional:
+
+        tool             the tool it should call
+        args             {name: text}: each argument should contain that text (case and accents ignored)
+        answer_contains  [text, ...]: each should be in the answer
+        status           the verdict the run should end with (pass, fail or error)
+    """
+    expect = expect or {}
+    problems = []
+    if expect.get("tool") and expect["tool"] != tool:
+        problems.append(f"Expected the tool {expect['tool']}, but it called {tool or 'no tool'}.")
+    for name, wanted in (expect.get("args") or {}).items():
+        got = (args or {}).get(name)
+        if got is None:
+            problems.append(f"Expected the argument '{name}' to contain '{wanted}', but it was not given.")
+        elif normalise(wanted) not in normalise(got):
+            problems.append(f"Expected the argument '{name}' to contain '{wanted}', but it was '{_short(got)}'.")
+    for wanted in expect.get("answer_contains") or []:
+        if str(wanted).strip() and normalise(wanted) not in normalise(answer):
+            problems.append(f"Expected the answer to contain '{wanted}', but it was '{_short(answer) or '(none)'}'.")
+    if expect.get("status") and expect["status"] != status:
+        problems.append(f"Expected the run to end with {expect['status']}, but it ended with {status}.")
+    return _verdict(problems)
+
+```
+
+## `novous_steps/contract.py`
+```python
+"""The contract between Novous and this component: the data each side gives the other, and the
+error policy.
+
+This module and every module in the package use only the Python standard library and import
+nothing from Novous, so the package can be copied out together with the agents that use it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, NamedTuple
+
+# --- The error policy, in one place -------------------------------------------------------------
+# attempts:      how many tries a micro agent (or a Python step that raised) gets in all.
+# on_exhausted:  the status once every attempt has failed: "error" (stop and report) or "fail"
+#                (let the squad's own loop send the work back).
+# Later, a micro agent or a Python script will carry its own policy in its configuration; until
+# then everything reads this one.
+POLICY: dict[str, Any] = {"attempts": 2, "on_exhausted": "error"}
+
+PASS, FAIL, ERROR = "pass", "fail", "error"
+
+
+# --- Pipeline steps -------------------------------------------------------------------------------
+
+class ToolResult(NamedTuple):
+    """One tool call's raw result, recorded by the host while the squad ran."""
+
+    tool: str      # the tool's name, for example factual_lookup
+    content: str   # exactly what the tool returned (usually JSON text)
+    args: str = ""   # the arguments it was called with, as JSON ("" when not recorded)
+    agent: str = ""  # the agent that called it ("" when not recorded)
+
+
+@dataclass(frozen=True)
+class StepInput:
+    """Everything a step may look at. The host builds it from the squad run."""
+
+    task: str = ""          # the Lead's task text for this step
+    request: str = ""       # the user's request (the run's objective)
+    work_text: str = ""     # the latest agent result the step acts on ("" when there is none)
+    work_label: str = ""    # how messages name that result, for example "T4 (review_writer)"
+    tool_results: tuple[ToolResult, ...] = ()  # every tool result recorded in this run, oldest first
+
+
+@dataclass(frozen=True)
+class StepOutput:
+    """What a step returns to the host."""
+
+    ok: bool                 # False fails the task, so the Lead can send the agent back
+    message: str             # what the Lead (and an agent sent back) reads
+    text: str | None = None  # a new version of the work: later steps act on it and Save to file saves it
+    error: bool = False      # True: the step itself broke (after every attempt), not the work
+
+
+# --- Tools: what a tool's docstring promises ------------------------------------------------------
+
+@dataclass(frozen=True)
+class Field:
+    """One key of a documented JSON shape."""
+
+    optional: bool = False                 # written "key?" in the docstring
+    items: "dict[str, Field] | None" = None  # for "key: [{...}]": the shape of each list item
+    is_list: bool = False                  # "key: [...]"
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """What a tool's signature and docstring promise: built by toolspec.spec_from()."""
+
+    name: str
+    summary: str = ""                                       # the docstring's first line
+    params: dict[str, dict[str, Any]] = field(default_factory=dict)  # name -> {"required": bool, "choices": [..]}
+    returns: dict[str, Field] | None = None                 # from "Returns JSON: {...}"; None when not documented
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    tool: str
+    args: dict[str, Any]
+    output: str = ""
+    error: str = ""          # set when the tool raised
+
+
+@dataclass
+class Verdict:
+    """The result of a check, or of a whole micro agent run."""
+
+    status: str = PASS                                  # pass | fail | error
+    problems: list[str] = field(default_factory=list)
+    attempts: int = 1
+
+    @property
+    def ok(self) -> bool:
+        return self.status == PASS
+
+
+# --- The micro agent bridge -----------------------------------------------------------------------
+
+# ask(messages, json_schema) -> the model's JSON reply, parsed. Raise ValueError for a reply that is
+# not valid JSON. The host chooses the model.
+Ask = Callable[[list[dict[str, str]], dict[str, Any]], dict[str, Any]]
+# call_tool(name, args) -> the tool's output text. Raise for a failed call.
+CallTool = Callable[[str, dict[str, Any]], str]
+
+
+@dataclass
+class BridgeRun:
+    """Everything one micro agent run did, for the host, the builder and tests."""
+
+    verdict: Verdict
+    answer: str = ""
+    quotes: list[str] = field(default_factory=list)
+    call: ToolCall | None = None
+    trace: list[dict[str, Any]] = field(default_factory=list)  # every message, call and check, in order
+
+```
+
+## `novous_steps/interface.py`
+```python
+"""The one module Novous imports from this component.
+
+Pipeline steps:
+    STEPS, get(id), ids_of_kind(kind), run_step(id, StepInput), source_files(id)
+Tool checks and the micro agent bridge:
+    tool_spec(name, doc, params), check_tool_call(spec, args, output, answer, quotes), run_micro_tool(...),
+    check_expectations(expect, status, tool, args, answer)   a run against its test condition
+Data and policy:
+    StepInput, StepOutput, ToolResult, ToolSpec, Verdict, BridgeRun, POLICY
+
+The host gives the component what it needs (a model call, a tool call, a tool's docstring and
+signature, the run's tool results); the component never calls back into Novous.
+"""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Iterable
+
+from . import bridge, checks
+from .contract import POLICY, BridgeRun, StepInput, StepOutput, ToolCall, ToolResult, ToolSpec, Verdict
+from .steps import build_references, check_citations
+from .toolspec import spec_from
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+STEPS: dict[str, ModuleType] = {module.STEP_ID: module for module in (build_references, check_citations)}
+
+__all__ = ["POLICY", "STEPS", "BridgeRun", "StepInput", "StepOutput", "ToolCall", "ToolResult", "ToolSpec", "Verdict",
+           "check_claims", "check_expectations", "citable_sources", "citation_problems", "check_tool_call", "evidence_text", "get", "new_facts", "normalise", "ids_of_kind", "run_micro_tool", "run_step", "source_files", "tool_spec"]
+
+
+# --- Pipeline steps -----------------------------------------------------------------------------
+
+def get(step_id: str) -> ModuleType | None:
+    return STEPS.get(str(step_id or ""))
+
+
+def ids_of_kind(kind: str) -> tuple[str, ...]:
+    return tuple(step_id for step_id, module in STEPS.items() if module.KIND == kind)
+
+
+def run_step(step_id: str, step_input: StepInput, policy: dict[str, Any] | None = None) -> StepOutput:
+    """Run a pipeline step under the error policy (see contract.POLICY)."""
+    step = get(step_id)
+    if step is None:
+        return StepOutput(False, f"There is no Novous step '{step_id}'.", error=True)
+    return bridge.run_step(step, step_input, policy)
+
+
+def _local_imports(path: Path) -> list[Path]:
+    """The package files a module imports with relative imports, in order."""
+    found: list[Path] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not (isinstance(node, ast.ImportFrom) and node.level):
+            continue
+        base = path.parent
+        for _ in range(node.level - 1):
+            base = base.parent
+        names = [node.module] if node.module else [alias.name for alias in node.names]
+        for name in names:
+            target = base.joinpath(*name.split("."))
+            found.append(target.with_suffix(".py") if not target.is_dir() else target / "__init__.py")
+    return list(dict.fromkeys(found))
+
+
+def source_files(step_id: str) -> list[Path]:
+    """The step's module first, then every package module it relies on, each once."""
+    module = get(step_id)
+    if module is None:
+        return []
+    ordered: list[Path] = []
+    pending = [Path(module.__file__).resolve()]
+    while pending:
+        path = pending.pop(0)
+        if path in ordered or not path.is_file() or not path.is_relative_to(PACKAGE_DIR):
+            continue
+        ordered.append(path)
+        pending.extend(_local_imports(path))
+    return ordered
+
+
+# --- Tool checks and the micro agent bridge -----------------------------------------------------
+
+def tool_spec(name: str, doc: str, params: Iterable[tuple[str, bool]]) -> ToolSpec:
+    """What a tool promises, from its docstring and its (parameter, required) pairs."""
+    return spec_from(name, doc, params)
+
+
+def check_tool_call(spec: ToolSpec, args: dict[str, Any], output: str, answer: str = "",
+                    quotes: list[str] | None = None) -> Verdict:
+    """All three checks on one tool call that already ran; the first failing check's problems."""
+    for verdict in (checks.check_input(spec, args, spec.name), checks.check_output(spec, output)):
+        if not verdict.ok:
+            return verdict
+    if answer or quotes:
+        return checks.check_claims(answer, quotes or [], output)
+    return Verdict()
+
+
+run_micro_tool = bridge.run_micro_tool
+check_expectations = checks.check_expectations
+check_claims = checks.check_claims          # quotes, links and numbers against evidence text
+check_input = checks.check_input
+check_output = checks.check_output
+new_facts = checks.new_facts                # links and numbers a text adds that its sources lack
+normalise = checks.normalise                # case, accents, quotes and spacing folded, for comparing
+evidence_text = checks.evidence_text        # a tool output as plain text (JSON values joined)
+
+
+def citation_problems(text: str, tool_results: Iterable[ToolResult]) -> tuple[list[str], int]:
+    """Check citations' rules on a text: (problems, references checked), against the tool results
+    (squad notepad reads left out)."""
+    from .steps import check_citations as step
+
+    evidence = step.evidence_text(StepInput(tool_results=tuple(tool_results)))
+    return step.citation_problems(text, evidence)
+
+
+def citable_sources(tool_results: Iterable[ToolResult]) -> list[dict[str, str]]:
+    """The sources the tools returned (factual_lookup and scrape_urls), each with the exact in-text
+    citation to use and its APA 7 reference, as Build references makes them."""
+    from .steps import citations
+
+    return [{"citation": source.citation, "reference": citations.reference(source), "title": source.title,
+             "url": getattr(source, "url", "")} for source in citations.collect_sources(tuple(tool_results))]
+
+```
+
+## `novous_steps/toolspec.py`
+```python
+"""Read what a tool promises from its signature and docstring.
+
+The host passes the docstring and the parameters (from ``inspect.signature``), so this module never
+imports a tool. Two things are read from the docstring:
+
+- **choices:** a line such as ``source: wikipedia (article intros), wikidata (...), scholar (...)``
+  or ``search picks the sites: factual (...), wikipedia, news, or general (...).`` The single words
+  outside brackets, before the sentence ends, are the values the parameter accepts;
+- **the return shape:** ``Returns JSON: {query, source, results: [{title, url, text, data?}], error?}``.
+  A ``?`` marks an optional key; ``key: [{...}]`` is a list whose items have that shape.
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterable
+
+from .contract import Field, ToolSpec
+
+CHOICE_WORD = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def _without_brackets(text: str) -> str:
+    """Text with every (...) group removed, nested ones too."""
+    out, depth = [], 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def choices_for(param: str, doc: str) -> list[str]:
+    """The values the docstring lists for ``param``; [] when it lists none."""
+    match = re.search(rf"(?m)(?:^|(?<=\.\s))[ \t]*{re.escape(param)}\b[^:\n.]{{0,40}}:", doc)
+    if not match:
+        return []
+    rest = _without_brackets(doc[match.end():])
+    sentence = re.split(r"\.(?:\s|$)", rest, maxsplit=1)[0]
+    words = []
+    for part in re.split(r",", " ".join(sentence.split())):
+        part = re.sub(r"^(?:or|and)\s+", "", part.strip()).strip()
+        if not part:
+            continue
+        if not CHOICE_WORD.match(part):
+            return []  # prose such as "a JSON list", not a list of values
+        words.append(part)
+    return words if len(words) >= 2 else []
+
+
+def _shape_text(doc: str) -> str | None:
+    """The {...} after "Returns JSON:", with balanced braces; None when the docstring has none."""
+    match = re.search(r"Returns JSON:\s*", doc)
+    if not match or match.end() >= len(doc) or doc[match.end()] != "{":
+        return None
+    depth = 0
+    for index in range(match.end(), len(doc)):
+        depth += {"{": 1, "}": -1}.get(doc[index], 0)
+        if depth == 0:
+            return doc[match.end():index + 1]
+    return None
+
+
+def parse_shape(text: str) -> dict[str, Field]:
+    """'{a, b?, c: [{d, e?}]}' -> {'a': Field(), 'b': Field(optional=True), 'c': Field(is_list=True, items=...)}."""
+    pos = 0
+
+    def skip() -> None:
+        nonlocal pos
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+
+    def obj() -> dict[str, Field]:
+        nonlocal pos
+        skip()
+        if pos >= len(text) or text[pos] != "{":
+            raise ValueError("expected {")
+        pos += 1
+        keys: dict[str, Field] = {}
+        while True:
+            skip()
+            if pos < len(text) and text[pos] == "}":
+                pos += 1
+                return keys
+            match = re.compile(r"[A-Za-z_][\w-]*").match(text, pos)
+            if not match:
+                raise ValueError(f"expected a key at {pos}")
+            name, pos = match.group(), match.end()
+            optional = pos < len(text) and text[pos] == "?"
+            pos += optional
+            skip()
+            items, is_list = None, False
+            if pos < len(text) and text[pos] == ":":
+                pos += 1
+                skip()
+                if text.startswith("[", pos):
+                    is_list, pos = True, pos + 1
+                    skip()
+                    if text.startswith("{", pos):
+                        items = obj()
+                    depth = 1  # skip to the list's closing bracket
+                    while pos < len(text) and depth:
+                        depth += {"[": 1, "]": -1}.get(text[pos], 0)
+                        pos += 1
+                elif text.startswith("{", pos):
+                    obj()  # a nested object: its keys are not checked
+                else:
+                    while pos < len(text) and text[pos] not in ",}":
+                        pos += 1
+            keys[name] = Field(optional=optional, items=items, is_list=is_list)
+            skip()
+            if pos < len(text) and text[pos] == ",":
+                pos += 1
+
+    return obj()
+
+
+def spec_from(name: str, doc: str, params: Iterable[tuple[str, bool]]) -> ToolSpec:
+    """A ToolSpec from a tool's docstring and its (parameter name, required) pairs."""
+    doc = str(doc or "")
+    shape_text = _shape_text(doc)
+    try:
+        returns = parse_shape(shape_text) if shape_text else None
+    except ValueError:
+        returns = None
+    return ToolSpec(
+        name=name,
+        summary=doc.strip().splitlines()[0] if doc.strip() else "",
+        params={param: {"required": bool(required), "choices": choices_for(param, doc)} for param, required in params},
+        returns=returns,
+    )
+
+```
+
+## `novous_steps/steps/__init__.py`
+```python
+"""Built-in pipeline steps. Each module follows the step contract (see the package README)."""
+
+```
+
+## `novous_steps/steps/build_references.py`
+```python
+"""Build references: the REFERENCES list is written in code from the tools' data, not by the writer.
+
+The writer cites sources in the text. This step finds those citations and matches each one to a
+source a tool returned in this run (factual_lookup or scrape_urls). It corrects the in-text form
+where it is off: "Blackburn, 2022" for a three-author paper becomes "Blackburn et al., 2022". Then
+it writes the REFERENCES list in APA 7 from the tool data. A model never writes a reference, so
+none can be invented, listed twice or have its authors the wrong way round.
+
+Citations that match no source are left as they are and listed in the message. Check citations,
+the next step, fails them so the Lead can send the writer back.
+
+The agent whose pipeline edge leads here is given ``brief()`` in its task: the sources it may
+cite, each with the exact in-text citation to use.
+"""
+from __future__ import annotations
+
+from . import citations
+from ..contract import StepInput, StepOutput, ToolResult
+
+STEP_ID = "build-references"
+NAME = "Build references"
+KIND = "rewrite"  # its result is a new version of the work, which later steps act on
+ROLE = ("Novous step: rewrites the latest result's REFERENCES list in code (APA 7) from the sources the tools "
+        "returned in this run, and corrects its in-text citations; a short task such as 'Build the references' "
+        "is enough")
+SUMMARY = ("Novous step: writes the REFERENCES list in code from the tools’ data (APA 7) and corrects the "
+           "in-text citations to match it.")
+BRIEF_TITLE = "Sources you can cite (Novous built this list from the tools' results in this run):"
+PROBLEMS_TITLE = "Problems the Build references step found in your last result"
+BRIEF_CHARS = 4500
+
+
+def brief(tool_results: tuple[ToolResult, ...]) -> str:
+    """For the writer: every source it may cite, with the in-text citation to use for each."""
+    sources = citations.collect_sources(tool_results)
+    if not sources:
+        return ""
+    head = (f"Cite a source in the text only with its citation exactly as shown in brackets, for example "
+            f"{sources[0].citation}. Cite only these sources. After your last section write the line REFERENCES "
+            "and nothing after it: Novous writes the list from these sources' data.")
+    about = citations.ABOUT_CHARS
+    while True:
+        lines = [head]
+        for source in sources:
+            line = f"- {source.citation} {citations._sentence(source.title)}"
+            if source.container:
+                line += f" {citations._sentence(source.container)}"
+            if source.about and about:
+                line += f" About: {source.about[:about].rstrip()}" + ("…" if len(source.about) > about else "")
+            lines.append(line)
+        text = "\n".join(lines)
+        if len(text) <= BRIEF_CHARS or about == 0:
+            return text
+        about = max(0, about - 60)
+
+
+def run(step: StepInput) -> StepOutput:
+    if not step.work_text.strip():
+        return StepOutput(False, "There is no result to build the references for yet.")
+    sources = citations.collect_sources(step.tool_results)
+    if not sources:
+        return StepOutput(False, "No sources were recorded in this run (factual_lookup or scrape_urls results), so "
+                                 "the references cannot be built.")
+    body, heading, _ = citations.split_references(step.work_text)
+    new_body, found = citations.scan(body, citations.resolver(sources))
+    used: list[citations.Source] = []
+    for citation in found:
+        if citation.source is not None and citation.source not in used:
+            used.append(citation.source)
+    label = step.work_label or "the latest result"
+    if not used:
+        return StepOutput(False, f"{label} cites none of the sources the tools returned in this run. Cite them in "
+                                 f"the text as the source list shows, for example {sources[0].citation}.")
+    unmatched = list(dict.fromkeys(c.text for c in found if c.source is None))
+    corrected = sum(1 for c in found if c.source is not None and citations.fold(c.text) != citations.fold(
+        c.source.citation if c.form == "parenthetical" else c.source.narrative()))
+    entries = "\n\n".join(citations.reference(source) for source in sorted(used, key=citations.sort_key))
+    text = f"{new_body.rstrip()}\n\n{heading or 'REFERENCES'}\n{entries}"
+    message = (f"Built the REFERENCES list of {label} in code: {len(used)} reference{'s' if len(used) != 1 else ''} "
+               "from this run's tool data")
+    if corrected:
+        message += f"; corrected {corrected} in-text citation{'s' if corrected != 1 else ''} to match the sources"
+    if unmatched:
+        message += (f". {len(unmatched)} in-text citation{'s match' if len(unmatched) != 1 else ' matches'} no source found "
+                    f"in this run, so no reference was written for {'them' if len(unmatched) != 1 else 'it'}: "
+                    + ", ".join(unmatched[:10]))
+    return StepOutput(True, message + ".", text)
+
+```
+
+## `novous_steps/steps/check_citations.py`
+```python
+"""Check citations: a reference list is accepted only when the tools back every entry.
+
+The step fails when:
+- a REFERENCES entry has a DOI or URL that no tool returned in this run (made up), or has neither;
+- an entry is listed twice;
+- an in-text citation has no entry in REFERENCES.
+
+The evidence is the raw text the tools returned. Squad notepad reads are left out, because they
+hold what models wrote. When the check fails, the Lead can send the writer back; the writer is
+shown the list of problems.
+"""
+from __future__ import annotations
+
+import re
+
+from . import citations
+from ..contract import StepInput, StepOutput
+
+STEP_ID = "check-citations"
+NAME = "Check citations"
+KIND = "check"  # it judges the work; later steps look past it to the work itself
+ROLE = ("Novous step: checks that every reference in the latest result carries a DOI or URL a tool returned in "
+        "this run, that none is listed twice and that every in-text citation has a reference; when it fails, send "
+        "the writer back (it is shown the problems), when it passes, move on")
+SUMMARY = ("Novous step: checks every reference’s DOI or URL against what the tools returned in this run, finds "
+           "references listed twice and in-text citations with no reference; on a failure the writer is sent "
+           "back with the problems.")
+PROBLEMS_TITLE = "Problems the citation check found in your last result"
+
+
+def evidence_text(step: StepInput) -> str:
+    """What the tools really returned in this run, without notepad reads (models wrote those)."""
+    return "\n".join(result.content for result in step.tool_results
+                     if "scratchpad" not in result.tool and str(result.content or "").strip())
+
+
+def citation_problems(text: str, evidence: str) -> tuple[list[str], int]:
+    """(problems, references checked)."""
+    body, heading, block = citations.split_references(text)
+    if not heading:
+        return ["There is no REFERENCES section to check."], 0
+    entries = citations.reference_entries(block)
+    plain_evidence = re.sub(r"https?://(www\.)?", "", evidence.lower())
+    problems: list[str] = []
+    seen: dict[str, str] = {}
+    for entry in entries:
+        dois = [doi.rstrip(".,;:").lower() for doi in citations.DOI_RE.findall(entry)]
+        urls = [citations.plain_url(url) for url in citations.URL_RE.findall(entry) if "doi.org/" not in url.lower()]
+        label = entry[:110] + ("…" if len(entry) > 110 else "")
+        identity = (dois or urls or [citations.fold(entry)])[0]
+        if identity in seen:
+            problems.append(f"- {label}: is listed twice; keep one entry.")
+            continue
+        seen[identity] = entry
+        if not dois and not urls:
+            problems.append(f"- {label}: has no DOI or URL, so it cannot be checked; remove it or use a listed source.")
+            continue
+        unknown = [d for d in dois if d not in plain_evidence] + [u for u in urls if u not in plain_evidence]
+        if unknown:
+            problems.append(f"- {label}: {', '.join(unknown)} was not returned by any tool in this run; "
+                            "this reference is not one the earlier steps found.")
+    _, found = citations.scan(body)
+    for citation in dict.fromkeys(c.text for c in found if not any(citations.entry_matches(c, e) for e in entries)):
+        problems.append(f"- The in-text citation {citation} has no entry in REFERENCES; cite only sources the earlier "
+                        "steps found, exactly as listed.")
+    return problems, len(entries)
+
+
+def run(step: StepInput) -> StepOutput:
+    if not step.work_text.strip():
+        return StepOutput(False, "There is no result to check yet.")
+    evidence = evidence_text(step)
+    if not evidence.strip():
+        return StepOutput(False, "No tool results were recorded in this run, so the references cannot be checked.")
+    label = step.work_label or "the latest result"
+    problems, checked = citation_problems(step.work_text, evidence)
+    if problems:
+        return StepOutput(False, f"The citation check found {len(problems)} problem{'s' if len(problems) != 1 else ''} "
+                                 f"in {label} ({checked} reference{'s' if checked != 1 else ''} checked):\n"
+                                 + "\n".join(problems))
+    return StepOutput(True, f"Citation check passed: all {checked} references in {label} carry a DOI or URL that a "
+                            "tool returned in this run, none is listed twice, and every in-text citation has a "
+                            "reference.")
+
+```
+
+## `novous_steps/steps/citations.py`
+```python
+"""APA 7 references built in code from the tools' own data, and in-text citation parsing.
+
+Shared by the Build references and Check citations steps. Sources come only from tool results
+(factual_lookup and scrape_urls), never from a model's reply, so a reference built here cannot be
+invented. Standard library only.
+"""
+from __future__ import annotations
+
+import html
+import json
+import re
+import unicodedata
+from dataclasses import dataclass, field, fields
+from typing import Callable, Iterable
+from urllib.parse import urlparse
+
+from ..contract import ToolResult
+
+# Tools whose results are sources a review can cite: database lookups and pages that were read.
+# Search results (titles and URLs only) are not: nobody read those pages.
+SOURCE_TOOLS = ("factual_lookup", "scrape_urls")
+
+# Readable site names for the factual sites the web tools prefer (longest matching host suffix wins).
+SITE_NAMES = {
+    "wikipedia.org": "Wikipedia",
+    "britannica.com": "Encyclopaedia Britannica",
+    "encyclopedia.com": "Encyclopedia.com",
+    "infoplease.com": "Infoplease",
+    "scholarpedia.org": "Scholarpedia",
+    "apnews.com": "AP News",
+    "reuters.com": "Reuters",
+    "npr.org": "NPR",
+    "pbs.org": "PBS",
+    "bbc.com": "BBC",
+    "bbc.co.uk": "BBC",
+    "data.gov": "Data.gov",
+    "worldbank.org": "World Bank",
+    "cia.gov": "Central Intelligence Agency",
+    "census.gov": "U.S. Census Bureau",
+    "pubmed.ncbi.nlm.nih.gov": "PubMed",
+    "nih.gov": "National Institutes of Health",
+    "usgs.gov": "U.S. Geological Survey",
+    "arxiv.org": "arXiv",
+    "openalex.org": "OpenAlex",
+    "nasa.gov": "NASA",
+    "nature.com": "Nature",
+}
+# Lower-case words that belong to a surname: "Ludwig van Beethoven" -> "van Beethoven".
+PARTICLES = frozenset(("van", "von", "de", "der", "den", "del", "della", "di", "da", "du", "la", "le",
+                       "dos", "das", "ten", "ter", "bin", "al", "el"))
+SUFFIXES = {"jr": "Jr.", "sr": "Sr.", "ii": "II", "iii": "III", "iv": "IV"}
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December")
+ABOUT_CHARS = 220
+
+DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>()\[\]]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
+# The heading that starts the reference list, alone on its line (Markdown marks allowed).
+HEADING_RE = re.compile(r"(?im)^[ \t#*]*(references|reference list|works cited|bibliography)[ \t*:]*$")
+YEAR = r"(?:\d{4}[a-z]?|n\.\s?d\.(?:-[a-z])?)"
+# Capital letters a name may start with: Latin (with accents: Åkerstedt, Ørsted, Łukasz), Greek and
+# Cyrillic, plus the replacement character some databases leave in names.
+UPPER = re.escape("".join(ch for ch in map(chr, range(0x0530)) if ch.isupper())) + "�"
+PAREN_GROUP_RE = re.compile(r"\(([^()]{2,400})\)")
+PART_RE = re.compile(rf"^(?P<lead>\s*(?:(?:e\.g\.|i\.e\.|see also|see|cf\.|as cited in)\s*,?\s*)?)"
+                     rf"(?P<name>[{UPPER}\"“'‘].*?),?\s+(?P<year>{YEAR})(?P<rest>\s*,.*)?\s*$", re.DOTALL)
+NAME_WORD = rf"[{UPPER}][\w'’\-�]+"
+NARRATIVE_RE = re.compile(rf"(?<![\w�])(?P<name>{NAME_WORD}(?:\s+et\s+al\.|\s+(?:and|&)\s+{NAME_WORD})?"
+                          rf"|[\"“][^\"”\n]{{1,150}}[\"”])\s+\((?P<year>{YEAR})\)")
+
+
+# --- Text helpers --------------------------------------------------------------------------------
+
+def clean(text: object) -> str:
+    """Tags and entities removed, white space collapsed (titles from APIs carry <i>, &amp; ...)."""
+    value = html.unescape(re.sub(r"<[^>]+>", " ", str(text or "")))
+    return " ".join(value.split())
+
+
+def fold(text: object) -> str:
+    """For comparing: accents and case dropped, curly quotes straightened, "and" read as "&"."""
+    value = unicodedata.normalize("NFKD", str(text or ""))
+    value = "".join(ch for ch in value if not unicodedata.combining(ch)).lower()
+    value = value.translate(str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-"}))
+    value = re.sub(r"\s+and\s+", " & ", " ".join(value.split()))
+    return value.strip()
+
+
+def _year(value: object) -> str:
+    match = re.search(r"\b(\d{4})\b", str(value or ""))
+    return match.group(1) if match else ""
+
+
+def year_base(year: str) -> str:
+    """'2020a' -> '2020', 'n.d.-b' -> 'n.d.'."""
+    value = fold(year).replace(" ", "")
+    return "n.d." if value.startswith("n.d.") else value[:4]
+
+
+def _excerpt(text: object, limit: int = ABOUT_CHARS) -> str:
+    value = clean(text)
+    if len(value) <= limit:
+        return value
+    cut = value[:limit]
+    return (cut[: cut.rfind(" ")] if cut.rfind(" ") > limit * 0.6 else cut).rstrip(" ,;:") + "…"
+
+
+def host_of(url: str) -> str:
+    host = urlparse(url).netloc.lower().split("@")[-1].split(":")[0]
+    return re.sub(r"^(www\.|m\.)", "", host)
+
+
+def site_name(url_or_host: str) -> str:
+    host = host_of(url_or_host) if "://" in url_or_host else url_or_host.lower()
+    for suffix in sorted(SITE_NAMES, key=len, reverse=True):
+        if host == suffix or host.endswith("." + suffix):
+            return SITE_NAMES[suffix]
+    return host
+
+
+def plain_url(url: str) -> str:
+    """A URL for comparing: no scheme, www, mobile prefix, fragment or trailing slash; lower case."""
+    value = re.sub(r"^https?://(www\.)?", "", url.strip().lower()).split("#")[0]
+    value = re.sub(r"^([a-z]{2,3})\.m\.wikipedia\.org", r"\1.wikipedia.org", value)
+    return value.rstrip(".,;:/")
+
+
+def _sentence(text: str) -> str:
+    text = text.strip()
+    return text if not text or text[-1] in ".?!" else text + "."
+
+
+# --- Names ---------------------------------------------------------------------------------------
+
+def _initials(tokens: list[str]) -> str:
+    out = []
+    for token in tokens:
+        token = token.strip(".,()")
+        if not token:
+            continue
+        if re.fullmatch(r"[A-Z]{2,3}", token):  # initials written together: "KJ"
+            out.extend(f"{letter}." for letter in token)
+            continue
+        parts = [part for part in token.split("-") if any(ch.isalpha() for ch in part)]
+        out.append("-".join(f"{next(ch for ch in part if ch.isalpha()).upper()}." for part in parts))
+    return " ".join(part for part in out if part)
+
+
+def split_name(name: str) -> tuple[str, str, str]:
+    """(surname, initials, suffix): "Kirsty J. Blackburn" -> ("Blackburn", "K. J.", "")."""
+    name = clean(name)
+    if "," in name:  # already "Surname, Given"
+        surname, _, given = name.partition(",")
+        tokens = given.split()
+        suffix = SUFFIXES.get(tokens[-1].rstrip(".").lower(), "") if tokens else ""
+        return surname.strip(), _initials(tokens[:-1] if suffix else tokens), suffix
+    tokens = name.split()
+    suffix = ""
+    if len(tokens) > 1 and tokens[-1].rstrip(".,").lower() in SUFFIXES:
+        suffix = SUFFIXES[tokens.pop().rstrip(".,").lower()]
+    if not tokens:
+        return name, "", ""
+    # A family name written in capitals marks itself, wherever it stands: "ZHENG Wei-Ran", "LI Shuang-Yan",
+    # "Kirsty J. BLACKBURN". Two or three capitals before a plain surname are initials ("KJ Blackburn").
+    caps = [i for i, token in enumerate(tokens) if len(token.strip(".,")) >= 2 and token.strip(".,").isalpha()
+            and token.strip(".,").isupper()]
+    if len(caps) == 1 and len(tokens) > 1:
+        index, family = caps[0], tokens[caps[0]].strip(".,")
+        if len(family) >= 4 or (index == 0 and "-" in tokens[-1]):
+            return family.title(), _initials(tokens[:index] + tokens[index + 1:]), suffix
+    surname = [tokens.pop()]
+    while len(tokens) > 1 and tokens[-1].lower() in PARTICLES:  # keep at least one given name
+        surname.insert(0, tokens.pop())
+    return " ".join(surname), _initials(tokens), suffix
+
+
+def apa_name(name: str) -> str:
+    surname, initials, suffix = split_name(name)
+    return ", ".join(part for part in (surname, initials, suffix) if part)
+
+
+def _split_authors(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [clean(item) for item in value if clean(item)]
+    text = clean(value)
+    separator = ";" if ";" in text else ","
+    return [part.strip() for part in text.split(separator) if part.strip()] if text else []
+
+
+# --- Sources -------------------------------------------------------------------------------------
+
+@dataclass
+class Source:
+    """One citable source, filled only from a tool's data."""
+
+    kind: str                 # article, preprint, wikipedia, encyclopedia, dataset, book, news, web
+    title: str
+    url: str                  # the DOI link when there is one, else the page's URL
+    authors: list[str] = field(default_factory=list)  # display names in order: "Kirsty J. Blackburn"
+    author_count: int = 0     # how many authors the work has (the list may be shortened)
+    organization: str = ""    # a group author, used when there are no people
+    year: str = ""
+    date: str = ""            # "2023, November 5" (news)
+    container: str = ""       # journal, site or encyclopedia
+    volume: str = ""
+    issue: str = ""
+    pages: str = ""
+    about: str = ""           # a short excerpt of the abstract or page text
+    cite_name: str = ""       # set by assign_keys: "Blackburn et al."
+    cite_year: str = ""       # set by assign_keys: "2022", "2022a" or "n.d."
+
+    @property
+    def citation(self) -> str:
+        """The parenthetical in-text citation: (Blackburn et al., 2022)."""
+        return f"({self.cite_name}, {self.cite_year})"
+
+    def narrative(self) -> str:
+        """The narrative in-text citation: Blackburn and Green (2021)."""
+        return f"{self.cite_name.replace(' & ', ' and ')} ({self.cite_year})"
+
+
+def _from_lookup(kind: str, item: dict) -> Source | None:
+    title, url = clean(item.get("title")), str(item.get("url") or "").strip()
+    if not title or not url.lower().startswith("http"):
+        return None
+    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+    about = _excerpt(item.get("text"))
+    if kind == "scholar":
+        authors = _split_authors(data.get("authors"))
+        doi = str(data.get("doi") or "").strip()
+        return Source("article", title, doi if doi.lower().startswith("http") else url, authors,
+                      int(data.get("author_count") or 0) or len(authors), year=_year(data.get("year")),
+                      container=clean(data.get("journal")), volume=clean(data.get("volume")),
+                      issue=clean(data.get("issue")), pages=clean(data.get("pages")), about=about)
+    if kind == "arxiv":
+        authors = _split_authors(data.get("authors"))
+        return Source("preprint", title, url, authors, len(authors), year=_year(data.get("published")),
+                      container="arXiv", about=about)
+    if kind == "pubmed":
+        return Source("article", title, url, year=_year(data.get("year")), container=clean(data.get("journal")),
+                      about=about)
+    if kind == "wikipedia":
+        return Source("wikipedia", title, url, container="Wikipedia", about=about)
+    if kind == "wikidata":
+        return Source("encyclopedia", title, url, container="Wikidata", about=about)
+    if kind == "worldbank":
+        return Source("dataset", title, url, organization="World Bank", about=about)
+    if kind == "books":
+        authors = _split_authors(data.get("authors"))
+        return Source("book", title, url, authors, len(authors), year=_year(data.get("first_published")),
+                      container="Open Library", about=about)
+    if kind == "news":
+        stamp = re.sub(r"\D", "", str(data.get("date") or ""))[:8]
+        date = ""
+        if len(stamp) == 8 and 1 <= int(stamp[4:6]) <= 12:
+            date = f"{stamp[:4]}, {MONTHS[int(stamp[4:6]) - 1]} {int(stamp[6:8])}"
+        return Source("news", title, url, year=stamp[:4] if len(stamp) >= 4 else "", date=date,
+                      container=site_name(str(data.get("site") or url)), about=about)
+    return Source("web", title, url, container=site_name(url), about=about)
+
+
+def _person_names(value: object) -> list[str]:
+    """Author names from page metadata, only when they look like people's names (2-4 words each)."""
+    names = [part.strip() for part in re.split(r";|\s+and\s+|\s*&\s*", clean(value)) if part.strip()]
+    if not names or len(names) > 3:
+        return []
+    for name in names:
+        words = name.split()
+        if not 2 <= len(words) <= 4 or not all(re.fullmatch(r"[A-Z][\w.'’\-]*", word) for word in words):
+            return []
+    return names
+
+
+def _drop_site_suffix(title: str, url: str, site: str) -> str:
+    """"Insomnia | Encyclopedia.com" -> "Insomnia" (the site's own name is not part of the title)."""
+    labels = host_of(url).split(".")
+    marks = {re.sub(r"\W", "", fold(site))}
+    if len(labels) >= 2 and len(labels[-2]) > 2:  # the site's own label: encyclopedia, wikipedia ...
+        marks.add(labels[-2])
+    marks.discard("")
+    while True:
+        separators = list(re.finditer(r"\s+[|–—-]\s+|\s+::\s+", title))
+        if not separators:
+            return title
+        last = separators[-1]
+        tail = re.sub(r"\W", "", fold(title[last.end():]))
+        if not tail or not any(mark in tail for mark in marks):
+            return title
+        title = title[: last.start()].rstrip()
+
+
+def _from_page(page: dict) -> Source | None:
+    url = str(page.get("url") or "").strip()
+    if not url.lower().startswith("http"):
+        return None
+    known = site_name(url)  # a site the web tools know by name wins over the page's own metadata
+    site = known if known != host_of(url) else (clean(page.get("site")) or known)
+    title = _drop_site_suffix(clean(page.get("title")), url, site) or site
+    about = _excerpt(page.get("text"))
+    if site == "Wikipedia":
+        return Source("wikipedia", title, url, container="Wikipedia", about=about)
+    authors = _person_names(page.get("author"))
+    return Source("web", title, url, authors, len(authors), year=_year(page.get("date")), container=site, about=about)
+
+
+def _identity(source: Source) -> str:
+    doi = DOI_RE.search(source.url)
+    return f"doi:{doi.group(0).lower().rstrip('.,;')}" if doi else plain_url(source.url)
+
+
+def _title_identity(source: Source) -> str | None:
+    """Papers listed twice by a database (same title and year) and the same Wikipedia article
+    reached two ways are one source."""
+    if source.kind in ("article", "preprint"):
+        return f"title:{fold(source.title)}|{source.year}"
+    if source.kind == "wikipedia":
+        return f"wiki:{fold(source.title)}"
+    return None
+
+
+def _merge(into: Source, other: Source) -> None:
+    for item in fields(Source):
+        if not getattr(into, item.name) and getattr(other, item.name):
+            setattr(into, item.name, getattr(other, item.name))
+
+
+SHORT_TITLE_STOP = frozenset(("a", "an", "the", "of", "on", "in", "and", "for", "to", "with", "at", "by", "from"))
+
+
+def _short_title(title: str) -> str:
+    """APA's "first few words of the title" for an in-text citation without an author."""
+    words = title.split()
+    if len(words) > 5:
+        words = words[:4]
+        while len(words) > 1 and words[-1].lower().strip(":;,.") in SHORT_TITLE_STOP:
+            words.pop()
+    return " ".join(words).rstrip(" :;,.-–—")
+
+
+def _base_cite_name(source: Source) -> str:
+    surnames = [split_name(author)[0] for author in source.authors if author.strip()]
+    count = max(source.author_count, len(surnames))
+    if surnames:
+        if count == 1:
+            return surnames[0]
+        if count == 2 and len(surnames) >= 2:
+            return f"{surnames[0]} & {surnames[1]}"
+        return f"{surnames[0]} et al."
+    if source.organization:
+        return source.organization
+    return f'"{_short_title(source.title)}"'
+
+
+def assign_keys(sources: list[Source]) -> None:
+    """Give each source its in-text citation; two with the same name and year get 2020a, 2020b."""
+    groups: dict[tuple[str, str], list[Source]] = {}
+    for source in sources:
+        source.cite_name, source.cite_year = _base_cite_name(source), source.year or "n.d."
+        groups.setdefault((fold(source.cite_name), source.cite_year), []).append(source)
+    for (_, year), group in groups.items():
+        if len(group) < 2:
+            continue
+        for letter, source in zip("abcdefghijklmnopqrstuvwxyz", sorted(group, key=lambda s: fold(s.title))):
+            source.cite_year = f"n.d.-{letter}" if year == "n.d." else f"{year}{letter}"
+
+
+def apa_authors(source: Source) -> str:
+    names = [apa_name(author) for author in source.authors if author.strip()]
+    if not names:
+        return source.organization
+    if source.author_count > 20 and len(names) >= 20:  # APA 7: the first 19, an ellipsis, the last
+        return ", ".join(names[:19]) + ", . . . " + names[-1]
+    names = names[:20]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + ", & " + names[-1]
+
+
+def reference(source: Source) -> str:
+    """The APA 7 reference entry, from the source's data only."""
+    year = source.cite_year or source.year or "n.d."
+    when = f"({year}{source.date[4:]})" if source.date and year[:4] == source.date[:4] else f"({year})"
+    title = _sentence(source.title + (" [Data set]" if source.kind == "dataset" else ""))
+    if source.kind == "article" and source.container:
+        tail = source.container
+        if source.volume:
+            tail += f", {source.volume}" + (f"({source.issue})" if source.issue else "")
+        if source.pages:
+            tail += f", {source.pages}"
+        tail = _sentence(tail)
+    elif source.kind in ("wikipedia", "encyclopedia"):
+        tail = f"In {source.container}."
+    elif source.kind == "dataset" or not source.container:
+        tail = ""
+    else:
+        tail = _sentence(source.container)
+    authors = apa_authors(source)
+    head = f"{_sentence(authors)} {when}. {title}" if authors else f"{title} {when}."
+    return " ".join(part for part in (head, tail, source.url) if part)
+
+
+def sort_key(source: Source) -> tuple[str, str]:
+    lead = fold(apa_authors(source) or source.title).lstrip("\"' ")
+    return re.sub(r"^(a|an|the)\s+", "", lead), source.cite_year
+
+
+def collect_sources(results: Iterable[ToolResult]) -> list[Source]:
+    """Every citable source the tools returned in this run, merged, keyed and in reference order."""
+    found: list[Source] = []
+    for result in results:
+        tool, content = result[0], result[1]  # a ToolResult or a plain (tool, content) pair
+        if tool not in SOURCE_TOOLS:
+            continue
+        try:
+            data = json.loads(content)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if tool == "factual_lookup":
+            kind = str(data.get("source") or "wikipedia").lower()
+            items = [_from_lookup(kind, item) for item in data.get("results") or [] if isinstance(item, dict)]
+        else:
+            items = [_from_page(page) for page in data.get("pages") or [] if isinstance(page, dict)]
+        found.extend(item for item in items if item is not None)
+    unique: list[Source] = []
+    seen: dict[str, Source] = {}
+    for source in found:
+        keys = [_identity(source), _title_identity(source)]
+        known = next((seen[key] for key in keys if key and key in seen), None)
+        if known is not None:
+            _merge(known, source)
+            continue
+        unique.append(source)
+        seen.update({key: source for key in keys if key})
+    assign_keys(unique)
+    return sorted(unique, key=sort_key)
+
+
+# --- The reference list and in-text citations ----------------------------------------------------
+
+def split_references(text: str) -> tuple[str, str, str]:
+    """(body, heading, list) split at the last reference-list heading; heading is '' when there is none."""
+    matches = list(HEADING_RE.finditer(text or ""))
+    if not matches:
+        return text or "", "", ""
+    last = matches[-1]
+    heading = re.sub(r"[#*:]", "", last.group(0)).strip()
+    return text[: last.start()], heading, text[last.end():]
+
+
+def reference_entries(block: str) -> list[str]:
+    """One entry per paragraph when the list has blank lines between entries, else one per line."""
+    body = (block or "").strip()
+    parts = re.split(r"\n\s*\n", body) if re.search(r"\n\s*\n", body) else body.splitlines()
+    return [" ".join(part.split()) for part in parts if part.strip()]
+
+
+@dataclass
+class Citation:
+    """One in-text citation found in the body."""
+
+    name: str
+    year: str
+    form: str                  # "parenthetical" or "narrative"
+    source: Source | None = None
+
+    @property
+    def text(self) -> str:
+        return f"({self.name}, {self.year})" if self.form == "parenthetical" else f"{self.name} ({self.year})"
+
+
+def is_title(name: str) -> bool:
+    return fold(name).lstrip()[:1] in "\"'"
+
+
+def first_name_part(name: str) -> str:
+    """The part a reference starts with: "Blackburn et al." -> "blackburn", "Smith & Jones" ->
+    "smith", '"Microplastics,"' -> "microplastics", "World Health Organization" stays whole."""
+    value = fold(name).strip()
+    if is_title(value):
+        return value.strip("\"' ,.")
+    value = re.sub(r"\s+et\s+al\.?$", "", value.rstrip(" ,"))
+    return re.split(r"\s*&\s*|,", value)[0].strip("\"' .")
+
+
+def scan(text: str, resolve: Callable[[str, str], Source | None] | None = None) -> tuple[str, list[Citation]]:
+    """Find the in-text citations: parenthetical "(Name, Year)" (several may share the brackets,
+    split by ";") and narrative "Name et al. (Year)", "Name and Name (Year)", '"Title" (Year)'.
+    With ``resolve``, each one that resolves to a source is rewritten in that source's form, and a
+    single-name narrative "Name (Year)" counts only when it resolves (so "States (2019)" is not a
+    citation). Returns (text, citations)."""
+    found: list[Citation] = []
+
+    def parenthetical(match: re.Match) -> str:
+        parts = match.group(1).split(";")
+        out = []
+        for part in parts:
+            hit = PART_RE.match(part)
+            if hit is None or not re.search(r"[A-Za-z]", hit.group("name")) or len(hit.group("name")) > 150:
+                out.append(part)
+                continue
+            citation = Citation(hit.group("name").strip(), hit.group("year"), "parenthetical")
+            citation.source = resolve(citation.name, citation.year) if resolve else None
+            found.append(citation)
+            if citation.source is not None:
+                part = f"{hit.group('lead')}{citation.source.cite_name}, {citation.source.cite_year}{hit.group('rest') or ''}"
+            out.append(part)
+        return "(" + ";".join(out) + ")"
+
+    def narrative(match: re.Match) -> str:
+        name, year = match.group("name"), match.group("year")
+        source = resolve(name, year) if resolve else None
+        several = " et al" in name or " and " in name or "&" in name or name[:1] in "\"“"
+        if source is None and not several:
+            return match.group(0)
+        found.append(Citation(name, year, "narrative", source))
+        return source.narrative() if source is not None else match.group(0)
+
+    text = PAREN_GROUP_RE.sub(parenthetical, text or "")
+    text = NARRATIVE_RE.sub(narrative, text)
+    return text, found
+
+
+def resolver(sources: list[Source]) -> Callable[[str, str], Source | None]:
+    """Match a cited (name, year) to a source: exactly, else by the first surname (or group name)
+    and year, else by title; None when nothing or more than one source fits."""
+    exact = {(fold(source.cite_name), fold(source.cite_year).replace(" ", "")): source for source in sources}
+
+    def resolve(name: str, year: str) -> Source | None:
+        folded_year = fold(year).replace(" ", "")
+        hit = exact.get((fold(name), folded_year))
+        if hit is not None:
+            return hit
+        first = first_name_part(name)
+        if not first:
+            return None
+        if is_title(name):
+            titled = [s for s in sources if first in (fold(s.title), fold(_short_title(s.title)))]
+            titled = titled or [s for s in sources if fold(s.title).startswith(first)]
+            if len(titled) > 1:
+                titled = [s for s in titled if year_base(s.cite_year) == year_base(year)]
+            return titled[0] if len(titled) == 1 else None
+        matches = [s for s in sources if year_base(s.cite_year) == year_base(year) and (
+            (s.authors and fold(split_name(s.authors[0])[0]) == first) or fold(s.organization) == first)]
+        if len(matches) > 1:
+            matches = [s for s in matches if fold(s.cite_year) == folded_year]
+        return matches[0] if len(matches) == 1 else None
+
+    return resolve
+
+
+def entry_matches(citation: Citation, entry: str) -> bool:
+    """Whether a reference entry fits an in-text citation: it names the first author (or group, or
+    title) and gives the year."""
+    folded = fold(entry)
+    name = first_name_part(citation.name)
+    year = fold(citation.year).replace(" ", "")
+    if not name or (f"({year}" not in folded.replace(" ", "") and f"({year_base(year)}" not in folded.replace(" ", "")):
+        return False
+    return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", folded) is not None
 
 ```
 
@@ -41720,9 +47265,92 @@ field of `RUN_STARTED` also accepts `lead`.
     (`Agent.correct_fake_calls`);
   - notes a member writes during its task are appended to its result (`_task_notes`);
   - `remind_every_turn` / `tool_reminder` apply in squad runs.
+- **Backup checks (added after the Literature Review runs):**
+  - `require_tool_call: true` on a member: a reply without a call to one of its own listed tools gets one
+    correction ending with its `tool_reminder` (`Agent._tool_call_correction`). A second miss sets
+    `Agent.missed_required_tool`; `SubAgentRunner.run_agent_turn` then runs one fresh turn, and if that
+    misses too it raises `RequiredToolNotCalled`. The task fails, the reply is discarded and the position
+    stays, so the Lead can send the member again. Counted as `no_tool_call` failures with a
+    `no_tool_calls` flag in `agent_stats`.
+  - The member's context snapshot in the notepad shows the reminder appended to its message.
+  - `save-file` (Save to file) Novous step: writes the previous task's own output (`_LeadState.outputs`,
+    without the notes block) to `squad_reports/<squad>_<topic words>_<date>.txt` in the file-manager
+    folder (`LeadPattern.report_file_name`), never over an existing file (`-2`, `-3`), and reads it back.
+    It fails when the step before it did not finish. It saves the last agent result (`LeadPattern.last_work`),
+    past a passed citation check, and removes Markdown heading marks when "plain text" was asked for.
+  - `check-citations` (Check citations) Novous step, in `novous_steps/check_citations.py`. It checks every
+    REFERENCES entry's DOI or URL against the run's raw tool results. It also finds entries listed twice and
+    in-text citations with no entry. A failed check still moves the position, so a pipeline edge back to
+    the writer opens a loop; `member_sections` shows the writer the problems.
+- **Standalone Novous steps (`novous_steps/`):**
+  - Code that keeps models in check lives in its own package. It imports only the standard library, never
+    Novous, so it can later be copied out with the squads as a standalone system.
+    `tests/test_novous_steps.py` enforces this.
+  - The contract is in `novous_steps/contract.py`:
+    - each step module has `STEP_ID`, `NAME`, `ROLE` (what the Lead reads), `SUMMARY` (what the builder
+      shows) and `KIND`;
+    - `run(StepInput) -> StepOutput`;
+    - optionally `brief(tool_results)`, which is added to the task of the agent whose pipeline edge leads
+      to the step.
+  - `KIND` is either `check` or `rewrite`. A `check` step is looked past by later steps (`WORK_CHECK_STEPS`).
+    A `rewrite` step returns a new version of the work: it becomes that task's output, which later steps act
+    on and Save to file saves.
+  - The host is `LeadPattern._run_novous_step`. It builds the `StepInput` with `step_input`: the Lead's
+    task, the request, the last work and every tool result of the run.
+  - Tool results are recorded with the tool's name (`record_tool_evidence`, `tool_results`). Squad notepad
+    reads are not evidence, because models wrote them.
+  - `build-references` (Build references) is a `rewrite` step:
+    - Its `brief` gives the writer every source from `factual_lookup` and `scrape_urls`, each with the exact
+      in-text citation to use.
+    - It matches the writer's citations to those sources, corrects their form and writes the REFERENCES list
+      in APA 7 from the tool data (`novous_steps/citations.py`).
+    - The literature-review pipeline is writer → build-references → check-citations → save-file, with edges
+      from both steps back to the writer.
+  - **View Python code** in the builder's inspector shows a step's code (`GET /api/novous-steps/{id}/code`,
+    `SquadArchitect.step_code`). For a standalone step, that is its module and the package modules it uses.
+    For a built-in step, it is the `LeadPattern` methods.
 - **Builder:** readiness checks (`squads/readiness_model.js`) in the checks list and the Squad Starter
   Setup; tool-aware Build rules; the Lead's Build gets the pipeline order.
 - See [../app_documentation/AGENT_TOOLS_GUIDE.md](../app_documentation/AGENT_TOOLS_GUIDE.md).
+
+## Micro agents (micro_agents component)
+
+Micro agents are small LLM helpers with one job each. They are attached to a squad in the diagram and stored in `squad.json` under `pipeline.micro`:
+- `{sub-agent: [micro id, ...]}`, up to 4 per sub-agent;
+- `{lead: [[id, id], ...]}`, up to 3 pairs.
+
+`validate_pipeline` checks both. Definitions are YAML files in `library/micro_agents/` or `library/squads/<id>/micro/`. The details are in `micro_agents/README.md`.
+
+**After a sub-agent's turn:** `LeadPattern._run_micro_agents` runs the sub-agent's micro agents in parallel. They see its result and *that turn's* tool results, which is the slice of `TOOL_EVIDENCE` recorded during the turn.
+- **A checker fails:** the task fails with the exact reasons (`task["micro_problems"]`). If the Lead delegates to the same sub-agent again, `member_sections` shows the reasons under "Problems your micro agents found in your last result".
+- **An editor's edit passes:** the edit becomes the work, through `state.work_texts`.
+- **`unclear` or `error`:** adds a "Micro agent notes" line to the result.
+
+**The Lead's pairs:** after every sub-agent result, each pair runs in parallel on it. Python compares the two answers, and the summary ("they AGREE" or "they DISAGREE", with both answers) is added to the Lead's notes. Pairs are not pipeline nodes, so delegation is unchanged.
+
+**Logging:** every result is posted to the squad notepad as kind `check`.
+
+**Limits:** local model calls still take turns behind `MODEL_INFERENCE_LOCK`, and each result records its time.
+
+### Connecting a sub-agent and its micro agents
+
+- **The prompt section:** the builder keeps a "## Micro Agents" section in each sub-agent's prompt, placed before "## Available Tools", with `applyMicroSection` / `microSectionText` in `squad_starter_model.js`. The section lists:
+  - who checks the result, and what each micro agent checks;
+  - how to pass;
+  - that the sub-agent may ask one to check a draft first.
+
+  The builder also adds the `ask_micro_agent` tool exactly when the sub-agent has micro agents.
+- **`ask_micro_agent(micro_id, draft)`** is a built-in tool, provider `micro_agents`.
+  - It runs one attached micro agent on a draft, mid-turn, and returns `{micro_id, status, findings}`.
+  - The rules come from `ACTIVE_MICRO[trace_id]`, which `LeadPattern.execute` fills and clears: attached micro agents only, and at most 2 calls per task.
+  - It posts a `check` entry. It never fails the task; the check after the turn still runs.
+- **Live evidence:** `Agent.act` calls `TOOL_RESULT_HOOKS` after every successful tool call, so each result is kept in `TOOL_EVIDENCE` as it happens, with its arguments and agent (`ToolResult.args` / `.agent`).
+  - Results of `ask_micro_agent` are not evidence.
+  - The tool messages at the end of a turn are kept only when nothing was recorded live.
+- **Micro tools** (`micro_agents/tools.py`) are given only to micro agents, through `MicroAgentsHost.for_run(trace_id, agent, turn)`:
+  - `search_evidence` finds a phrase in this turn's or this run's tool results;
+  - `verify_quotes` checks that quotes appear in the run's tool results;
+  - `audit_tool_calls` lists the sub-agent's tool calls with their arguments, and the docstring input and output checks on each.
 
 ````
 
@@ -41989,10 +47617,16 @@ from orchestration.logic_orchestration import (
     pipeline_registry,
     run_results,
     run_service,
+    micro_host,
     squad_registry,
+    steps_host,
     telemetry_bus,
 )
 from orchestration.schemas_orchestration import (
+    MicroAgentTest,
+    MicroAgentText,
+    MicroTestCases,
+    MicroToolCheckRequest,
     OrchestrationRequest,
     OrchestrationResponse,
     SquadCreateRequest,
@@ -42107,6 +47741,121 @@ def start_orchestration_run(request: OrchestrationRequest):
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
 
+@router.post("/micro/tool-check")
+def run_micro_tool_check(request: MicroToolCheckRequest):
+    """Development: one micro agent picks a tool, Python checks the call against the tool's docstring
+    and the answer against the real result (novous_steps bridge). Returns the verdict and the trace."""
+    try:
+        expect = request.expect.model_dump(exclude_none=True) if request.expect else None
+        return steps_host.micro_tool_check(request.task, request.tools, request.model, expect)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/tool-spec/{tool}")
+def get_micro_tool_spec(tool: str):
+    """A tool's real docstring and signature, next to what Python reads from them."""
+    try:
+        return steps_host.spec_detail(tool)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/micro/tests/{tool}")
+def get_micro_test_conditions(tool: str):
+    try:
+        return {"tool": tool, "cases": steps_host.test_conditions(tool)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/micro/tests/{tool}")
+def save_micro_test_conditions(tool: str, request: MicroTestCases):
+    """Replace a tool's saved test conditions (library/micro_tests/<tool>.json)."""
+    try:
+        cases = steps_host.save_test_conditions(tool, [case.model_dump(exclude_none=True) for case in request.cases])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"tool": tool, "cases": cases}
+
+
+# --- Micro agents (micro_agents component): definitions in YAML, validated, previewed and tested ---
+
+@router.get("/micro/agents")
+def list_micro_agents(squad_id: str | None = None):
+    try:
+        return {"micro_agents": micro_host.list(squad_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/inventory")
+def get_micro_inventory():
+    """Every micro agent (tools, where it is attached) and every micro tool, for the Inventory."""
+    return micro_host.inventory()
+
+
+@router.get("/micro/tools/{name}/code")
+def get_micro_tool_code(name: str):
+    """A micro tool's Python: its own function, then its category module (read-only)."""
+    try:
+        return micro_host.tool_code(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/micro/template")
+def get_micro_template():
+    """The generic micro agent definition (library/micro_agents/_template.yaml) new ones start from."""
+    from micro_agents import interface as micro_agents
+
+    return {"yaml": micro_agents.template_text(micro_host.LIBRARY)}
+
+
+@router.post("/micro/agents/validate")
+def validate_micro_agent(request: MicroAgentText):
+    """Problems, warnings and the filled prompt for YAML, without saving it."""
+    return micro_host.validate(request.yaml)
+
+
+@router.post("/micro/agents/test")
+def test_micro_agent(request: MicroAgentTest):
+    try:
+        return micro_host.test(request.work, request.task, request.micro_id, request.yaml, request.squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/micro/agents/{micro_id}")
+def get_micro_agent(micro_id: str, squad_id: str | None = None):
+    try:
+        defn = micro_host.definitions(squad_id).get(micro_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if defn is None:
+        raise HTTPException(status_code=404, detail=f"Unknown micro agent: {micro_id}.")
+    return micro_host.detail(defn)
+
+
+@router.put("/micro/agents/{micro_id}")
+def save_micro_agent(micro_id: str, request: MicroAgentText):
+    try:
+        return micro_host.save(micro_id, request.yaml, request.squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/micro/agents/{micro_id}")
+def delete_micro_agent(micro_id: str, squad_id: str | None = None):
+    try:
+        deleted = micro_host.delete(micro_id, squad_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"No saved micro agent '{micro_id}' there.")
+    return {"deleted": True, "id": micro_id}
+
+
 @router.get("/runs/{trace_id}")
 def get_orchestration_run_result(trace_id: str):
     result = run_results.get(trace_id)
@@ -42209,6 +47958,7 @@ import yaml
 from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
+    TOOL_RESULT_HOOKS,
     Agent,
     AgentTurnStopped,
     agent_library,
@@ -42218,6 +47968,8 @@ from core_engine.logic_core_engine import (
     set_current_session_id,
     tool_catalog,
 )
+from novous_steps import interface as novous_steps
+from micro_agents import interface as micro_agents
 from modelProfiles.logic_modelProfiles import model_profiles
 from core_engine.schemas_core_engine import AgentProfile
 from orchestration.schemas_orchestration import (
@@ -42263,6 +48015,11 @@ class AgentOutputValidationError(RuntimeError):
     """Raised when a squad agent omits a required scratchpad handoff."""
 
 
+class RequiredToolNotCalled(RuntimeError):
+    """Raised when a squad member with ``require_tool_call`` kept replying without calling its tools,
+    after its in-turn correction and one fresh retry; the reply is discarded and the task fails."""
+
+
 class PipelineCancelled(Exception):
     """Raised inside the code-squad pipeline when the user stops the run."""
 
@@ -42299,7 +48056,8 @@ _EVENT_DATA_KEYS = {
     "AGENT_USAGE": {
         "agent_id", "model", "num_ctx", "prompt_tokens", "peak_prompt_tokens", "completion_tokens",
         "calls", "tool_calls", "tool_errors", "tools_active", "tools_total", "fail_unknown_tool",
-        "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted", "level", "flags",
+        "fail_bad_arguments", "fail_tool_error", "fail_model_error", "fail_no_tool_call", "rounds_exhausted",
+        "level", "flags",
     },
     "SCRATCHPAD_HANDOFF": {"status", "subagent_id", "result_count", "direction"},
     "ERROR": {"error", "status"},
@@ -42340,8 +48098,8 @@ _MULTILINE_LIMITS = {
 _COUNT_KEYS = {
     "duration_ms", "result_count", "attempt", "num_ctx", "prompt_tokens", "peak_prompt_tokens",
     "completion_tokens", "calls", "tool_calls", "tool_errors", "tools_active", "tools_total",
-    "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "rounds_exhausted",
-    "cycle", "round", "estimated_tokens", "version",
+    "fail_unknown_tool", "fail_bad_arguments", "fail_tool_error", "fail_model_error", "fail_no_tool_call",
+    "rounds_exhausted", "cycle", "round", "estimated_tokens", "version",
 }
 _ERROR_KINDS = {"unknown_tool", "bad_arguments", "tool_error", "model_error"}
 # Handoff tools a squad agent always keeps, however small its model's tool limit is.
@@ -42629,7 +48387,7 @@ class TelemetryBus:
 
 
 _LEVEL_RANK = {"ok": 0, "warn": 1, "crit": 2}
-_FAILURE_KEYS = ("unknown_tool", "bad_arguments", "tool_error", "model_error")
+_FAILURE_KEYS = ("unknown_tool", "bad_arguments", "tool_error", "model_error", "no_tool_call")
 
 
 def usage_event_data(agent_id: str, stats: dict[str, Any]) -> dict[str, Any]:
@@ -43701,6 +49459,422 @@ class CodeHandoffNormalizer:
 
 # --- Sub-agent runner ------------------------------------------------------------------
 
+# What every tool returned in each squad run (a few recent runs), with the tool's name: the evidence
+# the Novous steps (novous_steps/) build references from and check them against, since a member's
+# reply can misquote what its tool said.
+TOOL_EVIDENCE: "OrderedDict[str, list[novous_steps.ToolResult]]" = OrderedDict()
+TOOL_EVIDENCE_RUNS = 20
+_tool_evidence_lock = threading.Lock()
+
+
+def record_tool_evidence(trace_id: str | None, results: list) -> None:
+    """Keep a run's tool results: (tool name, content) pairs, or plain texts (no tool name)."""
+    if not trace_id:
+        return
+    with _tool_evidence_lock:
+        found = TOOL_EVIDENCE.setdefault(trace_id, [])
+        for item in results:
+            tool, content = item if isinstance(item, (tuple, list)) else ("", item)
+            if str(content or "").strip():
+                found.append(novous_steps.ToolResult(str(tool or ""), str(content)))
+        TOOL_EVIDENCE.move_to_end(trace_id)
+        while len(TOOL_EVIDENCE) > TOOL_EVIDENCE_RUNS:
+            TOOL_EVIDENCE.popitem(last=False)
+
+
+NOT_EVIDENCE_TOOLS = frozenset({"ask_micro_agent"})
+
+
+def record_live_tool_result(trace_id: str, agent: str, tool: str, args: Any, content: str) -> None:
+    """Agent.act's hook: keep each tool result as it happens, with its arguments and the agent."""
+    if not trace_id or not str(content or "").strip() or tool in NOT_EVIDENCE_TOOLS:
+        return
+    try:
+        args_text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        args_text = str(args)
+    with _tool_evidence_lock:
+        TOOL_EVIDENCE.setdefault(trace_id, []).append(
+            novous_steps.ToolResult(str(tool or ""), str(content), args_text, str(agent or "")))
+        TOOL_EVIDENCE.move_to_end(trace_id)
+        while len(TOOL_EVIDENCE) > TOOL_EVIDENCE_RUNS:
+            TOOL_EVIDENCE.popitem(last=False)
+
+
+TOOL_RESULT_HOOKS.append(record_live_tool_result)
+
+
+def tool_results(trace_id: str) -> tuple[novous_steps.ToolResult, ...]:
+    with _tool_evidence_lock:
+        return tuple(TOOL_EVIDENCE.get(trace_id, []))
+
+
+def tool_evidence(trace_id: str) -> str:
+    """The tools' raw text in a run, without squad notepad reads (models wrote those)."""
+    return "\n".join(result.content for result in tool_results(trace_id) if "scratchpad" not in result.tool)
+
+
+class StepsHost:
+    """Novous's side of the novous_steps component: it gives the component a model call (ask), a
+    tool call (call_tool) and each tool's docstring and signature. The component never imports Novous."""
+
+    DEFAULT_MODEL = "qwen2.5-coder:14b"
+    NUM_CTX = 4096
+    TIMEOUT_S = 120
+
+    @staticmethod
+    def tool_function(name: str) -> Callable | None:
+        found = tool_catalog.get_tools([name]) if name else []
+        return found[0] if found else None
+
+    def spec(self, name: str) -> "novous_steps.ToolSpec | None":
+        import inspect
+
+        func = self.tool_function(name)
+        if func is None:
+            return None
+        params = [(param, info.default is inspect.Parameter.empty)
+                  for param, info in inspect.signature(func).parameters.items()]
+        return novous_steps.tool_spec(name, inspect.getdoc(func) or "", params)
+
+    def ask_with(self, model: str) -> Callable[[list[dict[str, str]], dict[str, Any]], dict[str, Any]]:
+        def ask(messages: list[dict[str, str]], schema: dict[str, Any]) -> dict[str, Any]:
+            result = serialized_ollama_chat(model=model, messages=messages, format=schema, timeout=self.TIMEOUT_S,
+                                            options={"num_ctx": self.NUM_CTX, "temperature": 0})
+            text = str(context_window.read_field(context_window.read_field(result, "message"), "content") or "")
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(str(exc)) from exc
+            if not isinstance(data, dict):
+                raise ValueError("the reply is not a JSON object")
+            return data
+        return ask
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        func = self.tool_function(name)
+        if func is None:
+            raise RuntimeError(f"Tool '{name}' is not registered.")
+        return str(func(**args))
+
+    def spec_detail(self, name: str) -> dict[str, Any]:
+        """A tool's real docstring and signature next to what the component read from them."""
+        import inspect
+        from dataclasses import asdict
+
+        func = self.tool_function(name)
+        spec = self.spec(name)
+        if func is None or spec is None:
+            raise ValueError(f"Unknown tool: {name}.")
+        return {"name": name, "signature": f"{name}{inspect.signature(func)}", "docstring": inspect.getdoc(func) or "",
+                "summary": spec.summary, "params": spec.params,
+                "returns": {key: asdict(field) for key, field in spec.returns.items()} if spec.returns else None}
+
+    def micro_tool_check(self, task: str, tools: list[str], model: str | None = None,
+                         expect: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One micro agent run through the bridge: its verdict, answer, tool call, step-by-step trace,
+        and (with ``expect``, a test condition) how the run compares with what was expected."""
+        from dataclasses import asdict
+
+        specs = {name: self.spec(name) for name in dict.fromkeys(tools)}
+        missing = [name for name, spec in specs.items() if spec is None]
+        if missing:
+            raise ValueError(f"Unknown tool{'s' if len(missing) != 1 else ''}: {', '.join(missing)}.")
+        model = (model or "").strip() or self.DEFAULT_MODEL
+        started = time.perf_counter()
+        run = novous_steps.run_micro_tool(task, specs, self.ask_with(model), self.call_tool)
+        result = {"task": task, "tools": list(specs), "model": model, "policy": dict(novous_steps.POLICY),
+                  "status": run.verdict.status, "problems": run.verdict.problems, "attempts": run.verdict.attempts,
+                  "answer": run.answer, "quotes": run.quotes, "call": asdict(run.call) if run.call else None,
+                  "trace": run.trace, "seconds": round(time.perf_counter() - started, 1), "expect": expect or None,
+                  "expectation": None}
+        if expect:
+            verdict = novous_steps.check_expectations(expect, run.verdict.status, run.call.tool if run.call else "",
+                                                      run.call.args if run.call else None, run.answer)
+            result["expectation"] = {"status": verdict.status, "problems": verdict.problems}
+        return result
+
+    # --- Test conditions: saved tasks with their expected input and output, one file per tool ---
+    TESTS_DIR = Path(__file__).resolve().parent.parent / "library" / "micro_tests"
+    TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+
+    def _tests_path(self, tool: str) -> Path:
+        if not self.TOOL_NAME_RE.match(str(tool or "")):
+            raise ValueError("A tool name has letters, digits and underscores only.")
+        return self.TESTS_DIR / f"{tool}.json"
+
+    def test_conditions(self, tool: str) -> list[dict[str, Any]]:
+        path = self._tests_path(tool)
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data.get("cases", []) if isinstance(data, dict) else []
+
+    def save_test_conditions(self, tool: str, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        path = self._tests_path(tool)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"tool": tool, "cases": cases}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return cases
+
+
+steps_host = StepsHost()
+
+
+class MicroAgentsHost:
+    """Novous's side of the micro_agents component: model calls, tools and tool specs (through
+    steps_host), and where definitions live: library/micro_agents/ (shared) and
+    library/squads/<id>/micro/ (one squad's own, which win over shared ones with the same id)."""
+
+    LIBRARY = Path(__file__).resolve().parent.parent / "library" / "micro_agents"
+    SQUADS = Path(__file__).resolve().parent.parent / "library" / "squads"
+    SQUAD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    @property
+    def default_model(self) -> str:
+        return StepsHost.DEFAULT_MODEL
+
+    def ask_for(self, model: str):
+        return steps_host.ask_with(model)
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name in micro_agents.MICRO_TOOLS:  # outside a run (a test): no evidence yet
+            return micro_agents.call_micro_tool(name, args, self.context([], []))
+        return steps_host.call_tool(name, args)
+
+    def context(self, turn: list, run: list) -> Any:
+        """What a micro tool may look at: this turn's and the run's tool results, specs, tool names."""
+        return micro_agents.ToolContext(turn=list(turn), run=list(run), tool_spec=steps_host.spec,
+                                        known_tools=self.known_tools())
+
+    def tool_spec(self, name: str):
+        return micro_agents.micro_tool_spec(name) if name in micro_agents.MICRO_TOOLS else steps_host.spec(name)
+
+    def tool_exists(self, name: str) -> bool:
+        return name in micro_agents.MICRO_TOOLS or steps_host.tool_function(name) is not None
+
+    def for_run(self, trace_id: str, agent: str, turn: list) -> "_RunMicroHost":
+        """A host bound to one sub-agent's turn: its micro tools see that turn and the whole run."""
+        return _RunMicroHost(self, trace_id, agent, list(turn))
+
+    @staticmethod
+    def known_tools() -> list[str]:
+        return [tool["name"] for tool in tool_catalog.list_tools()]
+
+    def root(self, squad_id: str | None = None) -> Path:
+        if not squad_id:
+            return self.LIBRARY
+        if not self.SQUAD_ID_RE.match(squad_id):
+            raise ValueError("Unknown squad id.")
+        return self.SQUADS / squad_id / "micro"
+
+    def roots(self, squad_id: str | None = None) -> list[Path]:
+        return [self.LIBRARY] + ([self.root(squad_id)] if squad_id else [])
+
+    def definitions(self, squad_id: str | None = None) -> dict[str, Any]:
+        return micro_agents.load(self.roots(squad_id), self.tool_exists)
+
+    def detail(self, defn: Any) -> dict[str, Any]:
+        path = Path(defn.path) if defn.path else None
+        return {"id": defn.id, "name": defn.name, "role": defn.role, "focus": defn.focus,
+                "model": defn.model or self.default_model, "tools": defn.tools, "input": defn.input,
+                "max_items": defn.max_items, "policy": {**novous_steps.POLICY, **defn.policy},
+                "always_run": list(defn.always_run),
+                "scope": "library" if path and path.parent == self.LIBRARY else "squad",
+                "yaml": path.read_text(encoding="utf-8") if path and path.is_file() else micro_agents.to_yaml(defn)}
+
+    def list(self, squad_id: str | None = None) -> list[dict[str, Any]]:
+        return [self.detail(defn) for defn in self.definitions(squad_id).values()]
+
+    def prompt_of(self, defn: Any) -> str:
+        return micro_agents.build_prompt(defn, {tool: self.tool_spec(tool) for tool in defn.tools})
+
+    def validate(self, text: str) -> dict[str, Any]:
+        result = micro_agents.validate_text(text, self.tool_exists)
+        defn = result.pop("definition")
+        result["prompt"] = self.prompt_of(defn) if defn else ""
+        result["tools"] = [{"name": tool, "micro": tool in micro_agents.MICRO_TOOLS,
+                            "category": micro_agents.MICRO_TOOLS[tool].category if tool in micro_agents.MICRO_TOOLS else "",
+                            "always_run": tool in defn.always_run} for tool in defn.tools] if defn else []
+        return result
+
+    def save(self, micro_id: str, text: str, squad_id: str | None = None) -> dict[str, Any]:
+        result = micro_agents.validate_text(text, self.tool_exists)
+        if result["ok"] and result["definition"].id != micro_id:
+            raise ValueError(f"The YAML's id is '{result['definition'].id}', not '{micro_id}'.")
+        defn, warnings = micro_agents.save_text(text, self.root(squad_id), self.tool_exists)
+        return {**self.detail(defn), "warnings": warnings}
+
+    def delete(self, micro_id: str, squad_id: str | None = None) -> bool:
+        return micro_agents.delete(micro_id, self.root(squad_id))
+
+    def usage(self) -> dict[str, list[dict[str, Any]]]:
+        """Where each micro agent is attached: {micro id: [{squad, squad_name, target, pair}]}, from
+        every library/squads/<id>/squad.json's pipeline.micro."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        if not self.SQUADS.is_dir():
+            return found
+        for path in sorted(self.SQUADS.glob("*/squad.json")):
+            try:
+                squad = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            micro = (squad.get("pipeline") or {}).get("micro") or {}
+            if not isinstance(micro, dict):
+                continue
+            for target, entries in micro.items():
+                for entry in entries if isinstance(entries, list) else []:
+                    pair = isinstance(entry, list)
+                    for micro_id in (entry if pair else [entry]):
+                        found.setdefault(str(micro_id), []).append({
+                            "squad": path.parent.name, "squad_name": squad.get("name") or path.parent.name,
+                            "target": target, "pair": pair})
+        return found
+
+    def inventory(self) -> dict[str, Any]:
+        """The Inventory's Micro agents section: every definition (with its tools and where it is
+        attached) and every micro tool (its docstring, what Python reads from it, who uses it)."""
+        import inspect
+        from dataclasses import asdict
+
+        usage = self.usage()
+        defs = self.definitions(None)
+        agents = [{**self.detail(defn), "used_in": usage.get(defn.id, []),
+                   "micro_tools": [tool for tool in defn.tools if tool in micro_agents.MICRO_TOOLS]}
+                  for defn in defs.values()]
+        tools = []
+        for name, tool in micro_agents.MICRO_TOOLS.items():
+            spec = micro_agents.micro_tool_spec(name)
+            tools.append({
+                "name": name, "category": tool.category, "summary": spec.summary,
+                "docstring": inspect.getdoc(tool.function) or "", "signature": micro_agents.micro_tool_signature(name),
+                "params": spec.params, "can_auto_run": tool.can_auto_run,
+                "returns": {key: asdict(field) for key, field in spec.returns.items()} if spec.returns else None,
+                "used_by": [defn.id for defn in defs.values() if name in defn.tools],
+                "always_run_by": [defn.id for defn in defs.values() if name in defn.always_run],
+            })
+        return {"micro_agents": agents, "micro_tools": tools, "categories": list(micro_agents.MICRO_TOOL_CATEGORIES)}
+
+    @staticmethod
+    def tool_code(name: str) -> dict[str, Any]:
+        """For "View Python code": a micro tool's own function first, then its whole category module."""
+        tool = micro_agents.MICRO_TOOLS.get(name)
+        if tool is None:
+            raise ValueError(f"Unknown micro tool: {name}.")
+        return {"name": name, "category": tool.category, "files": micro_agents.micro_tool_source(name),
+                "note": "A self-contained micro tool: standard library and novous_steps only. Novous gives it the run's "
+                        "evidence (ctx); the model passes only the other arguments."}
+
+    def test(self, work: str = "", task: str = "", micro_id: str | None = None, text: str | None = None,
+             squad_id: str | None = None) -> dict[str, Any]:
+        """Run one micro agent (saved, or unsaved YAML) on a pasted result or task, with its trace."""
+        from dataclasses import asdict
+
+        if text:
+            result = micro_agents.validate_text(text, self.tool_exists)
+            if not result["ok"]:
+                raise ValueError("\n".join(result["problems"]))
+            defn = result["definition"]
+        else:
+            defn = self.definitions(squad_id).get(str(micro_id or ""))
+            if defn is None:
+                raise ValueError(f"Unknown micro agent: {micro_id}.")
+        items = micro_agents.items_for(defn, work, task, [], self.known_tools())
+        if not items:
+            raise ValueError(f"Nothing to check: its input is '{defn.input}' and the pasted text has none.")
+        result = micro_agents.run_micro(defn, items, self, task)
+        return {**asdict(result), "definition": self.detail(defn), "prompt": self.prompt_of(defn)}
+
+
+def tools_text(item: dict[str, Any]) -> list[str]:
+    """'audit_tool_calls (Python)', 'factual_lookup (model, failed)': the tools one micro agent item used."""
+    return [f"{use['tool']} ({'Python' if use['by'] == 'python' else 'model'}{'' if use.get('ok', True) else ', failed'})"
+            for use in item.get("tools_used") or []]
+
+
+class _RunMicroHost:
+    """MicroAgentsHost for one run and one sub-agent's turn (passed to the micro agents, so the
+    parallel threads need no context variables)."""
+
+    def __init__(self, base: MicroAgentsHost, trace_id: str, agent: str, turn: list):
+        self.base, self.trace_id, self.agent, self.turn = base, trace_id, agent, turn
+
+    @property
+    def default_model(self) -> str:
+        return self.base.default_model
+
+    def ask_for(self, model: str):
+        return self.base.ask_for(model)
+
+    def tool_spec(self, name: str):
+        return self.base.tool_spec(name)
+
+    def tool_exists(self, name: str) -> bool:
+        return self.base.tool_exists(name)
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name in micro_agents.MICRO_TOOLS:
+            return micro_agents.call_micro_tool(name, args, self.base.context(self.turn, tool_results(self.trace_id)))
+        return self.base.call_tool(name, args)
+
+
+micro_host = MicroAgentsHost()
+
+# Squad runs whose sub-agents have micro agents: what ask_micro_agent may use, by trace id.
+# {trace_id: {"squad_id", "micro": {agent: [ids]}, "asked": {task id: count}, "task": {agent: task id}}}
+ACTIVE_MICRO: dict[str, dict[str, Any]] = {}
+ASK_MICRO_PER_TASK = 2
+
+
+@tool_catalog.builtin(provider="micro_agents")
+def ask_micro_agent(micro_id: str, draft: str) -> str:
+    """Ask one of the micro agents attached to you to check a draft before you reply.
+
+    micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists
+    them); draft is the text you want checked. At most two calls per task. Returns JSON:
+    {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+    """
+    from dataclasses import asdict  # noqa: F401  (kept local: the tool runs inside an agent turn)
+
+    out: dict[str, Any] = {"micro_id": str(micro_id or ""), "status": "error", "findings": []}
+    context = telemetry_bus.current_context()
+    trace_id, agent = context if context else ("", "")
+    active = ACTIVE_MICRO.get(trace_id)
+    if not active:
+        out["error"] = "ask_micro_agent works only inside a squad run whose agent has micro agents."
+        return json.dumps(out, ensure_ascii=False)
+    attached = [m for m in active["micro"].get(agent, []) if isinstance(m, str)]
+    if out["micro_id"] not in attached:
+        out["error"] = (f"'{micro_id}' is not one of your micro agents; yours are: {', '.join(attached) or 'none'}.")
+        return json.dumps(out, ensure_ascii=False)
+    task_id = active["task"].get(agent, "")
+    asked = active["asked"].get(task_id, 0)
+    if asked >= ASK_MICRO_PER_TASK:
+        out["error"] = f"You already asked {asked} times in this task; reply with your result now."
+        return json.dumps(out, ensure_ascii=False)
+    active["asked"][task_id] = asked + 1
+    defn = micro_host.definitions(active["squad_id"] or None).get(out["micro_id"])
+    if defn is None:
+        out["error"] = f"There is no micro agent definition '{micro_id}'."
+        return json.dumps(out, ensure_ascii=False)
+    started = active["evidence_at"].get(agent, 0)
+    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
+    items = micro_agents.items_for(defn, str(draft or ""), "", [(r.tool, r.content) for r in turn], micro_host.known_tools())
+    if not items:
+        out["error"] = f"Nothing in the draft for it to check (it checks: {defn.input})."
+        return json.dumps(out, ensure_ascii=False)
+    result = micro_agents.run_micro(defn, items, micro_host.for_run(trace_id, agent, turn))
+    out.update(status=result.status, findings=[
+        {"item": item["label"], "status": item["status"], "reason": item.get("reason") or "; ".join(item.get("problems") or []),
+         "quotes": item.get("quotes") or []} for item in result.items])
+    squad_scratchpad.post(trace_id, defn.id, "check", f"{task_id} {agent} asked {defn.name}: {result.status} ({result.seconds}s)",
+                          "\n".join(f"{f['item']}: {f['status']} — {f['reason']}" for f in out["findings"]) or "(no findings)")
+    out["tools_used"] = sorted({use for item in result.items for use in tools_text(item)})
+    return json.dumps(out, ensure_ascii=False)
+
+
 class SubAgentRunner:
     """Runs one turn of a library agent (Markdown) or a background sub-agent (YAML)."""
 
@@ -43725,6 +49899,7 @@ class SubAgentRunner:
                 "max_tool_rounds": profile.extras.get("max_tool_rounds"),
                 "remind_every_turn": profile.extras.get("remind_every_turn", False),
                 "tool_reminder": profile.extras.get("tool_reminder", ""),
+                "require_tool_call": profile.extras.get("require_tool_call", False),
             }
             return meta, profile.system_prompt
 
@@ -43754,6 +49929,9 @@ class SubAgentRunner:
         prompt = body
         if mode == "agent" and tools:
             prompt = self._AVAILABLE_TOOLS_RE.sub("", body).rstrip()
+        reminder = str(meta.get("tool_reminder") or "").strip()
+        reminded = bool(meta.get("remind_every_turn")) and bool(reminder)
+        required = bool(meta.get("require_tool_call"))
         return AgentProfile(
             id=str(meta.get("id") or agent_id),
             name=str(meta.get("name") or agent_id),
@@ -43768,8 +49946,10 @@ class SubAgentRunner:
             extras={
                 **({"max_tool_rounds": meta["max_tool_rounds"]} if meta.get("max_tool_rounds") else {}),
                 # The agent's reminder, appended to its message every turn (see run_agent_turn).
-                **({"remind_every_turn": True, "tool_reminder": str(meta.get("tool_reminder") or "").strip()}
-                   if meta.get("remind_every_turn") and str(meta.get("tool_reminder") or "").strip() else {}),
+                **({"remind_every_turn": True} if reminded else {}),
+                # The reminder text also ends the correction a require_tool_call agent gets.
+                **({"tool_reminder": reminder} if reminder and (reminded or required) else {}),
+                **({"require_tool_call": True} if required else {}),
             },
         )
 
@@ -43940,31 +50120,64 @@ class SubAgentRunner:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
                 profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
-            agent_instance = Agent(model=model, tools=[], profile=profile)
-            if profile.mode == "agent" and profile.tools:
-                apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
-            else:
-                agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
-            agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
-            # A squad member's reply is its result: a fake call such as report_success gets one correction.
-            agent_instance.correct_fake_calls = bool(squad_run)
+            # The tools this agent lists itself: only calls to these satisfy require_tool_call.
+            listed_tools = set(profile.tools)
+
+            def new_agent() -> Agent:
+                agent_instance = Agent(model=model, tools=[], profile=profile)
+                if profile.mode == "agent" and profile.tools:
+                    apply_model_limits(agent_instance, profile, model, SQUAD_PINNED_TOOLS)
+                else:
+                    agent_instance.num_ctx = model_profiles.effective(model)["num_ctx"]
+                agent_instance.should_stop, agent_instance.deadline, agent_instance.on_round = should_stop, deadline, on_round
+                # A squad member's reply is its result: a fake call such as report_success gets one correction.
+                agent_instance.correct_fake_calls = bool(squad_run)
+                agent_instance.required_tool_names = listed_tools
+                return agent_instance
+
             reminder = profile.extras.get("tool_reminder") if profile.extras.get("remind_every_turn") else ""
             if reminder:
                 prompt_input = f"{prompt_input}\n\n[Reminder] {reminder}"
-            try:
-                reply = str(agent_instance.think(prompt_input))
-            except AgentTurnStopped:
+            # require_tool_call in a squad: a turn that still skipped the tools after its in-turn
+            # correction is retried once in a fresh conversation; if that misses too, the reply is
+            # discarded and the task fails, so nothing made up reaches the next step.
+            attempts = 2 if squad_run and profile.extras.get("require_tool_call") else 1
+            misses = 0
+            for attempt in range(1, attempts + 1):
+                agent_instance = new_agent()
+                evidence_before = len(tool_results(trace_id)) if trace_id else 0
+                try:
+                    reply = str(agent_instance.think(prompt_input))
+                except AgentTurnStopped:
+                    self._emit_usage(trace_id, agent_id, agent_instance)
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "cancelled")
+                    raise
+                except Exception as exc:
+                    agent_instance.note_failure("model_error", "", str(exc))
+                    self._emit_usage(trace_id, agent_id, agent_instance)
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "error")
+                    raise
                 self._emit_usage(trace_id, agent_id, agent_instance)
-                if auto_started and trace_id:
-                    squad_scratchpad.finish(trace_id, "cancelled")
-                raise
-            except Exception as exc:
-                agent_instance.note_failure("model_error", "", str(exc))
-                self._emit_usage(trace_id, agent_id, agent_instance)
-                if auto_started and trace_id:
-                    squad_scratchpad.finish(trace_id, "error")
-                raise
-            self._emit_usage(trace_id, agent_id, agent_instance)
+                # Tool results are kept live by Agent.act's hook (with their arguments). Only when
+                # none were kept for this turn (no trace context) are its tool messages kept here.
+                if trace_id and len(tool_results(trace_id)) == evidence_before:
+                    record_tool_evidence(trace_id, [(m.get("name"), m.get("content"))
+                                                    for m in getattr(agent_instance, "messages", [])
+                                                    if isinstance(m, dict) and m.get("role") == "tool"])
+                if not (squad_run and getattr(agent_instance, "missed_required_tool", False)):
+                    break
+                misses += agent_instance.failures.get("no_tool_call", 0)
+                if attempt == attempts:
+                    if auto_started and trace_id:
+                        squad_scratchpad.finish(trace_id, "error")
+                    tools = ", ".join(sorted(agent_instance._active_required_tools())) or "none"
+                    raise RequiredToolNotCalled(
+                        f"{agent_id} replied {misses} times without calling its tools ({tools}); its reply "
+                        "was discarded so nothing made up reaches the next step."
+                    )
+                _print_trace(f"[SQUAD RUN] {agent_id} skipped its tools twice; retrying in a fresh turn")
             try:
                 reply = self._validate_agent_output(agent_id, trace_id, reply)
             except AgentOutputValidationError:
@@ -44449,7 +50662,22 @@ LEAD_NOVOUS_STEPS = {
                      "in a pop-up and returns their answers",
     RAG_RETRIEVER_ID: "Novous step: searches the knowledge base with your task text as the query and "
                       "returns the matching passages",
+    "save-file": "Novous step: saves the previous step's full result as a .txt file named from the user's "
+                 "request and today's date; a short task such as 'Save the review' is enough",
+    # The standalone steps in novous_steps/ (Build references, Check citations), by their own words.
+    **{step_id: module.ROLE for step_id, module in novous_steps.STEPS.items()},
 }
+SAVE_FILE_STEP = "save-file"
+# Steps that act on another step's work without making a new version of it: they look past each
+# other to the last agent result (or the last version a rewrite step such as Build references made).
+WORK_CHECK_STEPS = (SAVE_FILE_STEP, *novous_steps.ids_of_kind("check"))
+# Where the Save to file step writes, inside the active file-manager folder.
+SAVE_FILE_FOLDER = "squad_reports"
+# Words left out of a saved report's name, so it is named after the topic of the request.
+SAVE_FILE_FILLER = frozenset((
+    "a", "an", "the", "on", "of", "about", "and", "for", "to", "in", "into", "with", "me", "my", "i", "you",
+    "please", "write", "create", "make", "give", "can", "could", "would", "literature", "review",
+))
 # Tools that read the knowledge base; a member with any of them is told which branches exist.
 KNOWLEDGE_TOOLS = ("search_knowledge_branch", "list_knowledge_branch_documents",
                    "read_knowledge_branch_document", "get_knowledge_catalog")
@@ -44508,9 +50736,17 @@ class _LeadState:
         self.edges = [tuple(edge) for edge in pipeline["edges"]]
         self.nodes = {node["agent"]: node for node in pipeline["nodes"]}
         self.limits = {**LEAD_DEFAULT_LIMITS, **(pipeline.get("limits") or {})}
+        # Micro agents from the diagram: {sub-agent: [micro id, ...], lead: [[id, id], ...]}.
+        self.micro: dict[str, list] = dict(pipeline.get("micro") or {})
+        self.squad_id = str(squad.get("id") or run.squad_id or "")
         self.position = LEAD_START
         self.tasks: list[dict[str, Any]] = []
         self.results: dict[str, str] = {}
+        # Each finished task's own output, without the notes block results may add (what save-file writes).
+        self.outputs: dict[str, str] = {}
+        # The new version of the work a rewrite step (novous_steps, KIND "rewrite") made, by task id,
+        # until _delegate stores it as that task's output.
+        self.work_texts: dict[str, str] = {}
         self.notes: list[str] = []
         self.cycle = 0
         self.outcome = ""
@@ -44519,6 +50755,7 @@ class _LeadState:
         self.final_failed = False  # consolidation did not produce the Lead's answer
         self.previous_sections: dict[str, str] = {}
         self.knowledge_branch = str(squad.get("knowledge_branch") or "")
+        self.squad_objective = str(squad.get("objective") or "")  # squad.json's objective (save-file reads it)
         self.knowledge_text: str | None = None  # the branches, listed once per run (knowledge_section)
 
         meta, body = subagent_runner.load_agent(self.lead)
@@ -44530,6 +50767,8 @@ class _LeadState:
         self.tools: dict[str, list[str]] = {}
         self.member_prompts: dict[str, str] = {}
         self.member_models: dict[str, str] = {}
+        # The reminder run_agent_turn appends to each member's message, shown in its context snapshot.
+        self.reminders: dict[str, str] = {}
         for agent in self.members:
             if agent in LEAD_NOVOUS_STEPS:
                 self.roles[agent], self.tools[agent] = LEAD_NOVOUS_STEPS[agent], []
@@ -44543,6 +50782,8 @@ class _LeadState:
             member = subagent_runner._build_profile(agent, meta, body)
             self.member_prompts[agent] = member.system_prompt + SQUAD_RUN_CONSTRAINT
             self.member_models[agent] = member.model or LEAD_DEFAULT_MODEL
+            if member.extras.get("remind_every_turn") and member.extras.get("tool_reminder"):
+                self.reminders[agent] = str(member.extras["tool_reminder"])
 
     def max_calls(self, agent: str) -> int:
         return int(self.nodes.get(agent, {}).get("max_calls") or LEAD_NODE_DEFAULTS["max_calls"])
@@ -44610,6 +50851,9 @@ class LeadPattern(BasePattern):
             if squad is None:
                 raise ValueError("A Lead run needs a registered squad.")
             state = _LeadState(run, squad, self.pipeline_for(squad))
+            if any(isinstance(entry, str) for entries in state.micro.values() for entry in entries):
+                ACTIVE_MICRO[run.trace_id] = {"squad_id": state.squad_id, "micro": state.micro, "asked": {},
+                                              "task": {}, "evidence_at": {}}
             status, final_answer = self._run_cycles(state)
         except LeadDecisionsExhausted as exc:
             status, final_answer = "error", f"Workflow stopped (lead_invalid_decisions): {exc}"
@@ -44623,6 +50867,7 @@ class LeadPattern(BasePattern):
             "outcome": state.outcome if state else "",
             "cycles": state.cycle if state else 0,
         }
+        ACTIVE_MICRO.pop(run.trace_id, None)
         return self._finish(run, status, final_answer, payload, {})
 
     @staticmethod
@@ -44973,6 +51218,8 @@ class LeadPattern(BasePattern):
         task["ended_at"] = _now()
         if error is None:
             task["status"], text = "done", output
+            # A rewrite step's own output is the new version of the work; the Lead reads its message too.
+            state.outputs[task["id"]] = state.work_texts.pop(task["id"], str(output))
             state.position = agent
         elif isinstance(error, AgentTurnStopped):
             # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
@@ -44983,6 +51230,9 @@ class LeadPattern(BasePattern):
         else:
             task["status"], task["error"] = "failed", str(error)
             text = f"Failed: {error}"
+            if novous_steps.get(agent):
+                # The step ran and found problems: from here the Lead can send the writer back.
+                state.position = agent
         if notes:
             # What the member put in notes is part of its work: the Lead and the final answer see it too.
             text = f"{text}\n\nNotes saved during this task:\n{notes}"
@@ -45000,6 +51250,10 @@ class LeadPattern(BasePattern):
             return self._ask_user(state, task, previous)
         if agent == RAG_RETRIEVER_ID:
             return self._search_knowledge(state, task)
+        if agent == SAVE_FILE_STEP:
+            return self._save_file(state, previous, task)
+        if novous_steps.get(agent):
+            return self._run_novous_step(state, task)
         handler = PROGRAMMATIC_SQUAD_STEPS.get(agent)
         if handler:
             error = getattr(SequentialPattern, handler)(run)
@@ -45010,8 +51264,11 @@ class LeadPattern(BasePattern):
         sections = self.member_sections(state, task, previous)
         prompt = task["task"] if agent == RAG_RETRIEVER_ID else _render_sections(sections, heading="")
         model = state.member_models[agent]
+        # The snapshot shows the reminder run_agent_turn adds to the end of the message, so it can be checked.
+        shown = sections + ([("Reminder (added to the end of the message)", state.reminders[agent])]
+                            if agent in state.reminders else [])
         self._post_context(state, agent=agent, title=f"{task['id']} member context", task_id=task["id"],
-                           system=state.member_prompts[agent], sections=sections, model=model,
+                           system=state.member_prompts[agent], sections=shown, model=model,
                            num_ctx=model_profiles.effective(model)["num_ctx"], track_changes=False, tools=None)
         timeout_s = float(state.nodes.get(agent, {}).get("timeout_s") or LEAD_NODE_DEFAULTS["timeout_s"])
         trace_id = run.trace_id
@@ -45020,6 +51277,10 @@ class LeadPattern(BasePattern):
             self._context_usage(state, agent, task["id"], int(info["round"]),
                                 int(info["estimated_tokens"]), int(info["num_ctx"]))
 
+        evidence_before = len(tool_results(trace_id))
+        if trace_id in ACTIVE_MICRO:
+            ACTIVE_MICRO[trace_id]["task"][agent] = task["id"]
+            ACTIVE_MICRO[trace_id]["evidence_at"][agent] = evidence_before
         try:
             with rag.default_branch(state.knowledge_branch):  # the squad's branch, when it has one
                 output = subagent_runner.run_agent_turn(
@@ -45032,7 +51293,59 @@ class LeadPattern(BasePattern):
             return None, exc
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
-        return str(output), None
+        turn_results = list(tool_results(trace_id)[evidence_before:])
+        return self._run_micro_agents(state, task, str(output), turn_results)
+
+    # --- Micro agents (micro_agents component): a sub-agent's group and the Lead's pairs ----
+
+    def _run_micro_agents(self, state: _LeadState, task: dict[str, Any], output: str,
+                          turn: list) -> tuple[str | None, Exception | None]:
+        """After a sub-agent's turn: its micro agents run in parallel on the result. A checker's fail
+        fails the task with the exact reasons (the Lead can send the sub-agent back; it is shown
+        them); an editor's checked edit becomes the work. Then the Lead's micro pairs run on the
+        result, and both answers go into the Lead's notes."""
+        agent, run = task["agent"], state.run
+        attached = [entry for entry in state.micro.get(agent, []) if isinstance(entry, str)]
+        pairs = [entry for entry in state.micro.get(state.lead, []) if isinstance(entry, list) and len(entry) == 2]
+        if not attached and not pairs:
+            return output, None
+        defs = micro_host.definitions(state.squad_id or None)
+        known = micro_host.known_tools()
+        host = micro_host.for_run(run.trace_id, agent, turn)  # micro tools see this turn and the run
+        turn_results = [(result.tool, result.content) for result in turn]
+        if attached:
+            missing = [micro_id for micro_id in attached if micro_id not in defs]
+            group = micro_agents.run_group([defs[m] for m in attached if m in defs], host, output, task["task"],
+                                           turn_results, known)
+            for result in group.results:
+                lines = [f"{item['label']}: {item['status']}"
+                         + (f" — {item.get('reason')}" if item.get("reason") else "")
+                         + (f" (quotes: {'; '.join(item['quotes'])})" if item.get("quotes") else "")
+                         + (f" [{'; '.join(item['problems'])}]" if item.get("problems") else "")
+                         + (f" · Tools: {', '.join(tools_text(item))}" if item.get("tools_used") else "")
+                         for item in result.items] or ["(nothing to check in this result)"]
+                squad_scratchpad.post(run.trace_id, result.micro_id, "check",
+                                      f"{task['id']} {result.name}: {result.status} ({result.seconds}s)", "\n".join(lines))
+            notes = group.notes + [f"[{m}] skipped: no micro agent with this id." for m in missing]
+            if group.status == micro_agents.FAIL:
+                task["micro_problems"] = "\n".join(f"- {line}" for line in group.problems)
+                return None, RuntimeError(f"The micro agents found {len(group.problems)} problem"
+                                          f"{'s' if len(group.problems) != 1 else ''} in the result:\n"
+                                          + task["micro_problems"])
+            if group.text:
+                state.work_texts[task["id"]] = group.text
+                output = group.text
+            if notes:
+                output = f"{output}\n\nMicro agent notes:\n" + "\n".join(f"- {note}" for note in notes)
+        for first, second in pairs:
+            if first not in defs or second not in defs:
+                state.notes.append(f"{task['id']} micro pair {first} + {second}: skipped, unknown micro agent.")
+                continue
+            pair = micro_agents.run_pair([defs[first], defs[second]], host, task["task"], output, turn_results, known)
+            squad_scratchpad.post(run.trace_id, state.lead, "check", f"{task['id']} micro pair {first} + {second}",
+                                  pair.summary)
+            state.notes.append(f"{task['id']} ({agent}) {pair.summary}")
+        return output, None
 
     # --- Novous steps: asking the user and searching the knowledge base -------------------
 
@@ -45131,6 +51444,99 @@ class LeadPattern(BasePattern):
         return self.passages_text(raw)
 
     @staticmethod
+    def report_file_name(squad_id: str, request: str, day: str | None = None) -> str:
+        """A saved report's name: the squad id, the topic words of the user's request (filler words
+        and the squad's own words left out, at most 6 words and 60 characters) and the date, e.g.
+        literature_review_effects_microplastics_human_health_2026-11-29.txt."""
+        prefix_words = re.findall(r"[a-z0-9]+", str(squad_id or "").lower()) or ["squad"]
+        skip = SAVE_FILE_FILLER | set(prefix_words)
+        topic = ""
+        for word in [w for w in re.findall(r"[a-z0-9]+", str(request or "").lower()) if w not in skip][:6]:
+            candidate = f"{topic}_{word}" if topic else word
+            if len(candidate) > 60:
+                break
+            topic = candidate
+        day = day or datetime.now().strftime("%Y-%m-%d")
+        return "_".join(["_".join(prefix_words), *([topic] if topic else []), day]) + ".txt"
+
+    @staticmethod
+    def last_work(state: _LeadState) -> dict[str, Any] | None:
+        """The last finished task that was an agent's work, not a check or a save of it."""
+        return next((task for task in reversed(state.tasks)
+                     if task["status"] == "done" and task["agent"] not in WORK_CHECK_STEPS), None)
+
+    @staticmethod
+    def step_input(state: _LeadState, task: dict[str, Any]) -> novous_steps.StepInput:
+        """What a standalone Novous step is given: the Lead's task, the user's request, the last
+        agent result (or the last version a rewrite step made) and every tool result of the run."""
+        work = LeadPattern.last_work(state)
+        return novous_steps.StepInput(
+            task=str(task.get("task") or ""), request=state.objective,
+            work_text=state.outputs.get(work["id"], "") if work else "",
+            work_label=f"{work['id']} ({work['agent']})" if work else "",
+            tool_results=tool_results(state.run.trace_id),
+        )
+
+    def _run_novous_step(self, state: _LeadState, task: dict[str, Any]) -> tuple[str | None, Exception | None]:
+        """Run a step from novous_steps/ (plain Python, no model): a failed StepOutput fails the task;
+        a rewrite step's new text becomes the work later steps act on and Save to file saves. The
+        component's error policy retries a step that raised and then reports the error."""
+        out = novous_steps.run_step(task["agent"], self.step_input(state, task))
+        if not out.ok:
+            return None, RuntimeError(out.message)
+        if out.text is None:
+            return out.message, None
+        state.work_texts[task["id"]] = out.text
+        return f"{out.message}\n\n{out.text}", None
+
+    @staticmethod
+    def plain_text(text: str) -> str:
+        """Markdown heading marks taken off the start of lines ("## TITLE" -> "TITLE"), for squads that
+        asked for plain text: small models add them even when told not to."""
+        return re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", text)
+
+    def _save_file(self, state: _LeadState, previous: dict[str, Any] | None,
+                   task: dict[str, Any] | None = None) -> tuple[str | None, Exception | None]:
+        """Save to file: write the previous step's own output to squad_reports/ in the file-manager
+        folder, named automatically, never over an existing file, and check it by reading it back.
+        When the save task or the squad's objective asks for plain text, heading marks are removed."""
+        from file_manager.logic_file_manager import file_backend
+
+        before = state.tasks[-2] if len(state.tasks) >= 2 else None  # the task just before this save
+        if before is not None and before["status"] != "done":
+            return None, RuntimeError(f"The last step ({before['id']} {before['agent']}) did not finish, so there "
+                                      "is no new result to save. Run it again first.")
+        if previous is None:
+            return None, RuntimeError("There is nothing to save yet: no step has finished.")
+        if previous["agent"] == SAVE_FILE_STEP:
+            return None, RuntimeError("The latest result was already saved.")
+        previous = self.last_work(state) or previous
+        text = state.outputs.get(previous["id"])
+        if text is None:
+            text = state.results.get(previous["id"], "")
+        if not text.strip():
+            return None, RuntimeError(f"{previous['id']} ({previous['agent']}) has no text to save.")
+        wants_plain = re.search(r"plain[\s-]text", f"{(task or {}).get('task', '')} {state.squad_objective}", re.IGNORECASE)
+        if wants_plain:
+            text = self.plain_text(text)
+        name = self.report_file_name(state.run.request.squad_id or "squad", state.objective)
+        stem, suffix = name[:-4], name[-4:]
+        path, number = f"{SAVE_FILE_FOLDER}/{name}", 2
+        try:
+            while file_backend.resolve_workspace_path(path).exists():
+                path, number = f"{SAVE_FILE_FOLDER}/{stem}-{number}{suffix}", number + 1
+                if number > 1000:
+                    raise RuntimeError("too many files with this name already")
+            result = file_backend.write_file(path, text)
+            saved = file_backend.resolve_workspace_path(result["path"]).read_text(encoding="utf-8")
+            if saved.replace("\r\n", "\n") != text.replace("\r\n", "\n"):
+                raise RuntimeError("the file read back does not match what was written")
+        except Exception as exc:
+            return None, RuntimeError(f"The file could not be saved: {exc}")
+        return (f"Saved {len(text)} characters from {previous['id']} ({previous['agent']}) to {result['path']} "
+                "in the file manager folder."), None
+
+    @staticmethod
     def _task_notes(run_id: str, agent: str, since_seq: int, reply: str) -> str:
         """The notes a member wrote with write_squad_scratchpad during its task, oldest first, apart
         from any whose text its reply already holds; '' when there are none."""
@@ -45158,6 +51564,23 @@ class LeadPattern(BasePattern):
         if previous:
             sections.append((f"Input from the previous step ({previous['id']}, {previous['agent']}):",
                              _lead_cap(state.results.get(previous["id"]), LEAD_CAPS["latest"])))
+        before = state.tasks[-2] if len(state.tasks) >= 2 and state.tasks[-1] is task else None
+        if before is not None and before["status"] == "failed" and before.get("micro_problems") \
+                and before["agent"] == task["agent"]:
+            sections.append((f"Problems your micro agents found in your last result ({before['id']}); fix exactly these, "
+                             "using only what your tools returned:", before["micro_problems"]))
+        sent_back = novous_steps.get(before["agent"]) if before is not None and before["status"] == "failed" else None
+        if sent_back is not None:
+            title = getattr(sent_back, "PROBLEMS_TITLE", f"Problems the {sent_back.NAME} step found in your last result")
+            sections.append((f"{title} ({before['id']}); fix exactly these, using only sources the earlier steps found:",
+                             _lead_cap(state.results.get(before["id"]), LEAD_CAPS["latest"])))
+        # A step this member's result goes to next can brief it, e.g. Build references lists the
+        # sources the writer may cite, each with the in-text citation to use.
+        for step_id, step in novous_steps.STEPS.items():
+            if hasattr(step, "brief") and (task["agent"], step_id) in state.edges:
+                brief = step.brief(tool_results(state.run.trace_id))
+                if brief:
+                    sections.append((step.BRIEF_TITLE, brief))
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))
@@ -45564,479 +51987,8 @@ class CodeSquadPipeline:
         return True
 
     def step_test(self, ctx: CodeSquadRunContext, attempt: int = 0) -> bool:
-        self._step_status(ctx, "test", "running", attempt)
-        agent_id = "tester"
-        if not ctx.code.strip():
-            ctx.last_test = {"status": "ERROR", "stderr": "The editor is empty; there is nothing to test.", "diagnostics": []}
-            self._record(ctx, "test", "ERROR", "Nothing to test")
-            self._step_status(ctx, "test", "error", attempt, "The editor is empty.")
-            return False
-
-        result = self._compile_error(ctx.code)
-        offset = 0
-        stage = "syntax check"
-        snippet = None
-        if result is None:
-            harness, offset = self._test_harness(ctx.code)
-            self._check_cancel(ctx)
-            result = self._run(harness)
-            stage = "import smoke test"
-            if result.get("status") == "SUCCESS":
-                prompt = (
-                    f"User request: {ctx.query}\n\n{self._buffer_section(ctx.code)}\n\n"
-                    f"{self._run_notes_section(ctx.trace_id)}\n"
-                    "Write a short Python test snippet that will run directly after this "
-                    "module's code (its functions and classes are already defined; do not "
-                    "import it). Use plain assert statements on the module's functions, "
-                    "with no input(), servers, loops waiting on users, or file writes. "
-                    "Return exactly one ```python block and nothing else."
-                )
-                snippet = self.extract_python_block(self._ask_agent(ctx, "test", prompt, attempt))
-                if snippet and snippet.strip():
-                    self._check_cancel(ctx)
-                    result = self._run(f"{harness}\n\n# --- tester checks ---\n{snippet}")
-                    stage = "tester checks"
-        result = self._publish_execution(ctx, result, offset, agent_id)
-        passed = result.get("status") == "SUCCESS"
-        outcome = f"{stage} {'passed' if passed else 'failed'}"
-        ctx.last_test = {**code_handoffs.execution_evidence(result), "stage": stage}
-        self._handoff(ctx, agent_id, "success" if passed else "error", ctx.last_test)
-        evidence = json.dumps(ctx.last_test, ensure_ascii=False, indent=2)[:8_000]
-        self._note(
-            ctx, agent_id, "test", outcome,
-            f"```json\n{evidence}\n```" + (f"\n\nTester checks:\n```python\n{snippet}\n```" if snippet else ""),
-            "success" if passed else "error",
-        )
-        self._record(ctx, "test", "SUCCESS" if passed else "ERROR", outcome)
-        self._step_status(ctx, "test", "success" if passed else "error", attempt, outcome)
-        return passed
-
-    def step_fix(self, ctx: CodeSquadRunContext, attempt: int = 1) -> bool:
-        self._step_status(ctx, "fix", "running", attempt)
-        evidence = json.dumps(ctx.last_test or {}, ensure_ascii=False, indent=2)[:8_000]
-        prompt = (
-            f"User request: {ctx.query}\n\n{self._buffer_section(ctx.code)}\n\n"
-            f"{self._run_notes_section(ctx.trace_id)}\n"
-            f"The latest test failed with this evidence:\n{evidence}\n\n"
-            "Find the root cause in the module and fix it with the smallest correct change. "
-            "Interactive or entry-point code must stay under `if __name__ == \"__main__\":`. "
-            "Return the COMPLETE corrected module in exactly one ```python block, then 1-3 "
-            "short lines explaining the cause and the fix."
-        )
-        reply = self._ask_agent(ctx, "fix", prompt, attempt)
-        code = self.extract_python_block(reply)
-        if code is None or code == ctx.code:
-            reason = "no Python code block" if code is None else "an unchanged module"
-            self._handoff(ctx, "code-troubleshooter", "nothing_found", {"summary": f"Troubleshooter returned {reason}."})
-            self._note(ctx, "code-troubleshooter", "fix", f"Fix attempt {attempt}: returned {reason}", reply, "nothing_found")
-            self._record(ctx, "fix", "ERROR", f"Troubleshooter returned {reason}")
-            self._step_status(ctx, "fix", "error", attempt, f"Returned {reason}.")
-            return False
-        lines = self.apply_code(ctx, code, "code-troubleshooter")
-        self._handoff(ctx, "code-troubleshooter", "success", {"summary": "Applied fix to editor.", "changed_lines": len(lines)})
-        self._note(ctx, "code-troubleshooter", "fix", f"Fix attempt {attempt} ({len(lines)} lines changed)", reply)
-        self._record(ctx, "fix", "SUCCESS", f"Applied fix attempt {attempt} ({len(lines)} changed lines)")
-        self._step_status(ctx, "fix", "success", attempt, f"{len(lines)} lines changed")
-        return True
-
-    def _fix_loop(self, ctx: CodeSquadRunContext) -> bool:
-        """Fix and retest until the tests pass or attempts run out."""
-        for attempt in range(1, self.MAX_FIX_ATTEMPTS + 1):
-            if not self.step_fix(ctx, attempt):
-                return False
-            if self.step_test(ctx, attempt):
-                return True
-        ctx.notes.append(f"Tests still fail after {self.MAX_FIX_ATTEMPTS} fix attempts.")
-        return False
-
-    @staticmethod
-    def _summary(ctx: CodeSquadRunContext, action: str, passed: bool | None) -> str:
-        lines = [f"**{action.capitalize()}** finished."]
-        for step in ctx.steps:
-            mark = "✓" if step.status == "SUCCESS" else "✗"
-            lines.append(f"- {mark} {step.details}")
-        if passed is True:
-            lines.append("\nThe module passed its checks.")
-        elif passed is False and ctx.last_test:
-            detail = (ctx.last_test.get("stderr") or ctx.last_test.get("stdout") or "").strip()
-            if detail:
-                lines.append(f"\nLast failure:\n```\n{detail[-1_500:]}\n```")
-        lines.extend(ctx.notes)
-        return "\n".join(lines)
-
-    # --- entry point -----------------------------------------------------------------
-    def run(self, request: OrchestrationRequest) -> OrchestrationResponse:
-        if not request.trace_id:
-            request.trace_id = f"tr_{uuid.uuid4().hex}"
-            telemetry_bus.initialize_trace(request.trace_id)
-        trace_id = request.trace_id
-        action = self.ACTION_ALIASES.get(request.workflow_action, request.workflow_action)
-        squad = squad_registry.get_squad(CODE_SQUAD_ID) or {}
-        squad_scratchpad.begin(trace_id, CODE_SQUAD_ID, request.user_query)
-        params = request.parameters or {}
-        editor_code = params.get("editor_code")
-        ctx = CodeSquadRunContext(
-            trace_id=trace_id,
-            request=request,
-            code=editor_code if isinstance(editor_code, str) else "",
-            plan=str(params.get("plan") or ""),
-            model=str(params.get("model") or "") or None,
-        )
-        if codebuilder_run_state.get_editor_code(trace_id) is None:
-            codebuilder_run_state.begin(trace_id, ctx.code, request.user_query, action)
-        started = time.perf_counter()
-        telemetry_bus.log_event(
-            trace_id, "RUN_STARTED", "orchestrator", CODE_SQUAD_ID,
-            {"squad_id": CODE_SQUAD_ID, "pattern": squad.get("default_pattern", "sequential")},
-        )
-        status = "success"
-        passed: bool | None = None
-        try:
-            if action == "plan":
-                self.step_plan(ctx)
-            elif action == "build":
-                if not ctx.plan:
-                    stored = code_scratchpad.latest("plan")
-                    ctx.plan = stored["content"] if stored else ""
-                if not self.step_build(ctx):
-                    status = "error"
-            elif action == "test":
-                passed = self.step_test(ctx)
-            elif action == "fix":
-                if ctx.last_test is None and self.step_test(ctx):
-                    passed = True
-                    ctx.notes.append("Tests already pass; no fix was needed.")
-                else:
-                    passed = self._fix_loop(ctx)
-            else:  # all
-                self.step_plan(ctx)
-                if not self.step_build(ctx):
-                    status = "error"
-                else:
-                    passed = self.step_test(ctx) or self._fix_loop(ctx)
-            if passed is False:
-                status = "error"
-            final_answer = self._summary(ctx, action, passed)
-        except PipelineCancelled:
-            status = "cancelled"
-            final_answer = self._summary(ctx, action, None) + "\n\nStopped by user."
-        except Exception as exc:
-            status = "error"
-            final_answer = self._summary(ctx, action, None) + f"\n\nWorkflow failed: {exc}"
-            telemetry_bus.log_event(
-                trace_id, "ERROR", "orchestrator", CODE_SQUAD_ID,
-                {"error": f"Workflow failed: {exc}", "status": "error"},
-            )
-
-        self._note(
-            ctx, "orchestrator", "summary", f"{action.capitalize()} {status}: {request.user_query[:120]}",
-            final_answer, status if status in {"success", "error"} else "nothing_found",
-        )
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        squad_registry.record_squad_run(CODE_SQUAD_ID, status == "success", duration_ms)
-        handoffs = codebuilder_run_state.get_handoffs(trace_id)
-        response = OrchestrationResponse(
-            trace_id=trace_id,
-            pattern=request.pattern or "sequential",
-            query=request.user_query,
-            status=status,
-            final_answer=final_answer,
-            result_payload={
-                "action": action,
-                "plan": ctx.plan,
-                "code": ctx.code,
-                "last_test": ctx.last_test,
-            },
-            execution_trace=ctx.steps,
-        )
-        squad_scratchpad.finish(trace_id, status)
-        # Save before RUN_COMPLETE so the client's result fetch never races a 404.
-        run_results.save(
-            trace_id,
-            {
-                **response.model_dump(),
-                "squad_id": CODE_SQUAD_ID,
-                "agent_stats": summarize_agent_usage(telemetry_bus.get_trace_history(trace_id)),
-                "scratchpad_snapshot": {
-                    "latest_subagent_result": handoffs[-1] if handoffs else {},
-                    "subagent_history": handoffs,
-                },
-            },
-        )
-        telemetry_bus.log_event(
-            trace_id, "RUN_COMPLETE", "orchestrator", CODE_SQUAD_ID,
-            {"status": status, "duration_ms": duration_ms},
-        )
-        telemetry_bus.finish_trace(trace_id)
-        return response
-
-
-# --- Dispatch and background runs ------------------------------------------------------
-
-class PipelineRegistry:
-    """Runs the controlled sequential workflow and handles legacy pattern aliases.
-
-    Requests for ``code-squad`` always go to the Code Development Squad pipeline.
-    """
-
-    PATTERNS: Dict[str, Type[BasePattern]] = {
-        "sequential": SequentialPattern,
-        "lead": LeadPattern,
-    }
-
-    def ensure_runnable(self, pattern_name: str | None) -> str:
-        """The normalized pattern, or ValueError when that pattern has no runner yet."""
-        key = squad_registry.normalize_pattern((pattern_name or "sequential").lower().strip())
-        if key not in self.PATTERNS:
-            raise ValueError(f"'{key}' squads cannot run: no runner is registered for that pattern.")
-        return key
-
-    def get_pattern(self, pattern_name: str | None) -> BasePattern:
-        return self.PATTERNS[self.ensure_runnable(pattern_name)]()
-
-    @staticmethod
-    def resolve_pattern(request: OrchestrationRequest) -> str:
-        """A run's explicit pattern wins; otherwise the registered squad's default applies."""
-        if request.pattern:
-            return squad_registry.normalize_pattern(request.pattern)
-        squad = squad_registry.get_squad(request.squad_id or "") if request.squad_id else None
-        return squad_registry.normalize_pattern(str((squad or {}).get("default_pattern") or "sequential"))
-
-    def run_orchestration(self, request: OrchestrationRequest) -> OrchestrationResponse:
-        # Nearest copy wins: the squad's own copies of its prompts are the ones that run.
-        with library_sources.prefer_folder(squad_library_folder(request.squad_id)):
-            if request.squad_id == CODE_SQUAD_ID:
-                return code_squad_pipeline.run(request)
-            request.pattern = self.resolve_pattern(request)
-            return self.get_pattern(request.pattern).execute(request)
-
-
-def squad_library_folder(squad_id: str | None) -> Path | None:
-    """Where a squad's prompts live: ``library/squads/<id>/`` when it exists, else the folder of
-    the squad's lead (or first member) definition. None when nothing is found."""
-    if not squad_id:
-        return None
-    try:
-        folder = agent_library.LIBRARY_ROOT / "squads" / agent_library.normalize_agent_id(squad_id)
-    except ValueError:
-        return None
-    if folder.is_dir():
-        return folder
-    squad = squad_registry.get_squad(squad_id) or {}
-    for member_id in [squad.get("primary_agent"), *squad.get("subagents", [])]:
-        if not member_id:
-            continue
-        try:
-            kind = agent_library.definition_kind(member_id)
-            if kind:
-                return agent_library._definition_file(kind, member_id).parent
-        except (OSError, ValueError):
-            continue
-    return None
-
-
-class OrchestrationRunService:
-    """Runs one squad workflow at a time and bounds the accepted queue."""
-
-    def __init__(self, max_workers: int = 1, capacity: int = 10):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="orchestration")
-        self._capacity = BoundedSemaphore(capacity)
-
-    def start_rule_flow(self, squad_id: str, query: str, flow: dict,
-                        profiles: dict[str, AgentProfile], max_steps: int) -> dict[str, str]:
-        """Queue a saved rule-based flow on the same worker as existing squads."""
-        if not self._capacity.acquire(blocking=False):
-            raise RunCapacityError("Orchestration capacity is full. Try again after a run completes.")
-        trace_id = f"tr_{uuid.uuid4().hex}"
-        try:
-            telemetry_bus.initialize_trace(trace_id)
-            self._executor.submit(self._run_rule_flow, trace_id, squad_id, query, flow, profiles, max_steps)
-        except Exception:
-            self._capacity.release()
-            raise
-        return {"trace_id": trace_id, "squad_id": squad_id}
-
-    def _run_rule_flow(self, trace_id: str, squad_id: str, query: str, flow: dict,
-                       profiles: dict[str, AgentProfile], max_steps: int) -> None:
-        with library_sources.prefer_folder(squad_library_folder(squad_id)):
-            self._run_rule_flow_in_folder(trace_id, squad_id, query, flow, profiles, max_steps)
-
-    def _run_rule_flow_in_folder(self, trace_id: str, squad_id: str, query: str, flow: dict,
-                                 profiles: dict[str, AgentProfile], max_steps: int) -> None:
-        steps = []
-        current = flow["start"]
-        handoff = ""
-        status = "error"
-        answer = "Workflow did not complete."
-        started = time.monotonic()
-        scratchpad_started = False
-        try:
-            squad_scratchpad.begin(trace_id, squad_id, query)
-            scratchpad_started = True
-            telemetry_bus.log_event(trace_id, "RUN_STARTED", "orchestrator", squad_id,
-                                    {"squad_id": squad_id, "pattern": "rules"})
-            for number in range(1, max_steps + 1):
-                profile = profiles[current]
-                telemetry_bus.log_event(trace_id, "AGENT_MESSAGE", "orchestrator", current,
-                                        {"summary": "Agent step started", "status": "running"})
-                try:
-                    agent = Agent(model=profile.model, tools=[], profile=profile, session=trace_id)
-                    if profile.mode == "agent" and profile.tools:
-                        apply_model_limits(agent, profile, agent.model)
-                        if agent.tools_missing or agent.tools_dropped:
-                            raise ValueError("Model cannot access all configured tools: " +
-                                             ", ".join(agent.tools_missing + agent.tools_dropped))
-                    else:
-                        agent.num_ctx = model_profiles.effective(agent.model)["num_ctx"]
-                    prompt = f"User request:\n{query}"
-                    if handoff:
-                        prompt += f"\n\nPrevious step handoff:\n{handoff}"
-                    session_token = set_current_session_id(trace_id)
-                    try:
-                        with telemetry_bus.agent_context(trace_id, current):
-                            answer = str(agent.think(prompt)).strip()
-                    finally:
-                        reset_current_session_id(session_token)
-                    if not answer:
-                        raise RuntimeError("Agent returned an empty result.")
-                    if agent.failures:
-                        raise RuntimeError(f"Agent reported failures: {agent.failures}")
-                    outcome = "success"
-                except Exception as exc:
-                    outcome = "failure"
-                    answer = f"{type(exc).__name__}: {exc}"
-                steps.append({"step_number": number, "agent_id": current, "status": outcome,
-                              "result": answer})
-                telemetry_bus.log_event(trace_id, "AGENT_MESSAGE", current, "orchestrator",
-                                        {"summary": f"Agent step {outcome}", "status": outcome})
-                handoff = f"Agent: {current}\nOutcome: {outcome}\nResult:\n{answer}"
-                route = next((r for r in flow["routes"] if r["from"] == current and r["on"] == outcome), None)
-                if route is None:
-                    status = "success" if outcome == "success" else "error"
-                    break
-                if number == max_steps:
-                    answer = f"Step limit ({max_steps}) reached before routing to {route['to']}.\n\nLast result:\n{answer}"
-                    status = "error"
-                    break
-                current = route["to"]
-        except Exception as exc:
-            answer = f"Workflow failed: {type(exc).__name__}: {exc}"
-            status = "error"
-        finally:
-            try:
-                if scratchpad_started:
-                    try:
-                        squad_scratchpad.finish(trace_id, status)
-                    except (OSError, ValueError, KeyError) as exc:
-                        status = "error"
-                        answer = f"Could not finish the run scratchpad: {exc}\n\nLast result:\n{answer}"
-                run_results.save(trace_id, {
-                    "trace_id": trace_id, "squad_id": squad_id, "pattern": "rules",
-                    "status": status, "final_answer": answer, "execution_trace": steps,
-                })
-                telemetry_bus.log_event(trace_id, "RUN_COMPLETE", "orchestrator", squad_id,
-                                        {"status": status, "duration_ms": int((time.monotonic() - started) * 1000)})
-                telemetry_bus.finish_trace(trace_id)
-            finally:
-                self._capacity.release()
-
-    def start(self, request: OrchestrationRequest) -> dict[str, str]:
-        """Validate and queue a run; returns its new ``trace_id`` and ``squad_id``."""
-        squad = squad_registry.get_squad(request.squad_id or "")
-        if squad is None:
-            raise ValueError("A registered squad_id is required.")
-        squad_registry._validate_definition(
-            squad["name"], squad["primary_agent"], list(squad.get("subagents") or [])
-        )
-        if request.workflow_action != "all" and squad["squad_id"] != CODE_SQUAD_ID:
-            raise ValueError("Plan, Build, Test, and Fix actions are only available for code-squad.")
-        editor_code = request.parameters.get("editor_code", "")
-        if not isinstance(editor_code, str):
-            raise ValueError("The editor_code parameter must be text.")
-        if len(editor_code.encode("utf-8")) > MAX_EDITOR_CONTENT_BYTES:
-            raise EditorBufferTooLargeError("The CodeBuilder editor buffer exceeds the 1 MB workflow limit.")
-        request.pattern = squad_registry.normalize_pattern(request.pattern or squad["default_pattern"])
-        if squad["squad_id"] != CODE_SQUAD_ID:
-            pipeline_registry.ensure_runnable(request.pattern)
-            if request.pattern == "lead":
-                LeadPattern.pipeline_for(squad)  # refuse a squad with no lead or a broken pipeline up front
-        if not self._capacity.acquire(blocking=False):
-            raise RunCapacityError("Orchestration capacity is full. Try again after a run completes.")
-        request.trace_id = f"tr_{uuid.uuid4().hex}"
-        try:
-            codebuilder_run_state.begin(
-                request.trace_id,
-                editor_code,
-                user_query=request.user_query,
-                workflow_action=request.workflow_action,
-                editor_path=str(request.parameters.get("editor_path") or ""),
-            )
-            telemetry_bus.initialize_trace(request.trace_id)
-            self._executor.submit(self._run_background, request)
-        except Exception:
-            # If trace initialization fails, do not leave a stale editor buffer behind.
-            codebuilder_run_state.discard(request.trace_id)
-            self._capacity.release()
-            raise
-        return {"trace_id": request.trace_id, "squad_id": squad["squad_id"]}
-
-    def _run_background(self, request: OrchestrationRequest) -> None:
-        trace_id = request.trace_id or ""
-        try:
-            pipeline_registry.run_orchestration(request)
-        except Exception:
-            if squad_scratchpad.get(trace_id) is not None:
-                squad_scratchpad.finish(trace_id, "error")
-            history = telemetry_bus.get_trace_history(trace_id)
-            run_results.save(
-                trace_id,
-                {
-                    "trace_id": request.trace_id,
-                    "squad_id": request.squad_id,
-                    "status": "error",
-                    "final_answer": "Workflow failed. See the execution trace for details.",
-                    "result_payload": None,
-                    "execution_trace": [],
-                },
-            )
-            if not any(event["event_type"] == "RUN_COMPLETE" for event in history):
-                receiver = request.squad_id or "orchestrator"
-                telemetry_bus.log_event(
-                    trace_id, "ERROR", "orchestrator", receiver,
-                    {"error": "Orchestration execution failed", "status": "error"},
-                )
-                telemetry_bus.log_event(
-                    trace_id, "RUN_COMPLETE", "orchestrator", receiver,
-                    {"status": "error", "duration_ms": 0},
-                )
-                telemetry_bus.finish_trace(trace_id)
-        finally:
-            self._capacity.release()
-
-
-telemetry_bus = TelemetryBus()
-run_results = OrchestrationRunResults()
-codebuilder_run_state = CodeBuilderRunState()
-squad_registry = SquadRegistry()
-code_handoffs = CodeHandoffNormalizer()
-subagent_runner = SubAgentRunner()
-rag_retriever = RagRetriever()
-code_squad_pipeline = CodeSquadPipeline()
-pipeline_registry = PipelineRegistry()
-run_service = OrchestrationRunService()
-
-
-def _announce_scratchpad_entry(run_id: str, entry: dict[str, Any], version: int, active: bool) -> None:
-    """SCRATCHPAD_ENTRY on the run's stream for each entry posted while the run is active."""
-    if active and telemetry_bus.has_trace(run_id):
-        telemetry_bus.log_event(run_id, "SCRATCHPAD_ENTRY", entry.get("author") or "orchestrator", "scratchpad", {
-            "entry_id": entry.get("id"), "kind": entry.get("kind"), "author": entry.get("author"),
-            "version": version,
-        })
-
-
-squad_scratchpad.add_listener(_announce_scratchpad_entry)
-
+        self._step_status(ctx, "test", "running", attempt
+... <truncated> ...
 ````
 
 ## `orchestration/schemas_orchestration.py`
@@ -46157,6 +52109,48 @@ class CodeSquadRunContext:
     @property
     def query(self) -> str:
         return self.request.user_query
+
+
+class MicroExpectation(BaseModel):
+    """A test condition's expected input and output. Every field is optional."""
+
+    tool: Optional[str] = Field(default=None, max_length=80, description="The tool the micro agent should call")
+    args: dict[str, str] = Field(default_factory=dict, description="Each argument should contain this text")
+    answer_contains: List[str] = Field(default_factory=list, max_length=20, description="Each should be in the answer")
+    status: Optional[Literal["pass", "fail", "error"]] = Field(default=None, description="The verdict it should end with")
+
+
+class MicroToolCheckRequest(BaseModel):
+    """Run one micro agent tool check (novous_steps bridge) for development."""
+
+    task: str = Field(..., min_length=1, max_length=2000, description="What the micro agent should find out")
+    tools: List[str] = Field(..., min_length=1, max_length=8, description="Tool names it may call")
+    model: Optional[str] = Field(default=None, max_length=120, description="Ollama model; Novous's default if empty")
+    expect: Optional[MicroExpectation] = Field(default=None, description="Compare the run with this test condition")
+
+
+class MicroTestCase(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    task: str = Field(..., min_length=1, max_length=2000)
+    tools: List[str] = Field(..., min_length=1, max_length=8)
+    expect: MicroExpectation = Field(default_factory=MicroExpectation)
+
+
+class MicroTestCases(BaseModel):
+    cases: List[MicroTestCase] = Field(default_factory=list, max_length=100)
+
+
+class MicroAgentText(BaseModel):
+    yaml: str = Field(..., min_length=1, max_length=20_000, description="A micro agent definition in YAML")
+    squad_id: Optional[str] = Field(default=None, max_length=64, description="Save in this squad's micro/ folder")
+
+
+class MicroAgentTest(BaseModel):
+    micro_id: Optional[str] = Field(default=None, max_length=64)
+    yaml: Optional[str] = Field(default=None, max_length=20_000, description="Test unsaved YAML instead of a saved one")
+    squad_id: Optional[str] = Field(default=None, max_length=64)
+    work: str = Field(default="", max_length=20_000, description="A result to check (what a sub-agent would reply)")
+    task: str = Field(default="", max_length=2000)
 
 ```
 
@@ -46283,6 +52277,11 @@ __all__ = [
     "start_document_scanner",
     "start_scan",
 ]
+
+```
+
+## `ragMemory/instructions_for_mcp.md`
+```markdown
 
 ```
 
@@ -47024,7 +53023,7 @@ async def api_rag_proxy(path: str, request: Request):
 
 ```
 
-## `scratchpadMemory/README.md`
+## `scratchpadMemory/README-scratchpad.md`
 ```markdown
 # Agent scratchpad
 
@@ -47692,7 +53691,8 @@ class SquadScratchpadService:
     MAX_CONTENT_CHARS = CodeScratchpadService.MAX_CONTENT_CHARS
     # Lead-driven squads add the context each model call received, Lead decisions, task
     # assignments and member results. The coding scratchpad's kinds are unchanged.
-    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result"}
+    # "check": what a sub-agent's micro agents (or the Lead's micro pairs) concluded about a result.
+    KINDS = CodeScratchpadService.KINDS | {"context", "decision", "task", "result", "check"}
 
     def __init__(self):
         self._lock = threading.RLock()
@@ -48264,6 +54264,8 @@ with module-level singletons).
 - core_engine/: agent runtime, tool catalog, model integration and chat APIs
 - orchestration/: squad execution (ordered and Lead-driven: the LeadPattern decision cycle with schema-enforced JSON decisions, a per-squad pipeline graph, limits and timeouts), deterministic RAG retriever, the Code Development Squad pipeline, squad registry, live telemetry (SSE) and the pipeline registry
 - squads/: squad definitions, squad folders (library/squads/<id>/squad.json is the definition) and the Squad folders builder's one-call save, trash and drafts
+- novous_steps/: standard-library-only checks on what models produce (tool specs read from docstrings, input/output/claims checks, the micro agent <-> Python bridge with one error policy) and the built-in pipeline steps (Check citations, Build references); Novous imports novous_steps.interface only
+- micro_agents/: micro agents - one-job LLM helpers defined in YAML (library/micro_agents/), attached to sub-agents (in parallel) and to the Lead (in pairs), every answer checked in Python - and the categorised micro tools (micro_agents/micro_tools/); Novous imports micro_agents.interface only
 - library/: the one agent library - agents (.md) and sub-agents (.yaml) in squads/<squad>/, agents/<name>/ and uncategorized/ subfolders, plus extra source folders from library_paths.json; nearest copy of a shared sub-agent wins
 - editor/: workspace file operations and the editor session event bus (REST + WebSocket)
 - ragMemory/: doorway to the standalone RAG-Memory app (C:\\Rag-memory): knowledge functions and /api/rag/* proxied to its daemon
@@ -48786,6 +54788,7 @@ def parse_prompt_starter_agent(content: str) -> dict:
         raise ValueError("Unregistered tools: " + ", ".join(missing_tools))
 
     remind_every_turn = bool(metadata.get("remind_every_turn", False))
+    require_tool_call = bool(metadata.get("require_tool_call", False))
     tool_reminder = metadata.get("tool_reminder", "") or ""
     if not isinstance(tool_reminder, str):
         raise ValueError("tool_reminder must be text.")
@@ -48801,6 +54804,7 @@ def parse_prompt_starter_agent(content: str) -> dict:
         "tools": tools,
         "remind_every_turn": remind_every_turn,
         "tool_reminder": tool_reminder.strip(),
+        "require_tool_call": require_tool_call,
         "prompt": prompt,
     }
 
@@ -50010,6 +56014,8 @@ ROLE:
   information logically to ensure efficient and successful outcomes. You serve as
   the foundational thinking and strategic planning engine for any complex project
   or inquiry.
+- researcher that will look in agent scratchpad take in inquiry use search tool and
+  deliver the tools result to the lead agent
 SIGNATURE:
 - Title Goal Definition
 SKILLS:
@@ -50193,6 +56199,12 @@ def api_delete_squad_draft(squad_id: str):
     return {"deleted": _invoke(squad_manager.delete_draft, squad_id)}
 
 
+@router.get("/api/novous-steps/{step_id}/code")
+def api_novous_step_code(step_id: str):
+    """The Python a Novous step runs (shown read-only in the Squad folders inspector)."""
+    return _invoke(squad_architect.step_code, step_id)
+
+
 @router.post("/api/squads/rename")
 def api_rename_squad(req: SquadRenameRequest):
     return _invoke(squad_manager.rename_squad, req.name, req.new_name)
@@ -50351,6 +56363,9 @@ DRAFT_MAX_BYTES = 2_000_000
 
 # Ranges for per-node settings and run limits a pipeline may override.
 NODE_LIMITS = {"max_calls": (1, 20), "timeout_s": (10, 3600)}
+# Micro agents attached in the diagram (pipeline.micro): up to this many per sub-agent, run in
+# parallel on its turn, and up to this many pairs for the Lead.
+MICRO_PER_MEMBER, MICRO_PAIRS_PER_LEAD = 4, 3
 PIPELINE_LIMITS = {
     "max_cycles": (1, 50),
     "max_invalid_retries": (0, 5),
@@ -50388,12 +56403,18 @@ def normalize_pipeline(raw: dict[str, Any] | None) -> dict[str, Any]:
     edges = [list(edge) if isinstance(edge, (list, tuple)) else edge for edge in raw.get("edges") or []]
     limits = raw.get("limits") or {}
     layout = raw.get("layout") or {}
-    return {
+    shaped = {
         "nodes": nodes,
         "edges": edges,
         "limits": dict(limits) if isinstance(limits, dict) else limits,
         "layout": dict(layout) if isinstance(layout, dict) else layout,
     }
+    micro = raw.get("micro")
+    if micro:  # micro agents attached to sub-agents (lists of ids) and to the Lead (pairs)
+        shaped["micro"] = ({key: [list(entry) if isinstance(entry, (list, tuple)) else entry for entry in value]
+                            if isinstance(value, list) else value for key, value in micro.items()}
+                           if isinstance(micro, dict) else micro)
+    return shaped
 
 
 def _reachable(pairs: list[tuple[str, str]]) -> set[str]:
@@ -50411,7 +56432,53 @@ def _is_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str]) -> list[str]:
+def validate_micro(micro: Any, lead: str, members: list[str], micro_ids: Any = None,
+                   step_ids: Any = ()) -> list[str]:
+    """Rules for pipeline.micro: {sub-agent: [micro id, ...]} and {lead: [[id, id], ...]} (pairs).
+    ``micro_ids``: the known definitions (None skips that check); ``step_ids``: Novous steps, which
+    take no micro agents."""
+    if micro in (None, {}):
+        return []
+    if not isinstance(micro, dict):
+        return ["Micro agents must map a sub-agent or the Lead to a list."]
+    errors: list[str] = []
+    known = set(micro_ids) if micro_ids is not None else None
+    for target, entries in micro.items():
+        if not isinstance(entries, list):
+            errors.append(f"Micro agents of '{target}' must be a list.")
+            continue
+        if target == lead and lead:
+            if len(entries) > MICRO_PAIRS_PER_LEAD:
+                errors.append(f"The Lead can have at most {MICRO_PAIRS_PER_LEAD} micro pairs.")
+            ids = []
+            for entry in entries:
+                if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(x, str) and x for x in entry)):
+                    errors.append("Each of the Lead's micro agents is a pair: exactly two micro agent ids.")
+                    continue
+                ids.extend(entry)
+        elif target in members:
+            if target in step_ids:
+                errors.append(f"'{target}' is a Novous step and takes no micro agents.")
+                continue
+            if len(entries) > MICRO_PER_MEMBER:
+                errors.append(f"'{target}' can have at most {MICRO_PER_MEMBER} micro agents.")
+            if not all(isinstance(x, str) and x for x in entries):
+                errors.append(f"Micro agents of '{target}' must be micro agent ids.")
+                continue
+            if len(set(entries)) != len(entries):
+                errors.append(f"'{target}' has the same micro agent twice.")
+            ids = list(entries)
+        else:
+            errors.append(f"Micro agents are attached to '{target}', which is not the Lead or a sub-agent of this squad.")
+            continue
+        unknown = sorted({x for x in ids if known is not None and x not in known})
+        if unknown:
+            errors.append(f"Unknown micro agent{'s' if len(unknown) != 1 else ''} on '{target}': {', '.join(unknown)}.")
+    return errors
+
+
+def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str], micro_ids: Any = None,
+                      step_ids: Any = ()) -> list[str]:
     """Every rule a pipeline breaks, as user-facing messages (empty when it is valid)."""
     nodes, edges = pipeline.get("nodes"), pipeline.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
@@ -50483,6 +56550,7 @@ def validate_pipeline(pipeline: dict[str, Any], lead: str, members: list[str]) -
         for point in layout.values()
     ):
         errors.append("Pipeline layout must map node ids to {x, y} positions.")
+    errors.extend(validate_micro(pipeline.get("micro"), lead, members, micro_ids, step_ids))
     return list(dict.fromkeys(errors))
 
 
@@ -50764,31 +56832,55 @@ each concern; it never runs an LLM itself:
 - registered tools                 -> ``core_engine.tool_catalog``
 """
 
+import inspect
 import json
 import re
+import textwrap
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from novous_steps import interface as novous_steps
 from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
 from orchestration.logic_orchestration import (
-    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, squad_registry,
+    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, LeadPattern, SequentialPattern, squad_registry,
 )
 
 # Steps Novous runs itself (no agent file, no tools): programmatic steps and, in Lead squads,
 # the knowledge search.
 NOVOUS_STEP_IDS = frozenset(PROGRAMMATIC_SQUAD_STEPS) | frozenset(LEAD_NOVOUS_STEPS)
+
+
+def micro_ids(squad_id: str | None) -> list[str]:
+    """The micro agents a squad can attach: shared ones and the squad's own."""
+    from orchestration.logic_orchestration import micro_host
+
+    try:
+        return list(micro_host.definitions(squad_id or None))
+    except ValueError:
+        return list(micro_host.definitions(None))
 # How the builder shows them (the same words as squads/pipeline_model.js NOVOUS_STEPS).
 NOVOUS_STEP_INFO = {
     "questionnaire": ("Ask the user", "Novous step: asks the user the questions the Lead writes in its task "
                                       "(one per line) in a pop-up and passes the answers on."),
     "rag-retriever": ("Knowledge search", "Novous step: searches the knowledge base with the Lead’s task text "
                                          "as the query and passes the matching passages on."),
+    "save-file": ("Save to file", "Novous step: saves the previous step’s full result as a .txt file in "
+                                  "squad_reports/, named from the user’s request and today’s date."),
+    # The standalone steps (novous_steps/) describe themselves.
+    **{step_id: (module.NAME, module.SUMMARY) for step_id, module in novous_steps.STEPS.items()},
 }
+# The Python behind the Novous steps that are still part of LeadPattern, for "View Python code".
+BUILT_IN_STEP_CODE = {
+    "questionnaire": ("_ask_user", "parse_questions", "questionnaire_window"),
+    "rag-retriever": ("_search_knowledge", "passages_text"),
+    "save-file": ("_save_file", "last_work", "report_file_name", "plain_text"),
+}
+REPO_ROOT = Path(__file__).resolve().parent.parent
 from squads.logic_squad_folders import (
     DEFINITION_FILE, derive_linear_pipeline, normalize_pipeline, squad_manager, validate_pipeline,
 )
@@ -51139,11 +57231,38 @@ class SquadArchitect:
             "registered": registered is not None,
             "builtin": squad_id in squad_manager.builtin_ids(),
             "dedicated_pipeline": squad_id == CODE_SQUAD_ID,
-            "pipeline_errors": validate_pipeline(pipeline, lead, members) if (lead or members) else [],
+            "pipeline_errors": validate_pipeline(pipeline, lead, members, micro_ids(squad_id), NOVOUS_STEP_IDS)
+            if (lead or members) else [],
             "nodes": nodes,
             "version": squad_manager.definition_version(squad_id),
             "draft": squad_manager.read_draft(squad_id),
         }
+
+    def step_code(self, step_id: str) -> dict[str, Any]:
+        """The Python a Novous step runs, for the builder's "View Python code": a standalone step's
+        module and the package modules it uses, or the LeadPattern methods of a built-in one."""
+        step_id = str(step_id or "").strip()
+        name = NOVOUS_STEP_INFO.get(step_id, (step_id, ""))[0]
+        module = novous_steps.get(step_id)
+        if module is not None:
+            files = [{"path": path.relative_to(REPO_ROOT).as_posix(), "code": path.read_text(encoding="utf-8")}
+                     for path in novous_steps.source_files(step_id)]
+            return {"id": step_id, "name": name, "standalone": True, "files": files,
+                    "note": "Standalone module: standard library only, no Novous imports, so it can be copied "
+                            "out with the squad. Novous calls run() with the run's data."}
+        if step_id in BUILT_IN_STEP_CODE or step_id in PROGRAMMATIC_SQUAD_STEPS:
+            owner, names = (LeadPattern, BUILT_IN_STEP_CODE[step_id]) if step_id in BUILT_IN_STEP_CODE \
+                else (SequentialPattern, (PROGRAMMATIC_SQUAD_STEPS[step_id],))
+            parts = []
+            for method in names:
+                lines, start = inspect.getsourcelines(getattr(owner, method))
+                parts.append(f"# {owner.__name__}.{method} (line {start})\n{textwrap.dedent(''.join(lines)).rstrip()}")
+            path = Path(inspect.getsourcefile(owner)).resolve().relative_to(REPO_ROOT).as_posix()
+            return {"id": step_id, "name": name, "standalone": False,
+                    "files": [{"path": path, "code": "\n\n\n".join(parts) + "\n"}],
+                    "note": f"Built into Novous ({owner.__name__} in {path}); it uses Novous services, so it is "
+                            "not a standalone module yet."}
+        raise FileNotFoundError(f"No Python code is registered for the step '{step_id}'.")
 
     def _folder_node(self, folder: Path, agent_id: str) -> dict[str, Any]:
         if agent_id in NOVOUS_STEP_IDS:
@@ -51156,12 +57275,18 @@ class SquadArchitect:
         kind = agent_library.definition_kind(agent_id)
         path = agent_library._definition_file(kind, agent_id)
         if kind == "prompt":
-            model = agent_library.load_agent_definition_from_md(path).model
+            extras = agent_library.load_agent_definition_from_md(path)
+            model, settings = extras.model, extras.extras
         else:
-            model = str(agent_library.parse_subagent_yaml(agent_id)[0].get("model") or "")
+            settings = agent_library.parse_subagent_yaml(agent_id)[0]
+            model = str(settings.get("model") or "")
         return {
             **node, "model": model, "prompt": self.get_agent_prompt(agent_id) or "",
             "in_folder": path.parent.resolve() == folder.resolve(),
+            # Tool-use settings, shown and edited in the Squad Prompt Starter's Setup tab.
+            "remind_every_turn": bool(settings.get("remind_every_turn", False)),
+            "tool_reminder": str(settings.get("tool_reminder") or ""),
+            "require_tool_call": bool(settings.get("require_tool_call", False)),
         }
 
     def save_folder(self, squad_id: str, draft: SquadFolderSave) -> dict[str, Any]:
@@ -51319,10 +57444,17 @@ class SquadArchitect:
             unknown = tool_catalog.unknown_tool_names([tool for tool in agent.tools if tool != "call_subagent"])
             if unknown:
                 errors.append(f"{label}: unregistered tools {', '.join(unknown)}.")
+            wants_reminder = bool(agent.remind_every_turn) or bool((agent.tool_reminder or "").strip())
             if kind == "subagent" and agent.agent_id in NOVOUS_STEP_IDS:
                 if agent.tools:
                     errors.append(f"{label} is a programmatic step and takes no tools.")
+                if wants_reminder or agent.require_tool_call:
+                    errors.append(f"{label} is a programmatic step and takes no reminder or tool settings.")
                 continue
+            if agent.require_tool_call and kind == "prompt":
+                errors.append(f"{label}: the Lead has no tools, so it cannot require a tool call.")
+            elif agent.require_tool_call and not agent.tools:
+                errors.append(f"{label}: 'Require a tool call' needs at least one tool.")
             local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
             source = None
             if agent.renamed_from and agent.renamed_from != agent.agent_id:
@@ -51355,7 +57487,8 @@ class SquadArchitect:
         member_ids = [member.agent_id for member in draft.members]
         raw = draft.pipeline.model_dump() if draft.pipeline else derive_linear_pipeline(member_ids)
         pipeline = normalize_pipeline(raw)
-        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids))
+        errors.extend(validate_pipeline(pipeline, draft.lead.agent_id, member_ids, micro_ids(folder.name),
+                                        NOVOUS_STEP_IDS))
         if errors:
             raise ValueError("; ".join(dict.fromkeys(errors)))
         return plan, pipeline
@@ -51372,10 +57505,10 @@ class SquadArchitect:
                 "", body, "",
             ])
         else:
-            text = self._render_subagent({
+            text = self._render_subagent(self._with_tool_settings({
                 "id": agent.agent_id, "name": name, "description": description, "type": "subagent",
                 "mode": "agent", "model": model, "environment": "workspace", "version": 1, "tools": [],
-            }, body)
+            }, agent), body)
         with path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(text)
 
@@ -51391,6 +57524,7 @@ class SquadArchitect:
             data.update({"id": agent.agent_id, "name": name, "description": description})
             if agent.model:
                 data["model"] = agent.model
+            data = self._with_tool_settings(data, agent)
             prompt = body if agent.prompt is None else agent.prompt.strip("\n")
             path.write_text(self._render_subagent(data, prompt), encoding="utf-8", newline="")
             return
@@ -51407,6 +57541,22 @@ class SquadArchitect:
             prefix, _, layout = agent_library._split_prompt_body("prompt", lines)
             lines = agent_library._join_prompt_body(prefix, ["", *agent.prompt.strip("\n").splitlines()], layout)
         path.write_text(newline.join(lines) + newline, encoding="utf-8", newline="")
+
+    @staticmethod
+    def _with_tool_settings(data: dict[str, Any], agent: FolderAgentDraft) -> dict[str, Any]:
+        """A sub-agent's YAML with the draft's tool-use settings; a setting left as None is kept."""
+        data = dict(data)
+        if agent.remind_every_turn is not None:
+            data["remind_every_turn"] = bool(agent.remind_every_turn)
+        if agent.tool_reminder is not None:
+            reminder = agent.tool_reminder.strip()
+            if reminder:
+                data["tool_reminder"] = reminder
+            else:
+                data.pop("tool_reminder", None)
+        if agent.require_tool_call is not None:
+            data["require_tool_call"] = bool(agent.require_tool_call)
+        return data
 
     @staticmethod
     def _render_subagent(meta: dict[str, Any], body: str) -> str:
@@ -51466,7 +57616,7 @@ squad_architect = SquadArchitect()
 ```python
 """Data contracts for squad-folder management."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -51493,6 +57643,12 @@ class FolderAgentDraft(BaseModel):
         default=None, max_length=100_000,
         description="Prompt body; None keeps an existing agent's prompt and is not allowed for a new agent",
     )
+    # Tool-use settings for a sub-agent (None keeps what its file has): the reminder appended to its
+    # message every turn, and require_tool_call (a reply without a tool call gets a correction, then a
+    # fresh retry, then the task fails).
+    remind_every_turn: Optional[bool] = None
+    tool_reminder: Optional[str] = Field(default=None, max_length=2000)
+    require_tool_call: Optional[bool] = None
     renamed_from: Optional[str] = Field(
         default=None, max_length=64,
         description="The saved id this agent had: its file in this squad's folder is renamed to agent_id "
@@ -51511,6 +57667,8 @@ class PipelineDraft(BaseModel):
     edges: List[List[str]] = Field(default_factory=list, max_length=80)
     limits: Dict[str, int] = Field(default_factory=dict)
     layout: Dict[str, Dict[str, float]] = Field(default_factory=dict)
+    # Micro agents attached in the diagram: {sub-agent id: [micro id, ...]} and {lead id: [[id, id], ...]}.
+    micro: Dict[str, List[Union[str, List[str]]]] = Field(default_factory=dict)
 
 
 class SquadFolderSave(BaseModel):
@@ -52541,7 +58699,47 @@ class ToolWorkbench:
         from tools.logic_tools import tool_registry
 
         tool = tool_registry.get_tool_source(name)
-        return {**tool, "test_source": self.strip_tool_decorator(tool["source"])}
+        source = self.plugin_test_source(tool.get("path", ""), name) or tool["source"]
+        return {**tool, "test_source": self.strip_tool_decorator(source)}
+
+    def plugin_test_source(self, rel_path: str, name: str) -> str | None:
+        """For a tool that lives in its own plugin file (tools/<file>.py), the code it needs to run
+        alone: the file's imports, constants and helpers plus this tool's function. The file's other
+        @tool functions and the ``tool`` import (which the bare test interpreter cannot load) are
+        left out, so this tool is the first public function. None for any other tool."""
+        from core_engine.logic_core_engine import tool_catalog
+
+        path = (self.env.PROJECT_ROOT / rel_path).resolve()
+        tools_dir = tool_catalog.TOOLS_DIR.resolve()
+        if (path.parent != tools_dir or path.suffix != ".py" or path.name.startswith("_")
+                or path.name in tool_catalog.NON_PLUGIN_FILES or path.name == "promoted_tools.py"):
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError):
+            return None
+        lines = text.splitlines()
+
+        def is_tool(node) -> bool:
+            for decorator in getattr(node, "decorator_list", []):
+                target = decorator.func if isinstance(decorator, ast.Call) else decorator
+                if isinstance(target, ast.Name) and target.id == "tool":
+                    return True
+            return False
+
+        kept, found = [], False
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == "core_engine.logic_core_engine" \
+                    and all(alias.name == "tool" for alias in node.names):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_tool(node):
+                if node.name != name:
+                    continue
+                found = True
+            start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+            kept.append("\n".join(lines[start - 1:node.end_lineno]))
+        return "\n\n".join(kept) + "\n" if found else None
 
     def strip_tool_decorator(self, source: str) -> str:
         """Drop @tool decorators so the code runs in the bare test interpreter."""
@@ -57431,6 +63629,9 @@ class TestToolsInterface(unittest.TestCase):
                 "list_knowledge_branch_documents",
                 "read_knowledge_branch_document",
                 "ask_user_window",  # promoted custom tool in tools/promoted_tools.py
+                "internet_Search_URL_finder",  # tools/web_tools.py
+                "scrape_urls",
+                "factual_lookup",
             },
         )
         self.assertGreater(len(tool_catalog.list_tools()), len(names))
@@ -57510,6 +63711,7 @@ class TestSquadFolderRoutes(unittest.TestCase):
                 "/api/squads/create",
                 "/api/squads/rename",
                 "/api/squads/delete",
+                "/api/novous-steps/{step_id}/code",  # the builder's "View Python code"
             },
         )
 
@@ -58781,6 +64983,1591 @@ def test_routes_add_list_and_call(tiny_server):
     finally:
         mcp_hub.shutdown()
         mcp_hub.connections.clear()
+
+```
+
+## `tests/test_micro_agents.py`
+````python
+"""The micro agents component (micro_agents/): definitions in YAML, the generic prompt, checkers,
+editors and finders checked by Python, groups run in parallel for a sub-agent, and pairs for the Lead."""
+
+import ast
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import micro_agents
+from micro_agents import interface as micro
+from novous_steps import interface as steps
+
+LIBRARY = Path(__file__).resolve().parent.parent / "library" / "micro_agents"
+KNOWN = {"factual_lookup", "scrape_urls"} | set(micro.MICRO_TOOLS)
+FOUND = json.dumps({"query": "transistor", "source": "wikipedia", "results": [
+    {"title": "Transistor", "url": "https://en.wikipedia.org/wiki/Transistor",
+     "text": "The first working transistor was a point-contact transistor invented in 1947 by John Bardeen."}]})
+WORK = ("TITLE: Transistors\n\nINTRODUCTION\nThe transistor was invented in 1950 by John Bardeen at Bell Labs. "
+        "it changed electronics.\nfactual_lookup returned one article about the Transistor.\n\nREFERENCES\nX. (n.d.).")
+
+
+class Host:
+    """A scripted host: each model gets replies from its own queue."""
+
+    default_model = "scripted"
+
+    def __init__(self, replies=None, outputs=None, delay=0.0):
+        self.replies = {key: list(value) for key, value in (replies or {}).items()}
+        self.outputs = list(outputs or [])
+        self.delay = delay
+        self.asked = []
+        self.lock = threading.Lock()
+
+    def ask_for(self, model):
+        def ask(messages, schema):
+            time.sleep(self.delay)
+            with self.lock:
+                self.asked.append((model, [dict(m) for m in messages], schema))
+                item = self.replies[model].pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return ask
+
+    def call_tool(self, name, args):
+        return self.outputs.pop(0)
+
+    def tool_spec(self, name):
+        if name in micro.MICRO_TOOLS:
+            return micro.micro_tool_spec(name)
+        from tools import web_tools
+        import inspect
+        func = getattr(web_tools, name)
+        params = [(n, p.default is inspect.Parameter.empty) for n, p in inspect.signature(func).parameters.items()]
+        return steps.tool_spec(name, inspect.getdoc(func), params)
+
+    def tool_exists(self, name):
+        return name in KNOWN
+
+
+def defn(**fields):
+    base = {"id": "t", "name": "Tester", "role": "checker", "focus": "Check one thing.", "tools": [], "input": "work",
+            "model": "m"}
+    base.update(fields)
+    result = micro.validate_text(json.dumps(base), lambda t: t in KNOWN)
+    assert result["ok"], result["problems"]
+    return result["definition"]
+
+
+# --- The component's rules -----------------------------------------------------------------------
+
+def test_the_component_imports_only_the_stdlib_yaml_and_novous_steps():
+    allowed = set(sys.stdlib_module_names) | {"__future__", "yaml", "novous_steps"}
+    for path in Path(micro_agents.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                     else [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else [])
+            outside = [n for n in names if n.split(".")[0] not in allowed]
+            assert not outside, f"{path.name} imports {outside}"
+
+
+def test_the_built_ins_and_the_template_are_valid():
+    defs = micro.load([LIBRARY], lambda t: t in KNOWN)
+    assert set(defs) >= {"tool-call-tester", "fact-checker", "code-reviewer", "editor"}
+    assert "my-micro-agent" not in defs, "the _template file is not a definition"
+    template = micro.validate_text(micro.template_text(LIBRARY), lambda t: t in KNOWN)
+    assert template["ok"] and template["definition"].tools == ["factual_lookup", "verify_numbers", "check_links"]
+    assert template["definition"].always_run == ["verify_numbers", "check_links"]
+
+
+def test_validation_names_each_problem():
+    result = micro.validate_text("id: Bad Id\nrole: boss\ntools: [a, b, c, d, e, f]\ninput: everything\nmax_items: 50\n",
+                                 lambda t: False)
+    assert not result["ok"]
+    problems = "\n".join(result["problems"])
+    for part in ("id:", "name:", "role:", "focus:", "tools: at most 5", "unknown tools a, b, c, d, e, f", "input:",
+                 "max_items:"):
+        assert part in problems
+    assert micro.validate_text("- not\n- a mapping")["problems"] == [
+        "A micro agent definition is a YAML mapping (key: value lines)."]
+    finder = micro.validate_text("id: f\nname: F\nrole: finder\nfocus: Find.\n")
+    assert "tools: a finder needs at least one tool." in finder["problems"]
+
+
+def test_save_load_and_delete(tmp_path):
+    text = "id: brief-checker\nname: Brief checker\nrole: checker\nfocus: Check it is short.\nexample: x\n"
+    saved, warnings = micro.save_text(text, tmp_path)
+    assert saved.id == "brief-checker" and (tmp_path / "brief-checker.yaml").read_text(encoding="utf-8") == text
+    assert micro.get("brief-checker", [tmp_path]).focus == "Check it is short."
+    with pytest.raises(ValueError):
+        micro.save_text("id: x\n", tmp_path)
+    assert micro.delete("brief-checker", tmp_path) and not micro.delete("brief-checker", tmp_path)
+    assert not micro.delete("../x", tmp_path)
+
+
+def test_the_generic_prompt_is_filled_from_the_definition():
+    fact = micro.load([LIBRARY], lambda t: t in KNOWN)["fact-checker"]
+    text = micro.build_prompt(fact)
+    assert text.startswith("# Fact checker\n\n## Your one job\nCheck that this one claim is supported")
+    assert "One item at a time: one sentence from the sub-agent's result that states a fact" in text
+    assert ("Python already ran verify_numbers, check_links, search_evidence for you; their results are in the Evidence. "
+            "You may call factual_lookup once to find more evidence.") in text
+    assert '"verdict": "pass" | "fail" | "unclear"' in text and "{" + "focus}" not in text
+    own = defn(prompt="Only {focus} Answer {answer_shape}. Keep {braces}.")
+    assert micro.build_prompt(own) == ('Only Check one thing. Answer {"verdict": "pass" | "fail" | "unclear", "reason": '
+                                       '"one sentence", "quotes": ["exact words from the item or evidence"]}. Keep {braces}.')
+
+
+# --- Items ----------------------------------------------------------------------------------------
+
+def test_items_by_input_kind():
+    claims = micro.items_for(defn(input="claims"), WORK)
+    assert [i.text for i in claims] == ["The transistor was invented in 1950 by John Bardeen at Bell Labs.",
+                                        "factual_lookup returned one article about the Transistor."], \
+        "headings, the REFERENCES list and sentences stating no fact are left out"
+    split = micro.items_for(defn(input="claims"), "Leslie et al. (2022) found 12 particles. J. Smith agreed with them in 2023.")
+    assert [i.text for i in split] == ["Leslie et al. (2022) found 12 particles.", "J. Smith agreed with them in 2023."], \
+        "a sentence does not end after 'et al.' or an initial"
+    calls = micro.items_for(defn(input="tool_calls"), WORK.replace("factual_lookup", "scrape_urls"),
+                            tool_results=[("factual_lookup", FOUND), ("read_squad_scratchpad", "notes")],
+                            known_tools=KNOWN)
+    assert [(i.label, i.verdict) for i in calls] == [("claimed scrape_urls", "fail"), ("factual_lookup result 1", "")]
+    assert calls[1].evidence == FOUND, "notepad reads are not tool evidence"
+    code = micro.items_for(defn(input="code"), "Here:\n```python\ndef f(x):\n    return 1 / x\n```\nand\n```\nprint(1)\n```")
+    assert [i.text for i in code] == ["def f(x):\n    return 1 / x", "print(1)"]
+    assert micro.items_for(defn(input="task"), "w", task="Find X")[0].text == "Find X"
+
+
+# --- One micro agent ------------------------------------------------------------------------------
+
+def test_a_checker_must_quote_its_evidence_and_is_sent_back_once():
+    host = Host({"m": [{"verdict": "fail", "reason": "wrong year", "quotes": ["invented in 1951"]},
+                       {"verdict": "fail", "reason": "the evidence says 1947", "quotes": ["invented in 1947"]}]})
+    item = micro.MicroItem("claim 1", "The transistor was invented in 1950.", evidence=FOUND)
+    result = micro.run_micro(defn(), [item], host)
+    assert result.status == "fail" and result.items[0]["reason"] == "the evidence says 1947"
+    assert result.items[0]["attempts"] == 2
+    sent_back = host.asked[1][1][-1]["content"]
+    assert '"status": "fail"' in sent_back and "invented in 1951" in sent_back
+    steps_seen = [(s["step"], s["attempt"]) for s in result.trace]
+    assert steps_seen == [("ask_answer", 1), ("check_answer", 1), ("ask_answer", 2), ("check_answer", 2)]
+    assert result.trace[0]["sent"][0]["role"] == "system" and result.trace[0]["sent"][0]["content"].startswith("# Tester")
+
+
+def test_unclear_needs_no_quote_and_two_bad_answers_end_in_error():
+    assert micro.run_micro(defn(), [micro.MicroItem("i", "x")],
+                           Host({"m": [{"verdict": "unclear", "reason": "no evidence", "quotes": []}]})).status == "unclear"
+    bad = {"verdict": "pass", "reason": "fine", "quotes": []}
+    result = micro.run_micro(defn(), [micro.MicroItem("i", "x")], Host({"m": [bad, ValueError("x")]}))
+    assert result.status == "error" and result.items[0]["problems"] == ["Your reply was not valid JSON."]
+    lenient = micro.run_micro(defn(policy={"attempts": 1, "on_exhausted": "fail"}), [micro.MicroItem("i", "x")],
+                              Host({"m": [bad]}))
+    assert lenient.status == "fail"
+
+
+def test_a_checker_with_a_tool_finds_evidence_first():
+    host = Host({"m": [{"tool": "factual_lookup", "args": {"query": "transistor", "source": "google"}},
+                       {"tool": "factual_lookup", "args": {"query": "transistor"}},
+                       {"verdict": "fail", "reason": "it says 1947", "quotes": ["invented in 1947"]}]}, outputs=[FOUND])
+    result = micro.run_micro(defn(tools=["factual_lookup"], input="claims"),
+                             [micro.MicroItem("claim 1", "The transistor was invented in 1950.")], host)
+    assert result.status == "fail"
+    assert [s["step"] for s in result.trace] == ["ask_tool", "check_input", "ask_tool", "check_input", "call_tool",
+                                                 "check_output", "ask_answer", "check_answer"]
+    assert "Tool result (evidence)" in host.asked[2][1][-1]["content"]
+
+
+def test_an_editor_may_not_add_facts():
+    original = micro.MicroItem("the result", "A study found plastic in blood (Leslie, 2022).")
+    host = Host({"m": [{"text": "A 2023 study found plastic in blood (Leslie, 2022).", "changes": ["added year"]},
+                       {"text": "A study found plastic in blood (Leslie, 2022).", "changes": []}]})
+    result = micro.run_micro(defn(role="editor"), [original], host)
+    assert result.status == "pass" and result.text == "A study found plastic in blood (Leslie, 2022)."
+    assert "The number 2023 is not in the original or its evidence. Do not add facts while editing." in \
+        host.asked[1][1][-1]["content"]
+
+
+def test_python_decides_an_invented_tool_call_without_the_model():
+    host = Host({"m": [{"verdict": "pass", "reason": "reported faithfully", "quotes": ["Transistor"]}]})
+    items = micro.items_for(defn(input="tool_calls"), WORK.replace("factual_lookup", "scrape_urls") + " Transistor",
+                            tool_results=[("factual_lookup", FOUND)], known_tools=KNOWN)
+    result = micro.run_micro(defn(input="tool_calls"), items, host)
+    assert result.status == "fail" and len(host.asked) == 1
+    assert result.items[0] == {"label": "claimed scrape_urls", "status": "fail", "decided_by": "python",
+                               "reason": "the result names this tool, but it was not called in this turn",
+                               "quotes": [], "problems": [], "attempts": 0}
+
+
+def test_a_finder_runs_through_the_bridge_with_its_own_prompt():
+    host = Host({"m": [{"tool": "factual_lookup", "args": {"query": "transistor"}},
+                       {"answer": "1947", "quotes": ["invented in 1947"]}]}, outputs=[FOUND])
+    finder = defn(role="finder", tools=["factual_lookup"], input="task", focus="Find the year.")
+    result = micro.run_micro(finder, micro.items_for(finder, "", task="When was the transistor invented?"), host)
+    assert result.status == "pass" and result.answer == "1947"
+    assert host.asked[0][1][0]["content"].startswith("# Tester\n\n## Your one job\nFind the year.")
+
+
+# --- Groups and pairs -----------------------------------------------------------------------------
+
+def test_a_group_runs_in_parallel_and_any_checker_fail_fails_it():
+    host = Host({"a": [{"verdict": "fail", "reason": "it says 1947", "quotes": ["invented in 1947"]}],
+                 "b": [{"verdict": "unclear", "reason": "cannot tell", "quotes": []}],
+                 "c": [{"text": "Shorter.", "changes": ["cut"]}]}, delay=0.3)
+    defs = [defn(id="a", name="Year check", model="a", input="tool_calls"), defn(id="b", name="Other", model="b"),
+            defn(id="c", name="Editor", model="c", role="editor")]
+    started = time.perf_counter()
+    group = micro.run_group(defs, host, "It was invented in 1950.", tool_results=[("factual_lookup", FOUND)])
+    assert time.perf_counter() - started < 0.8, "three 0.3 s micro agents ran at the same time"
+    assert group.status == "fail" and group.problems == [
+        '[Year check] factual_lookup result 1: it says 1947 (quote: "invented in 1947")']
+    assert group.notes == ["[Other] unclear: it could not decide from the evidence"]
+    assert group.text == "Shorter."
+    assert [r.micro_id for r in group.results] == ["a", "b", "c"], "results keep the attached order"
+
+
+def test_a_pair_reports_agreement_to_the_lead():
+    finder = dict(role="finder", tools=["factual_lookup"], input="task", focus="Find the year.")
+    host = Host({"x": [{"tool": "factual_lookup", "args": {"query": "t"}}, {"answer": "1947", "quotes": ["in 1947"]}],
+                 "y": [{"tool": "factual_lookup", "args": {"query": "t"}}, {"answer": "In 1947.", "quotes": ["1947"]}]},
+                outputs=[FOUND, FOUND])
+    pair = micro.run_pair([defn(id="x", name="Finder A", model="x", **finder), defn(id="y", name="Finder B", model="y", **finder)],
+                          host, "When was the transistor invented?")
+    assert pair.agree and pair.summary.startswith("Micro pair Finder A + Finder B: they AGREE.")
+    host = Host({"x": [{"verdict": "pass", "reason": "ok", "quotes": ["x"]}],
+                 "y": [{"verdict": "fail", "reason": "no", "quotes": ["x"]}]})
+    pair = micro.run_pair([defn(id="x", model="x"), defn(id="y", model="y")], host, "task", work="x")
+    assert not pair.agree and "DISAGREE" in pair.summary
+    with pytest.raises(ValueError):
+        micro.run_pair([defn()], host, "t")
+
+
+# --- Squad folders: pipeline.micro is saved and validated ---------------------------------------
+
+def test_the_pipeline_validator_checks_micro_attachments():
+    from squads.logic_squad_folders import normalize_pipeline, validate_micro
+
+    known = {"fact-checker", "tool-call-tester", "editor"}
+    ok = {"writer": ["fact-checker", "tool-call-tester"], "lead": [["fact-checker", "editor"]]}
+    assert validate_micro(ok, "lead", ["writer", "save-file"], known, {"save-file"}) == []
+    assert normalize_pipeline({"nodes": [], "edges": [], "micro": ok})["micro"] == ok
+    assert "micro" not in normalize_pipeline({"nodes": [], "edges": []}), "squads without micro agents stay as they are"
+    errors = validate_micro({
+        "writer": ["fact-checker", "fact-checker", "nope", "editor", "tool-call-tester"],
+        "lead": [["fact-checker"], ["a", "b"], ["c", "d"], ["e", "f"]],
+        "save-file": ["editor"],
+        "stranger": ["editor"],
+    }, "lead", ["writer", "save-file"], known, {"save-file"})
+    assert errors == [
+        "'writer' can have at most 4 micro agents.",
+        "'writer' has the same micro agent twice.",
+        "Unknown micro agent on 'writer': nope.",
+        "The Lead can have at most 3 micro pairs.",
+        "Each of the Lead's micro agents is a pair: exactly two micro agent ids.",
+        "Unknown micro agents on 'lead': a, b, c, d, e, f.",
+        "'save-file' is a Novous step and takes no micro agents.",
+        "Micro agents are attached to 'stranger', which is not the Lead or a sub-agent of this squad.",
+    ]
+    assert validate_micro({"writer": ["anything"]}, "lead", ["writer"]) == [], "without known ids, ids are not checked"
+
+
+def test_micro_agent_yaml_is_not_mistaken_for_sub_agents():
+    """Regression 2026-11-29: library/micro_agents/*.yaml were read as sub-agents and every squad
+    save failed with "Sub-agent id 'my-micro-agent' does not match definition filename"."""
+    from core_engine.logic_core_engine import agent_library
+    from orchestration.logic_orchestration import squad_registry
+
+    files = agent_library.subagent_files()
+    assert not any(part in {"micro_agents", "micro"} for path in files.values() for part in path.parts)
+    assert "fact-checker" not in files and "_template" not in files
+    squad_registry.list_agent_catalog()  # raised before the fix
+
+
+# --- In a Lead squad: a sub-agent's micro agents and the Lead's pairs, with scripted models -------
+
+from orchestration import logic_orchestration  # noqa: E402
+from orchestration.logic_orchestration import MicroAgentsHost, micro_host, record_tool_evidence, subagent_runner  # noqa: E402
+from squads.logic_squads import squad_architect  # noqa: E402
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave  # noqa: E402
+from tests.test_lead_pattern import FINAL, delegate, entries, finish, lead, library, run  # noqa: E402,F401
+
+
+@pytest.fixture
+def micro_library(tmp_path, monkeypatch):
+    root = tmp_path / "micro_lib"
+    root.mkdir()
+    for micro_id, model, kind in (("tool-test", "t", "tool_calls"), ("judge-a", "a", "work"), ("judge-b", "b", "work")):
+        (root / f"{micro_id}.yaml").write_text(
+            f"id: {micro_id}\nname: {micro_id.title()}\nrole: checker\nfocus: Check the result.\nmodel: {model}\n"
+            f"tools: []\ninput: {kind}\nexample: x\n", encoding="utf-8")
+    monkeypatch.setattr(MicroAgentsHost, "LIBRARY", root)
+    return root
+
+
+def scripted_micro(monkeypatch, replies):
+    queues = {key: list(value) for key, value in replies.items()}
+    asked = []
+
+    def ask_for(model):
+        def ask(messages, schema):
+            asked.append((model, messages))
+            return queues[model].pop(0)
+        return ask
+    monkeypatch.setattr(micro_host, "ask_for", ask_for)
+    return asked
+
+
+def scripted_writer(monkeypatch, replies):
+    prompts, queue = [], list(replies)
+
+    def run_agent_turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        prompts.append(prompt)
+        record_tool_evidence(trace_id, [("factual_lookup", FOUND)])  # the tool it "called" this turn
+        return queue.pop(0)
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", run_agent_turn)
+    return prompts
+
+
+def save_writer_squad(micro):
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Answer.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=[{"agent_id": "writer", "name": "Writer", "prompt": "# Writer"}],
+        pipeline=PipelineDraft(nodes=[{"agent": "writer"}], edges=[["START", "writer"], ["writer", "FINISH"]], micro=micro)))
+
+
+def test_a_sub_agent_is_sent_back_by_its_micro_agents_then_passes(library, lead, micro_library, monkeypatch):
+    save_writer_squad({"writer": ["tool-test"]})
+    prompts = scripted_writer(monkeypatch, ["scrape_urls read the Transistor article for us.",
+                                            "factual_lookup found the Transistor article."])
+    asked = scripted_micro(monkeypatch, {"t": [{"verdict": "pass", "reason": "faithful", "quotes": ["Transistor"]},
+                                               {"verdict": "pass", "reason": "faithful", "quotes": ["Transistor"]}]})
+    lead([delegate("writer", "Write it"), delegate("writer", "Fix what the micro agents found"), finish(), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert results[0].startswith("Failed: The micro agents found 1 problem in the result:\n- [Tool-Test] claimed "
+                                 "scrape_urls: the result names this tool, but it was not called in this turn")
+    assert "Problems your micro agents found in your last result (T1)" in prompts[1]
+    assert "claimed scrape_urls" in prompts[1]
+    assert results[1] == "factual_lookup found the Transistor article."
+    checks = [entry["title"] for entry in entries(trace_id, "check")]
+    assert checks == ["T1 Tool-Test: fail (0.0s)", "T2 Tool-Test: pass (0.0s)"]
+    assert len(asked) == 2, "the invented scrape_urls call was decided by Python, without the model"
+
+
+def test_the_lead_receives_both_answers_of_its_micro_pair(library, lead, micro_library, monkeypatch):
+    save_writer_squad({"research-lead": [["judge-a", "judge-b"]]})
+    scripted_writer(monkeypatch, ["factual_lookup found the Transistor article."])
+    scripted_micro(monkeypatch, {"a": [{"verdict": "pass", "reason": "cites its tool", "quotes": ["Transistor"]}],
+                                 "b": [{"verdict": "fail", "reason": "too short", "quotes": ["Transistor article"]}]})
+    model = lead([delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    check = entries(trace_id, "check")[0]
+    assert check["title"] == "T1 micro pair judge-a + judge-b" and "they DISAGREE" in check["content"]
+    assert "Judge-A (pass" in check["content"] and "Judge-B (fail" in check["content"]
+    decision_prompt = json.dumps(model.calls[1]["messages"])
+    assert "Micro pair Judge-A + Judge-B: they DISAGREE" in decision_prompt, "the pair's work is in the Lead's notes"
+
+
+def test_saving_a_squad_rejects_unknown_micro_agents(library, micro_library):
+    with pytest.raises(ValueError, match="Unknown micro agent on 'writer': nope"):
+        save_writer_squad({"writer": ["nope"]})
+
+
+# --- Connecting a sub-agent and its micro agents: live evidence, micro tools, ask_micro_agent ------
+
+from core_engine.logic_core_engine import Agent  # noqa: E402
+from core_engine.schemas_core_engine import AgentProfile  # noqa: E402
+from novous_steps.contract import StepInput, ToolResult  # noqa: E402
+from orchestration.logic_orchestration import (  # noqa: E402
+    ACTIVE_MICRO, TOOL_EVIDENCE, ask_micro_agent, record_live_tool_result, telemetry_bus, tool_results)
+
+
+def factual_lookup_stub(query: str, source: str = "wikipedia") -> str:
+    """Look up facts. Returns JSON: {query, source, results: [{title, url, text}], error?}."""
+    return FOUND
+
+
+def test_every_tool_call_is_kept_live_with_its_arguments():
+    trace = "tr_live_evidence"
+    TOOL_EVIDENCE.pop(trace, None)
+    agent = Agent(model="m", tools=[factual_lookup_stub], profile=AgentProfile(id="writer", mode="agent", system_prompt="x"))
+    with telemetry_bus.agent_context(trace, "writer"):
+        agent.act({"function": {"name": "factual_lookup_stub", "arguments": {"query": "transistor"}}}, "test")
+    kept = tool_results(trace)
+    assert kept == (ToolResult("factual_lookup_stub", FOUND, '{"query": "transistor"}', "writer"),)
+    record_live_tool_result(trace, "writer", "ask_micro_agent", {}, '{"status": "pass"}')
+    assert len(tool_results(trace)) == 1, "a micro agent's verdict is not evidence about the world"
+
+
+TURN = [ToolResult("factual_lookup", FOUND, '{"query": "transistor", "source": "google"}', "writer")]
+RUN = TURN + [ToolResult("scrape_urls", json.dumps({"pages": [{"url": "u", "source": "s", "title": "Bell Labs",
+              "chars": 9, "truncated": False, "text": "Bell Labs built it."}], "failed": []}), "", "page_reader")]
+
+
+def ctx(turn=None, run=None, known=("factual_lookup", "scrape_urls", "internet_Search_URL_finder")):
+    return micro.ToolContext(turn=list(turn or []), run=list(run if run is not None else (turn or [])),
+                             tool_spec=Host().tool_spec, known_tools=list(known))
+
+
+def call(name, turn=None, run=None, **args):
+    return json.loads(micro.call_micro_tool(name, args, ctx(turn, run)))
+
+
+def test_every_micro_tool_is_categorised_documented_and_self_contained():
+    import inspect as _inspect
+
+    allowed = set(sys.stdlib_module_names) | {"__future__", "novous_steps"}
+    for name, tool in micro.MICRO_TOOLS.items():
+        assert tool.category in micro.MICRO_TOOL_CATEGORIES
+        spec = micro.micro_tool_spec(name)
+        assert spec.summary and spec.returns, f"{name}: a summary and a Returns JSON shape"
+        assert list(_inspect.signature(tool.function).parameters)[0] == "ctx", "ctx comes first, the host gives it"
+        source = Path(_inspect.getsourcefile(tool.function))
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                     else [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else [])
+            assert all(n.split(".")[0] in allowed for n in names), f"{source.name} imports {names}"
+    assert micro.MICRO_TOOL_CATEGORIES == ("Tool calls", "Evidence", "Citations", "Code", "Text and editing")
+    assert micro.micro_tool_spec("search_evidence").params["scope"]["choices"] == ["turn", "run"]
+
+
+def test_the_tool_call_tools_catch_invented_tool_use():
+    said = "I used scrape_urls and factual_lookup, which returned 5 papers about the Transistor."
+    claimed = call("check_claimed_tools", TURN, text=said)
+    assert claimed == {"claimed": ["factual_lookup", "scrape_urls"], "called": ["factual_lookup"], "invented": ["scrape_urls"]}
+    counts = call("check_result_counts", TURN, text=said)
+    assert counts["claims"] == [{"phrase": "5 papers", "count": 5, "actual": [1], "ok": False}]
+    assert call("check_result_counts", TURN, text="It found one result.")["claims"][0]["ok"] is True
+    audit = call("audit_tool_calls", TURN)
+    assert audit["calls"][0]["input_ok"] is False and "accepts only" in audit["calls"][0]["problems"][0]
+    assert call("audit_tool_calls", [])["error"] == "The sub-agent called no tools in this turn."
+
+
+def test_the_evidence_tools_catch_invented_facts():
+    found = call("search_evidence", TURN, phrase="invented in 1947")
+    assert found["matches"][0]["tool"] == "factual_lookup"
+    assert call("search_evidence", TURN, RUN, phrase="Bell Labs built")["matches"] == [], "turn only by default"
+    assert call("search_evidence", TURN, RUN, phrase="Bell Labs built", scope="run")["matches"][0]["tool"] == "scrape_urls"
+    quotes = call("verify_quotes", TURN, quotes='["\\"invented in 1947\\"", "invented in 1950"]')
+    assert [(r["found"], r["tool"]) for r in quotes["results"]] == [(True, "factual_lookup"), (False, "")]
+    numbers = call("verify_numbers", TURN, text="Invented in 1950, not 1947; 12.5% of https://x.org/2000 sales.")
+    assert [(n["number"], n["found"]) for n in numbers["numbers"]] == [("1950", False), ("1947", True), ("12.5%", False)]
+    links = call("check_links", TURN, text="See https://en.wikipedia.org/wiki/Transistor/ and doi 10.1234/fake.")
+    assert [(l["link"], l["found"]) for l in links["links"]] == [
+        ("https://en.wikipedia.org/wiki/Transistor/", True), ("10.1234/fake.", False)]
+
+
+def test_the_citation_tools_reuse_the_squad_citation_checks():
+    from tests.test_novous_steps import RESULTS, REVIEW
+    from novous_steps.steps import check_citations as step
+
+    result = call("check_citations", list(RESULTS), text=REVIEW)
+    problems, checked = step.citation_problems(REVIEW, step.evidence_text(StepInput(tool_results=RESULTS)))
+    assert result == {"references_checked": checked, "problems": problems} and problems
+    sources = call("list_citable_sources", list(RESULTS))["sources"]
+    assert sources[0]["citation"] == "(Blackburn & Green, 2021)" and sources[0]["reference"].startswith("Blackburn, K. J.")
+    assert call("list_citable_sources", [])["error"]
+
+
+def test_the_code_tools_catch_broken_and_imaginary_code():
+    assert call("check_python_syntax", code="def f(:\n  pass")["errors"][0]["line"] == 1
+    assert call("check_python_syntax", code="x = 1")["ok"] is True
+    imports = call("check_imports", code="import json\nfrom totally_made_up_pkg import thing\n")
+    assert imports["imports"] == [{"module": "json", "found": True}, {"module": "totally_made_up_pkg", "found": False}]
+    undefined = call("list_undefined_names", code="import os\ndef f(a):\n    return a + os.sep + helper(b)\n")
+    assert undefined["undefined"] == [{"name": "helper", "line": 3}, {"name": "b", "line": 3}]
+
+
+def test_the_text_tools_catch_edits_that_add_facts_and_missing_sections():
+    assert call("diff_facts", original="Found in 2022.", edited="Found in 2023.") == {
+        "ok": False, "added": ["The number 2023 is not in the original."]}
+    assert call("diff_facts", original="Found in 2022.", edited="It was found in 2022.")["ok"] is True
+    sections = call("check_required_sections", text="TITLE: X\n\nINTRODUCTION\nText.\n\nCONCLUSION\n",
+                    headings='["INTRODUCTION", "CONCLUSION", "REFERENCES"]')
+    assert sections == {"missing": ["REFERENCES"], "empty": ["CONCLUSION"], "found": ["INTRODUCTION", "CONCLUSION"]}
+    stats = call("text_stats", text="INTRODUCTION\nOne two three. Four five.\n\nSix.")
+    assert stats == {"words": 6, "sentences": 3, "paragraphs": 2, "headings": ["INTRODUCTION"]}
+
+
+def test_the_built_ins_use_their_category_tools_and_always_run_them():
+    defs = micro_host.definitions()
+    assert defs["tool-call-tester"].always_run == ["audit_tool_calls", "check_claimed_tools", "check_result_counts",
+                                                   "verify_quotes"]
+    assert defs["fact-checker"].tools[0] == "factual_lookup" and "factual_lookup" not in defs["fact-checker"].always_run
+    assert set(defs) >= {"citation-checker", "code-reviewer", "editor"}
+    bad = micro.validate_text("id: x\nname: X\nfocus: y\ntools: [factual_lookup, diff_facts]\n"
+                              "always_run: [factual_lookup, diff_facts, verify_quotes]\n", micro_host.tool_exists)
+    assert bad["problems"] == [
+        "always_run: factual_lookup is not a micro tool; only micro tools can run by themselves.",
+        "always_run: diff_facts needs arguments only the micro agent can give; keep it in tools only.",
+        "always_run: verify_quotes must also be in tools."]
+
+
+def test_always_run_tools_run_in_python_before_the_answer():
+    host = Host({"m": [{"verdict": "fail", "reason": "1950 is not in the evidence", "quotes": ["invented in 1947"]}]})
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    checker = defn(tools=["verify_numbers", "check_links", "factual_lookup"], always_run=["verify_numbers", "check_links"])
+    host.outputs = [FOUND]
+    host.replies["m"].insert(0, {"tool": "factual_lookup", "args": {"query": "transistor"}})
+    real_call = host.call_tool
+    host.call_tool = lambda name, args: FOUND if name == "factual_lookup" else real_call(name, args)
+    result = micro.run_micro(checker, [micro.MicroItem("claim 1", "The transistor was invented in 1950.")], host)
+    steps_seen = [s["step"] for s in result.trace]
+    assert steps_seen[:2] == ["python_runs_tool", "python_runs_tool"] and "ask_tool" in steps_seen
+    assert result.items[0]["tools_used"] == [{"tool": "verify_numbers", "by": "python", "ok": True},
+                                             {"tool": "factual_lookup", "by": "model", "ok": True}]
+    assert result.trace[1]["skipped"] == "nothing in this item for it to check", "no link in the item: check_links skips"
+    first_message = host.asked[0][1][1]["content"]
+    assert "Tool result (verify_numbers, run by Python)" in first_message and '"found": false' in first_message
+    assert host.asked[0][2]["properties"]["tool"]["enum"] == ["factual_lookup"], "the model picks only from the rest"
+    assert "Python already ran verify_numbers, check_links for you" in host.asked[0][1][0]["content"]
+    skipped = micro.run_micro(defn(tools=["verify_quotes"], always_run=["verify_quotes"]),
+                              [micro.MicroItem("i", "no quotes here")],
+                              Host({"m": [{"verdict": "unclear", "reason": "x", "quotes": []}]}))
+    assert skipped.trace[0] == {"item": "i", "step": "python_runs_tool", "attempt": 0, "tool": "verify_quotes",
+                                "skipped": "nothing in this item for it to check"}
+
+
+def test_view_python_code_shows_the_tool_function_first():
+    from fastapi.testclient import TestClient
+    from server import app
+
+    client = TestClient(app)
+    body = client.get("/api/orchestration/micro/tools/check_links/code").json()
+    assert body["category"] == "Evidence" and body["files"][0]["code"].startswith("def check_links(ctx, text: str)")
+    assert body["files"][1]["path"] == "evidence.py" and "def verify_numbers" in body["files"][1]["code"]
+    assert client.get("/api/orchestration/micro/tools/nope/code").status_code == 404
+    inventory = client.get("/api/orchestration/micro/inventory").json()
+    assert inventory["categories"][0] == "Tool calls"
+    tool = next(t for t in inventory["micro_tools"] if t["name"] == "audit_tool_calls")
+    assert tool["category"] == "Tool calls" and tool["can_auto_run"] and "tool-call-tester" in tool["always_run_by"]
+
+
+def test_ask_micro_agent_rules():
+    assert "only inside a squad run" in json.loads(ask_micro_agent("fact-checker", "x"))["error"]
+    trace = "tr_ask_rules"
+    ACTIVE_MICRO[trace] = {"squad_id": "", "micro": {"writer": ["tool-test"]}, "asked": {}, "task": {"writer": "T1"},
+                           "evidence_at": {"writer": 0}}
+    try:
+        with telemetry_bus.agent_context(trace, "writer"):
+            assert "not one of your micro agents; yours are: tool-test" in json.loads(ask_micro_agent("editor", "x"))["error"]
+        ACTIVE_MICRO[trace]["asked"]["T1"] = 2
+        with telemetry_bus.agent_context(trace, "writer"):
+            assert "already asked 2 times" in json.loads(ask_micro_agent("tool-test", "x"))["error"]
+    finally:
+        ACTIVE_MICRO.pop(trace, None)
+
+
+def test_a_writer_asks_its_micro_agent_mid_turn_and_is_still_checked_after(library, lead, micro_library, monkeypatch):
+    save_writer_squad({"writer": ["judge-a"]})
+    asked = scripted_micro(monkeypatch, {"a": [{"verdict": "fail", "reason": "names no tool", "quotes": ["The transistor"]},
+                                               {"verdict": "pass", "reason": "names its tool", "quotes": ["factual_lookup"]}]})
+    answers = []
+
+    def run_agent_turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        record_live_tool_result(trace_id, agent_id, "factual_lookup", {"query": "transistor"}, FOUND)
+        with telemetry_bus.agent_context(trace_id, agent_id):
+            answers.append(json.loads(ask_micro_agent("judge-a", "The transistor was invented in 1947.")))
+        return "factual_lookup says the transistor was invented in 1947."
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", run_agent_turn)
+    lead([delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    assert answers[0]["status"] == "fail" and answers[0]["findings"][0]["reason"] == "names no tool"
+    checks = [entry["title"] for entry in entries(trace_id, "check")]
+    assert checks[0].startswith("T1 writer asked Judge-A: fail") and checks[1].startswith("T1 Judge-A: pass")
+    assert len(asked) == 2 and trace_id not in ACTIVE_MICRO, "the registry is cleared when the run ends"
+
+````
+
+## `tests/test_novous_steps.py`
+```python
+"""Novous steps (novous_steps/): the standalone Python that builds and checks citations, the rule
+that keeps the package portable, how a Lead squad runs the steps, and "View Python code"."""
+
+import ast
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import novous_steps
+from novous_steps import StepInput, ToolResult
+from novous_steps.steps import build_references, check_citations, citations
+from orchestration import logic_orchestration
+from orchestration.logic_orchestration import LEAD_NOVOUS_STEPS, WORK_CHECK_STEPS, subagent_runner
+from squads.logic_squads import NOVOUS_STEP_INFO, squad_architect
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
+from tests.test_lead_pattern import FINAL, delegate, entries, finish, lead, library, run  # noqa: F401  (fixtures)
+from tests.test_required_tools_and_save_file import expected_name, files  # noqa: F401  (fixtures)
+
+SCHOLAR = json.dumps({"query": "microplastics", "source": "scholar", "results": [
+    {"title": "The potential effects of microplastics on human health", "url": "https://doi.org/10.1007/s13280-021-01589-9",
+     "text": "Microplastics are everywhere.",
+     "data": {"year": 2021, "authors": "Kirsty J. Blackburn, Dion Green", "author_count": 2, "journal": "AMBIO",
+              "volume": "51", "issue": "3", "pages": "518-530", "doi": "https://doi.org/10.1007/s13280-021-01589-9"}},
+    {"title": "Microplastics in <i>human</i> blood", "url": "https://doi.org/10.1016/j.envint.2022.107199",
+     "text": "Plastic particles in blood.",
+     "data": {"year": 2022, "authors": "Heather A. Leslie, Martin J. M. van Velzen, Sicco H. Brandsma", "author_count": 3,
+              "journal": "Environment International", "volume": "163", "pages": "107199",
+              "doi": "https://doi.org/10.1016/j.envint.2022.107199"}},
+    # The same paper listed a second time by the database (no DOI this time).
+    {"title": "Microplastics in human blood", "url": "https://openalex.org/W1", "text": "",
+     "data": {"year": 2022, "authors": "Heather A. Leslie", "author_count": 3}},
+]})
+PAGES = json.dumps({"pages": [
+    {"url": "https://en.wikipedia.org/wiki/Microplastics", "source": "en.wikipedia.org",
+     "title": "Microplastics - Wikipedia", "text": "Microplastics are fragments of plastic."},
+    {"url": "https://www.encyclopedia.com/plastic-pollution", "source": "encyclopedia.com",
+     "title": "Plastic pollution | Encyclopedia.com", "text": "Plastic pollution harms oceans."},
+    {"url": "https://news.example.org/blood", "source": "news.example.org", "title": "Plastic found in blood",
+     "author": "Jane Doe", "date": "2023-05-04", "site": "Example News", "text": "A new study."},
+], "failed": []})
+WIKI = json.dumps({"query": "microplastics", "source": "wikipedia", "results": [
+    {"title": "Microplastics", "url": "https://en.wikipedia.org/wiki/Microplastics", "text": "Fragments."}]})
+RESULTS = (ToolResult("factual_lookup", SCHOLAR), ToolResult("scrape_urls", PAGES), ToolResult("factual_lookup", WIKI),
+           ToolResult("internet_Search_URL_finder", json.dumps({"results": [{"url": "https://unread.org/x"}]})),
+           ToolResult("read_squad_scratchpad", "Smith (2019) https://doi.org/10.9999/made-up"))
+REVIEW = """TITLE: Microplastics and health
+
+INTRODUCTION
+Microplastics are everywhere ("Microplastics", n.d.). They reach the body (Blackburn, 2021; Leslie et al., 2022, p. 3).
+
+THEMES IN THE LITERATURE
+Leslie (2022) found plastic in blood, as did Doe (2023). Blackburn and Green (2021) review the risks.
+In the United States (2019) use grew. A made-up claim (Smith et al., 2019).
+
+REFERENCES
+Blackburn, K. (2021). A wrong entry the writer wrote. https://doi.org/10.1/fake
+"""
+
+
+# --- The rule that keeps the package portable ---------------------------------------------------
+
+def test_step_modules_use_only_the_standard_library_and_each_other():
+    allowed = set(sys.stdlib_module_names) | {"__future__"}
+    for path in Path(novous_steps.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            else:
+                continue
+            outside = [name for name in names if name.split(".")[0] not in allowed]
+            assert not outside, f"{path.name} imports {outside}: steps must stay standalone (stdlib only)"
+
+
+def test_every_step_follows_the_contract_and_novous_lists_it():
+    for step_id, module in novous_steps.STEPS.items():
+        assert module.STEP_ID == step_id and module.KIND in ("check", "rewrite") and callable(module.run)
+        assert LEAD_NOVOUS_STEPS[step_id] == module.ROLE, "the Lead reads the step's own words"
+        assert NOVOUS_STEP_INFO[step_id] == (module.NAME, module.SUMMARY)
+    assert "check-citations" in WORK_CHECK_STEPS and "build-references" not in WORK_CHECK_STEPS
+
+
+# --- Sources and APA references, from the tools' data only ---------------------------------------
+
+@pytest.mark.parametrize("name, expected", [
+    ("Kirsty J. Blackburn", ("Blackburn", "K. J.", "")),
+    ("Martin J. M. van Velzen", ("van Velzen", "M. J. M.", "")),
+    ("Jean-Paul Sartre", ("Sartre", "J.-P.", "")),
+    ("Martin Luther King Jr.", ("King", "M. L.", "Jr.")),
+    ("KJ Blackburn", ("Blackburn", "K. J.", "")),
+    ("Blackburn, Kirsty J.", ("Blackburn", "K. J.", "")),
+    ("Plato", ("Plato", "", "")),
+    # Family names in capitals, as OpenAlex returned them in a live run.
+    ("ZHENG Wei-Ran", ("Zheng", "W.-R.", "")),
+    ("LI Shuang-Yan", ("Li", "S.-Y.", "")),
+    ("Kirsty J. BLACKBURN", ("Blackburn", "K. J.", "")),
+    ("Torbjörn Åkerstedt", ("Åkerstedt", "T.", "")),
+])
+def test_names_are_split_into_surname_and_initials(name, expected):
+    assert citations.split_name(name) == expected
+
+
+def test_author_lists_follow_apa_7():
+    def authors(count, listed=None):
+        names = [f"Ann {chr(65 + i)} Person{i}" for i in range(listed or count)]
+        return citations.apa_authors(citations.Source("article", "T", "u", names, count))
+    assert authors(1) == "Person0, A. A."
+    assert authors(2) == "Person0, A. A., & Person1, A. B."
+    assert authors(3) == "Person0, A. A., Person1, A. B., & Person2, A. C."
+    long = authors(25, listed=20)  # the tool gives the first 19 and the last
+    assert long.count(",") > 30 and ", . . . Person19, A. T." in long and "&" not in long
+
+
+def test_sources_are_merged_keyed_and_written_as_apa_references():
+    sources = citations.collect_sources(RESULTS)
+    refs = {source.citation: citations.reference(source) for source in sources}
+    assert list(refs) == ["(Blackburn & Green, 2021)", "(Doe, 2023)", "(Leslie et al., 2022)",
+                          '("Microplastics", n.d.)', '("Plastic pollution", n.d.)'], \
+        "the paper listed twice and the Wikipedia page reached twice are one source each; search hits are not sources"
+    assert refs["(Blackburn & Green, 2021)"] == (
+        "Blackburn, K. J., & Green, D. (2021). The potential effects of microplastics on human health. AMBIO, 51(3), "
+        "518-530. https://doi.org/10.1007/s13280-021-01589-9")
+    assert refs["(Leslie et al., 2022)"].startswith("Leslie, H. A., van Velzen, M. J. M., & Brandsma, S. H. (2022). "
+                                                    "Microplastics in human blood. Environment International, 163, 107199.")
+    assert refs['("Microplastics", n.d.)'] == "Microplastics. (n.d.). In Wikipedia. https://en.wikipedia.org/wiki/Microplastics"
+    assert refs['("Plastic pollution", n.d.)'] == \
+        "Plastic pollution. (n.d.). Encyclopedia.com. https://www.encyclopedia.com/plastic-pollution"
+    assert refs["(Doe, 2023)"] == "Doe, J. (2023). Plastic found in blood. Example News. https://news.example.org/blood"
+
+
+def test_two_sources_with_the_same_name_and_year_get_letters():
+    papers = json.dumps({"source": "scholar", "results": [
+        {"title": f"Study {letter}", "url": f"https://doi.org/10.1/{letter}",
+         "data": {"year": 2020, "authors": "Ann Smith", "doi": f"https://doi.org/10.1/{letter}"}} for letter in "BA"]})
+    sources = citations.collect_sources([("factual_lookup", papers)])
+    assert [(s.citation, s.title) for s in sources] == [("(Smith, 2020a)", "Study A"), ("(Smith, 2020b)", "Study B")]
+    assert citations.reference(sources[0]).startswith("Smith, A. (2020a). Study A.")
+
+
+# --- Build references -----------------------------------------------------------------------------
+
+def test_build_references_writes_the_list_in_code_and_corrects_the_citations():
+    out = build_references.run(StepInput(work_text=REVIEW, work_label="T4 (review_writer)", tool_results=RESULTS))
+    assert out.ok
+    body, heading, block = citations.split_references(out.text)
+    assert heading == "REFERENCES"
+    assert "(Blackburn & Green, 2021; Leslie et al., 2022, p. 3)" in body, "Blackburn, 2021 had two authors"
+    assert "Leslie et al. (2022) found plastic" in body and "as did Doe (2023)" in body
+    assert "In the United States (2019) use grew" in body, "a capitalised word before a year is not a citation"
+    assert "(Smith et al., 2019)" in body, "an unknown citation is left for the check to fail"
+    entries = citations.reference_entries(block)
+    assert [entry.split(" (")[0] for entry in entries] == [
+        "Blackburn, K. J., & Green, D.", "Doe, J.", "Leslie, H. A., van Velzen, M. J. M., & Brandsma, S. H.",
+        "Microplastics."], "only cited sources, alphabetical; the writer's own entry is gone"
+    assert "10.1/fake" not in out.text
+    assert out.message == ("Built the REFERENCES list of T4 (review_writer) in code: 4 references from this run's tool "
+                           "data; corrected 2 in-text citations to match the sources. 1 in-text citation matches no "
+                           "source found in this run, so no reference was written for it: (Smith et al., 2019).")
+    check = check_citations.run(StepInput(work_text=out.text, work_label="T5 (build-references)", tool_results=RESULTS))
+    assert not check.ok and check.message.endswith(
+        "- The in-text citation (Smith et al., 2019) has no entry in REFERENCES; cite only sources the earlier steps "
+        "found, exactly as listed.")
+
+
+def test_names_with_accented_capitals_are_citations_too():
+    """Live run on 2026-11-29: (Åkerstedt & Gillberg, 1979) was a real source but was not read as a
+    citation, so it got no reference and the check passed anyway."""
+    paper = json.dumps({"source": "scholar", "results": [{
+        "title": "Effects of sleep deprivation on memory", "url": "https://doi.org/10.1/ak",
+        "data": {"year": 1979, "authors": "Torbjörn Åkerstedt, Mats Gillberg", "author_count": 2,
+                 "doi": "https://doi.org/10.1/ak"}}]})
+    results = [ToolResult("factual_lookup", paper)]
+    text = ("TITLE: Sleep\n\nINTRO\nSleep matters (Åkerstedt & Gillberg, 1979). Åkerstedt and Gillberg (1979) agree."
+            " Also (Ørsted, 2001).\n\nREFERENCES\n")
+    out = build_references.run(StepInput(work_text=text, tool_results=tuple(results)))
+    assert out.ok and out.text.endswith("Åkerstedt, T., & Gillberg, M. (1979). Effects of sleep deprivation on memory. "
+                                        "https://doi.org/10.1/ak")
+    check = check_citations.run(StepInput(work_text=out.text, tool_results=tuple(results)))
+    assert not check.ok and "The in-text citation (Ørsted, 2001) has no entry" in check.message
+    assert check.message.count("has no entry") == 1
+
+
+def test_build_references_fails_without_sources_or_citations():
+    assert not build_references.run(StepInput(work_text="", tool_results=RESULTS)).ok
+    out = build_references.run(StepInput(work_text=REVIEW, tool_results=(ToolResult("read_squad_scratchpad", SCHOLAR),)))
+    assert not out.ok and "No sources were recorded" in out.message, "notepad text is not a source"
+    out = build_references.run(StepInput(work_text="TITLE: X\n\nNo citations.", work_label="T1 (writer)", tool_results=RESULTS))
+    assert not out.ok and out.message.startswith("T1 (writer) cites none of the sources")
+
+
+def test_the_brief_lists_each_source_with_the_citation_to_use():
+    brief = build_references.brief(RESULTS)
+    assert brief.startswith("Cite a source in the text only with its citation exactly as shown in brackets")
+    assert "- (Leslie et al., 2022) Microplastics in human blood. Environment International. About: Plastic particles" in brief
+    assert '- ("Microplastics", n.d.) Microplastics. Wikipedia.' in brief
+    assert build_references.brief(()) == ""
+
+
+# --- Check citations --------------------------------------------------------------------------------
+
+def test_the_check_finds_duplicates_and_citations_without_a_reference():
+    text = ("TITLE: X\n\nText (Blackburn & Green, 2021) and (Jones, 2018) and Lee et al. (2020).\n\nREFERENCES\n"
+            "Blackburn, K. J., & Green, D. (2021). Effects. AMBIO. https://doi.org/10.1007/s13280-021-01589-9\n\n"
+            "Blackburn, K. J., & Green, D. (2021). Effects again. AMBIO. https://doi.org/10.1007/s13280-021-01589-9")
+    problems, checked = check_citations.citation_problems(text, SCHOLAR)
+    assert checked == 2
+    assert problems == [
+        "- Blackburn, K. J., & Green, D. (2021). Effects again. AMBIO. https://doi.org/10.1007/s13280-021-01589-9: "
+        "is listed twice; keep one entry.",
+        "- The in-text citation (Jones, 2018) has no entry in REFERENCES; cite only sources the earlier steps found, "
+        "exactly as listed.",
+        "- The in-text citation Lee et al. (2020) has no entry in REFERENCES; cite only sources the earlier steps "
+        "found, exactly as listed.",
+    ]
+
+
+def test_the_check_ignores_notepad_reads_as_evidence():
+    text = "TITLE: X\n\nText (Smith, 2019).\n\nREFERENCES\nSmith, J. (2019). Made up. https://doi.org/10.9999/made-up"
+    out = check_citations.run(StepInput(work_text=text, tool_results=RESULTS))
+    assert not out.ok and "10.9999/made-up was not returned by any tool" in out.message, \
+        "a DOI a model wrote in its notes does not count as found"
+
+
+# --- In a Lead squad: writer -> Build references -> Check citations -> writer ... -> Save ------------
+
+def save_review_squad():
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Write a review as plain text.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=[{"agent_id": "writer", "name": "Writer", "prompt": "# Writer"},
+                 {"agent_id": "build-references", "name": "Build references", "tools": [], "prompt": None},
+                 {"agent_id": "check-citations", "name": "Check citations", "tools": [], "prompt": None},
+                 {"agent_id": "save-file", "name": "Save to file", "tools": [], "prompt": None}],
+        pipeline=PipelineDraft(
+            nodes=[{"agent": "writer"}, {"agent": "build-references"}, {"agent": "check-citations"}, {"agent": "save-file"}],
+            edges=[["START", "writer"], ["writer", "build-references"], ["build-references", "check-citations"],
+                   ["build-references", "writer"], ["check-citations", "writer"], ["check-citations", "save-file"],
+                   ["save-file", "FINISH"]]),
+    ))
+
+
+def test_the_writer_cites_from_the_brief_and_novous_writes_the_references(library, lead, files, monkeypatch):
+    save_review_squad()
+    monkeypatch.setattr(logic_orchestration, "tool_results", lambda trace_id: RESULTS)
+    fixed = REVIEW.replace(" A made-up claim (Smith et al., 2019).", "")
+    prompts, replies = [], [REVIEW, fixed]
+    monkeypatch.setattr(subagent_runner, "run_agent_turn",
+                        lambda agent_id, prompt, *a, **k: prompts.append(prompt) or replies.pop(0))
+    lead([delegate("writer", "Write the review"), delegate("build-references", "Build the references"),
+          delegate("check-citations", "Check the references"), delegate("writer", "Fix the citations the check listed"),
+          delegate("build-references", "Build the references again"), delegate("check-citations", "Check again"),
+          delegate("save-file", "Save the review as plain text"), finish(), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert "Sources you can cite (Novous built this list" in prompts[0] and "(Leslie et al., 2022)" in prompts[0]
+    assert results[1].startswith("Built the REFERENCES list of T1 (writer) in code: 4 references")
+    assert results[2].startswith("Failed: The citation check found 1 problem in T2 (build-references)")
+    assert "Problems the citation check found in your last result (T3)" in prompts[1]
+    assert "(Smith et al., 2019) has no entry in REFERENCES" in prompts[1]
+    assert "Input from the previous step (T2, build-references)" in prompts[1], "the writer fixes the built version"
+    assert results[5].startswith("Citation check passed: all 4 references in T5 (build-references)")
+    saved = (files / "squad_reports" / expected_name()).read_text(encoding="utf-8")
+    assert saved.startswith("TITLE: Microplastics and health") and "Built the REFERENCES" not in saved
+    assert saved.endswith("Microplastics. (n.d.). In Wikipedia. https://en.wikipedia.org/wiki/Microplastics")
+    assert "10.1/fake" not in saved and "Smith" not in saved
+
+
+# --- View Python code -------------------------------------------------------------------------------
+
+def test_a_standalone_step_shows_its_module_and_the_modules_it_uses():
+    detail = squad_architect.step_code("build-references")
+    assert detail["standalone"] and [f["path"] for f in detail["files"]] == [
+        "novous_steps/steps/build_references.py", "novous_steps/steps/citations.py", "novous_steps/contract.py"]
+    assert 'STEP_ID = "build-references"' in detail["files"][0]["code"]
+    assert [p.name for p in novous_steps.source_files("check-citations")] == [
+        "check_citations.py", "citations.py", "contract.py"]
+
+
+def test_a_built_in_step_shows_its_lead_pattern_methods():
+    detail = squad_architect.step_code("save-file")
+    assert not detail["standalone"] and detail["files"][0]["path"] == "orchestration/logic_orchestration.py"
+    assert detail["files"][0]["code"].startswith("# LeadPattern._save_file (line ")
+    assert "def report_file_name(" in detail["files"][0]["code"]
+    with pytest.raises(FileNotFoundError):
+        squad_architect.step_code("writer")
+
+```
+
+## `tests/test_novous_steps_bridge.py`
+```python
+"""The novous_steps component's tool checks and micro agent bridge: a micro agent picks a tool, Python
+checks the call against the tool's docstring and the answer against the real result, under one
+error policy (two attempts, then error)."""
+
+import inspect
+import json
+
+import pytest
+
+from novous_steps import interface
+from novous_steps.checks import check_claims, check_input, check_output
+from novous_steps.contract import POLICY, StepInput, StepOutput
+from tools import web_tools
+
+
+def real_spec(func):
+    params = [(name, p.default is inspect.Parameter.empty) for name, p in inspect.signature(func).parameters.items()]
+    return interface.tool_spec(func.__name__, inspect.getdoc(func), params)
+
+
+LOOKUP = real_spec(web_tools.factual_lookup)
+SCRAPE = real_spec(web_tools.scrape_urls)
+SEARCH = real_spec(web_tools.internet_Search_URL_finder)
+FOUND = json.dumps({"query": "transistor", "source": "wikipedia", "results": [
+    {"title": "Transistor", "url": "https://en.wikipedia.org/wiki/Transistor",
+     "text": "The first working transistor was a point-contact transistor invented in 1947 by John Bardeen."}]})
+NOTHING = json.dumps({"query": "zzqx", "source": "wikipedia", "results": []})
+
+
+# --- What the docstrings promise -----------------------------------------------------------------
+
+def test_the_docstrings_give_the_choices_and_the_return_shape():
+    assert LOOKUP.params["query"] == {"required": True, "choices": []}
+    assert LOOKUP.params["source"]["choices"] == ["wikipedia", "wikidata", "scholar", "arxiv", "pubmed", "worldbank",
+                                                  "books", "news"]
+    assert SEARCH.params["search"]["choices"] == ["factual", "wikipedia", "reference", "news", "data", "science",
+                                                  "general"]
+    assert SCRAPE.params["urls"]["choices"] == [], "prose such as 'a JSON list, ...' is not a list of choices"
+    assert list(LOOKUP.returns) == ["query", "source", "results", "error"] and LOOKUP.returns["error"].optional
+    results = LOOKUP.returns["results"]
+    assert results.is_list and list(results.items) == ["title", "url", "text", "data"] and results.items["data"].optional
+    assert list(SCRAPE.returns) == ["pages", "failed"] and SCRAPE.returns["pages"].items["author"].optional
+    assert interface.tool_spec("x", "Does a thing.", [("a", True)]).returns is None
+
+
+def test_the_choices_match_what_the_tools_accept():
+    assert LOOKUP.params["source"]["choices"] == list(web_tools._LOOKUPS)
+
+
+# --- The three checks ----------------------------------------------------------------------------
+
+def test_the_input_check():
+    assert check_input(LOOKUP, {"query": "transistor", "source": "Scholar"}).ok, "choices ignore case"
+    verdict = check_input(LOOKUP, {"source": "google", "limit": 3})
+    assert verdict.status == "fail" and verdict.problems == [
+        "factual_lookup needs the argument 'query'.",
+        "'source' was 'google'; factual_lookup accepts only: wikipedia, wikidata, scholar, arxiv, pubmed, worldbank, "
+        "books, news.",
+        "factual_lookup has no argument 'limit'; its arguments are: query, source, max_results."]
+    assert check_input(None, {}, "web_search").problems == ["There is no tool named 'web_search'. Use one of the listed tools."]
+    assert not check_input(LOOKUP, "transistor").ok
+
+
+def test_the_output_check():
+    assert check_output(LOOKUP, FOUND).ok
+    assert check_output(LOOKUP, NOTHING).problems == ["factual_lookup returned no results ('results' is empty)."]
+    assert check_output(LOOKUP, "Error: timeout").problems[0].startswith("factual_lookup should return JSON")
+    assert check_output(LOOKUP, json.dumps({"query": "x", "results": [], "error": "Unknown source"})).problems == [
+        "factual_lookup returned an error: Unknown source"]
+    missing = check_output(LOOKUP, json.dumps({"query": "x", "results": [{"title": "T"}]}))
+    assert missing.problems == ["factual_lookup's output has no 'source', which its docstring promises.",
+                                "factual_lookup's results[0] has no url, text."]
+    assert check_output(interface.tool_spec("x", "No shape.", []), "anything").ok
+
+
+def test_the_claims_check():
+    assert check_claims("It was invented in 1947.", ["invented in 1947 by John Bardeen"], FOUND).ok
+    assert check_claims("Invented in 1947", ["INVENTED  in 1947 by john bardeen"], FOUND).ok, "case and spacing"
+    # Live run 2026-11-29: qwen2.5-coder wrapped a real quote in its own quotation marks.
+    assert check_claims("1947", ['"a point-contact transistor invented in 1947"'], FOUND).ok
+    assert check_claims("1947", ["The first working transistor … invented in 1947"], FOUND).ok
+    assert not check_claims("1947", ["The first working transistor … invented in 1950"], FOUND).ok
+    verdict = check_claims("Invented in 1948, see https://example.com/t", ["invented in 1948"], FOUND)
+    assert verdict.problems == ['The quote "invented in 1948" is not in the tool result; quote its exact words.',
+                                "The link https://example.com/t is not in the tool result.",
+                                "The number 1948 is not in the tool result."]
+    assert check_claims("It was 1947.", [], FOUND).problems == [
+        "Give at least one quote: the exact words from the tool result your answer rests on."]
+    assert check_claims("See https://en.wikipedia.org/wiki/Transistor", ["point-contact transistor"], FOUND).ok
+
+
+def test_check_tool_call_reports_the_first_failing_check():
+    assert interface.check_tool_call(LOOKUP, {"query": "t"}, FOUND, "1947", ["in 1947"]).ok
+    assert interface.check_tool_call(LOOKUP, {}, FOUND).problems == ["factual_lookup needs the argument 'query'."]
+    assert not interface.check_tool_call(LOOKUP, {"query": "t"}, FOUND, "1950", ["in 1950"]).ok
+
+
+# --- The bridge ----------------------------------------------------------------------------------
+
+def scripted(*replies):
+    """An ask() that returns the given replies in order (a ValueError is raised, not returned)."""
+    queue, seen = list(replies), []
+
+    def ask(messages, schema):
+        seen.append((list(messages), schema))
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+    return ask, seen
+
+
+def tools(outputs):
+    calls = []
+
+    def call_tool(name, args):
+        calls.append((name, args))
+        item = outputs.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+    return call_tool, calls
+
+
+CALL = {"tool": "factual_lookup", "args": {"query": "transistor invention"}}
+ANSWER = {"answer": "In 1947.", "quotes": ["invented in 1947 by John Bardeen"]}
+
+
+def test_a_clean_run_passes_with_a_trace_of_every_step():
+    ask, seen = scripted(CALL, ANSWER)
+    call_tool, calls = tools([FOUND])
+    run = interface.run_micro_tool("When was the transistor invented?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert run.verdict.status == "pass" and run.answer == "In 1947." and calls == [("factual_lookup", CALL["args"])]
+    assert [step["step"] for step in run.trace] == ["ask_call", "check_input", "call_tool", "check_output",
+                                                    "ask_answer", "check_claims"]
+    assert seen[0][1]["properties"]["tool"]["enum"] == ["factual_lookup"], "the tool call is forced by schema"
+    assert "source (optional, one of: wikipedia, wikidata" in seen[0][0][1]["content"], "the micro agent sees the choices"
+    answer_prompt = json.loads(seen[1][0][-1]["content"].split("\n\n")[0])
+    assert answer_prompt["status"] == "pass" and "1947" in answer_prompt["result"]
+
+
+def test_a_bad_argument_is_sent_back_and_fixed_on_the_second_attempt():
+    ask, seen = scripted({"tool": "factual_lookup", "args": {"query": "t", "source": "google"}}, CALL, ANSWER)
+    call_tool, calls = tools([FOUND])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert run.verdict.ok and len(calls) == 1, "the bad call never reached the tool"
+    sent_back = json.loads(seen[1][0][-1]["content"].split("\n\n")[0])
+    assert sent_back["status"] == "fail" and "accepts only" in sent_back["problems"][0]
+
+
+def test_two_bad_calls_end_in_error_by_the_policy():
+    bad = {"tool": "web_search", "args": {"q": "t"}}
+    ask, _ = scripted(bad, bad)
+    call_tool, calls = tools([])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert POLICY == {"attempts": 2, "on_exhausted": "error"}
+    assert run.verdict.status == "error" and run.verdict.attempts == 2 and not calls
+    assert run.verdict.problems == ["There is no tool named 'web_search'. Use one of the listed tools."]
+
+
+def test_no_results_twice_ends_in_error():
+    ask, _ = scripted(CALL, CALL)
+    call_tool, calls = tools([NOTHING, NOTHING])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert run.verdict.status == "error" and len(calls) == 2
+    assert run.verdict.problems == ["factual_lookup returned no results ('results' is empty)."]
+
+
+def test_an_invented_quote_twice_ends_in_error_and_a_policy_can_say_fail():
+    invented = {"answer": "In 1950.", "quotes": ["invented in 1950"]}
+    ask, _ = scripted(CALL, invented, invented)
+    call_tool, _ = tools([FOUND])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert run.verdict.status == "error" and run.verdict.problems[0].startswith('The quote "invented in 1950"')
+    ask, _ = scripted(CALL, invented)
+    call_tool, _ = tools([FOUND])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool,
+                                   policy={"attempts": 1, "on_exhausted": "fail"})
+    assert run.verdict.status == "fail" and run.verdict.attempts == 1
+
+
+def test_a_tool_exception_and_bad_json_use_up_attempts():
+    ask, _ = scripted(CALL, CALL)
+    call_tool, _ = tools([RuntimeError("timeout"), RuntimeError("timeout")])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    assert run.verdict.status == "error" and run.verdict.problems == ["factual_lookup failed: timeout"]
+    assert run.call.error == "timeout"
+    ask, _ = scripted(ValueError("Expecting value"), CALL, ANSWER)
+    call_tool, _ = tools([FOUND])
+    assert interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool).verdict.ok
+
+
+# --- Python steps under the same policy ----------------------------------------------------------
+
+def test_a_step_that_raises_is_retried_then_reports_an_error(monkeypatch):
+    attempts = []
+
+    def flaky(step_input):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("busy")
+        return StepOutput(True, "ok")
+    step = interface.get("check-citations")
+    monkeypatch.setattr(step, "run", flaky)
+    assert interface.run_step("check-citations", StepInput()).ok and len(attempts) == 2
+    monkeypatch.setattr(step, "run", lambda step_input: (_ for _ in ()).throw(RuntimeError("broken")))
+    out = interface.run_step("check-citations", StepInput())
+    assert not out.ok and out.error and out.message == ("The Check citations step stopped with an error after 2 "
+                                                        "attempts: broken")
+    assert interface.run_step("nope", StepInput()).error
+
+
+def test_a_failed_step_result_is_not_retried(monkeypatch):
+    calls = []
+    monkeypatch.setattr(interface.get("check-citations"), "run",
+                        lambda step_input: calls.append(1) or StepOutput(False, "2 problems"))
+    out = interface.run_step("check-citations", StepInput())
+    assert not out.ok and not out.error and len(calls) == 1, "the work failing goes back through the squad's loop"
+
+
+# --- Novous's host and route ---------------------------------------------------------------------
+
+def test_the_host_reads_specs_from_the_catalog_and_the_route_runs_the_bridge(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from orchestration import logic_orchestration
+    from server import app
+
+    host = logic_orchestration.steps_host
+    assert host.spec("factual_lookup").params["source"]["choices"][0] == "wikipedia"
+    assert host.spec("no_such_tool") is None
+    ask, _ = scripted(CALL, ANSWER)
+    monkeypatch.setattr(host, "ask_with", lambda model: ask)
+    monkeypatch.setattr(host, "call_tool", lambda name, args: FOUND)
+    client = TestClient(app)
+    body = client.post("/api/orchestration/micro/tool-check",
+                       json={"task": "When was the transistor invented?", "tools": ["factual_lookup"]}).json()
+    assert body["status"] == "pass" and body["model"] == "qwen2.5-coder:14b" and body["answer"] == "In 1947."
+    assert body["call"]["tool"] == "factual_lookup" and len(body["trace"]) == 6
+    response = client.post("/api/orchestration/micro/tool-check", json={"task": "x", "tools": ["no_such_tool"]})
+    assert response.status_code == 400 and "Unknown tool: no_such_tool" in response.json()["detail"]
+
+
+# --- Test conditions, the flow's "sent" messages, and the docstring view -------------------------
+
+def test_a_run_is_compared_with_its_test_condition():
+    expect = {"tool": "factual_lookup", "args": {"query": "transistor"}, "answer_contains": ["1947"], "status": "pass"}
+    assert interface.check_expectations(expect, "pass", "factual_lookup", {"query": "Transistor invention"}, "In 1947.").ok
+    verdict = interface.check_expectations(expect, "error", "scrape_urls", {"urls": "x"}, "")
+    assert verdict.problems == [
+        "Expected the tool factual_lookup, but it called scrape_urls.",
+        "Expected the argument 'query' to contain 'transistor', but it was not given.",
+        "Expected the answer to contain '1947', but it was '(none)'.",
+        "Expected the run to end with pass, but it ended with error."]
+    assert interface.check_expectations({}, "error", "", None, "").ok, "an empty condition expects nothing"
+
+
+def test_the_trace_shows_what_python_sent_before_each_reply():
+    ask, _ = scripted({"tool": "factual_lookup", "args": {"query": "t", "source": "google"}}, CALL, ANSWER)
+    call_tool, _ = tools([FOUND])
+    run = interface.run_micro_tool("When?", {"factual_lookup": LOOKUP}, ask, call_tool)
+    asks = [step for step in run.trace if step["step"].startswith("ask_")]
+    assert [m["role"] for m in asks[0]["sent"]] == ["system", "user"] and "Task: When?" in asks[0]["sent"][1]["content"]
+    assert [m["role"] for m in asks[1]["sent"]] == ["user"] and '"status": "fail"' in asks[1]["sent"][0]["content"], \
+        "only what is new since the last reply: the send-back"
+    assert '"status": "pass"' in asks[2]["sent"][0]["content"] and "1947" in asks[2]["sent"][0]["content"]
+
+
+def test_the_routes_show_docstrings_and_keep_test_conditions(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from orchestration import logic_orchestration
+    from server import app
+
+    host = logic_orchestration.steps_host
+    monkeypatch.setattr(type(host), "TESTS_DIR", tmp_path)
+    client = TestClient(app)
+    spec = client.get("/api/orchestration/micro/tool-spec/factual_lookup").json()
+    assert spec["signature"].startswith("factual_lookup(query") and spec["docstring"].startswith("Look up facts")
+    assert spec["returns"]["results"]["is_list"] and spec["params"]["source"]["choices"][0] == "wikipedia"
+    assert client.get("/api/orchestration/micro/tool-spec/nope").status_code == 404
+    case = {"name": "Transistor", "task": "When was the transistor invented?", "tools": ["factual_lookup"],
+            "expect": {"tool": "factual_lookup", "answer_contains": ["1947"]}}
+    assert client.get("/api/orchestration/micro/tests/factual_lookup").json()["cases"] == []
+    saved = client.put("/api/orchestration/micro/tests/factual_lookup", json={"cases": [case]}).json()["cases"]
+    assert saved[0]["expect"] == {"tool": "factual_lookup", "args": {}, "answer_contains": ["1947"]}
+    assert json.loads((tmp_path / "factual_lookup.json").read_text(encoding="utf-8"))["cases"] == saved
+    assert client.get("/api/orchestration/micro/tests/..%2Fx").status_code in (400, 404)
+    ask, _ = scripted(CALL, ANSWER)
+    monkeypatch.setattr(host, "ask_with", lambda model: ask)
+    monkeypatch.setattr(host, "call_tool", lambda name, args: FOUND)
+    body = client.post("/api/orchestration/micro/tool-check", json={**case, "expect": {"answer_contains": ["1950"]}}).json()
+    assert body["status"] == "pass" and body["expectation"] == {
+        "status": "fail", "problems": ["Expected the answer to contain '1950', but it was 'In 1947.'."]}
+
+```
+
+## `tests/test_required_tools_and_save_file.py`
+```python
+"""Backup checks for local models in squads: `require_tool_call` (a reply without a tool call gets a
+correction ending with the agent's own reminder, then one fresh turn, then the task fails and the
+reply is discarded), the reminder shown in the member's context snapshot, and the Save to file
+Novous step (named automatically, never overwriting, written in code). Models are scripted."""
+
+import json
+from datetime import datetime
+
+import pytest
+import yaml
+
+from core_engine import logic_core_engine
+from core_engine.logic_core_engine import Agent, agent_library
+from core_engine.schemas_core_engine import AgentProfile
+from file_manager.logic_file_manager import file_backend
+from novous_steps import ToolResult
+from novous_steps.steps.check_citations import citation_problems
+from orchestration import logic_orchestration
+from orchestration.logic_orchestration import (
+    LeadPattern, RequiredToolNotCalled, subagent_runner, usage_event_data,
+)
+from scratchpadMemory.logic_scratchpadMemory import squad_scratchpad
+from squads.logic_squads import squad_architect
+from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
+from tests.test_lead_pattern import (  # noqa: F401  (pytest fixtures)
+    FINAL, QUERY, FakeModel, delegate, entries, finish, lead, library, members, run, save_squad,
+)
+
+CALL = json.dumps({"name": "read_file", "arguments": {"path": "notes.txt"}})
+
+
+def required_agent(monkeypatch, replies, reminder="Call read_file now.", rounds=None, extra_tools=False):
+    model = FakeModel(replies)
+    monkeypatch.setattr(logic_core_engine, "serialized_ollama_chat", model)
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return "file text"
+
+    def write_squad_scratchpad(content: str) -> str:
+        """Write a note."""
+        return "saved"
+
+    extras = {"require_tool_call": True, **({"tool_reminder": reminder} if reminder else {}),
+              **({"max_tool_rounds": rounds} if rounds else {})}
+    tools = [read_file, write_squad_scratchpad] if extra_tools else [read_file]
+    profile = AgentProfile(id="worker", name="Worker", mode="agent", system_prompt="You work.",
+                           tools=[t.__name__ for t in tools], extras=extras)
+    return Agent(model="any", tools=tools, profile=profile), model
+
+
+def user_messages(model):
+    return [m["content"] for m in model.calls[-1]["messages"] if m.get("role") == "user"]
+
+
+# --- The check inside one turn ---------------------------------------------------------------
+
+def test_a_reply_without_a_tool_call_gets_one_correction_ending_with_the_agents_reminder(monkeypatch):
+    agent, model = required_agent(monkeypatch, ["From memory: five papers.", CALL, "Based on the file."])
+    assert agent.think("Find sources.") == "Based on the file."
+    correction = user_messages(model)[1]
+    assert correction.startswith("You replied without calling any of your tools, so your answer is not based on "
+                                 "real data. Your tools are: read_file.")
+    assert correction.endswith("[Reminder] Call read_file now."), "the user's own reminder is the last thing it reads"
+    assert agent.failures["no_tool_call"] == 1 and not agent.missed_required_tool
+    stats = agent.run_stats()
+    assert "no_tool_calls" in stats["flags"] and stats["level"] == "warn"
+    assert usage_event_data("worker", stats)["fail_no_tool_call"] == 1
+
+
+def test_a_turn_that_calls_its_tool_is_not_corrected(monkeypatch):
+    agent, model = required_agent(monkeypatch, [CALL, "Based on the file."])
+    assert agent.think("Find sources.") == "Based on the file."
+    assert len(model.calls) == 2 and "no_tool_call" not in agent.failures
+    assert agent.run_stats()["flags"] == [] or "no_tool_calls" not in agent.run_stats()["flags"]
+
+
+def test_a_second_miss_marks_the_turn_and_without_a_reminder_the_correction_is_generic(monkeypatch):
+    agent, model = required_agent(monkeypatch, ["From memory.", "Still from memory."], reminder="")
+    assert agent.think("Find sources.") == "Still from memory."
+    assert agent.missed_required_tool and agent.failures["no_tool_call"] == 2
+    assert "[Reminder]" not in user_messages(model)[1]
+
+
+def test_only_the_agents_own_tools_count(monkeypatch):
+    note = json.dumps({"name": "write_squad_scratchpad", "arguments": {"content": "a note"}})
+    agent, model = required_agent(monkeypatch, [note, "Done from memory.", CALL, "Based on the file."], extra_tools=True)
+    agent.required_tool_names = {"read_file"}
+    assert agent.think("Find sources.") == "Based on the file."
+    assert agent.failures["no_tool_call"] == 1, "a notepad call does not satisfy the check"
+
+
+def test_the_check_is_off_unless_required_and_needs_a_round_to_correct(monkeypatch):
+    agent, model = required_agent(monkeypatch, ["From memory."])
+    agent.require_tool_call = False
+    assert agent.think("Go.") == "From memory." and len(model.calls) == 1
+    agent, model = required_agent(monkeypatch, ["From memory."], rounds=1)
+    assert agent.think("Go.") == "From memory." and agent.missed_required_tool, "no room to correct: marked at once"
+
+
+# --- Squad runs: one fresh turn, then the task fails -----------------------------------------
+
+def require_on(library, agent="researcher", reminder="Call read_file now."):
+    path = library / "squads" / "research" / f"{agent}.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        "type: subagent", f"type: subagent\nremind_every_turn: true\ntool_reminder: {reminder}\nrequire_tool_call: true", 1),
+        encoding="utf-8")
+
+
+def scripted_turns(monkeypatch, outcomes):
+    """Agent.think stand-in: each fresh Agent takes the next (reply, missed) outcome."""
+    seen = []
+
+    def think(self, message):
+        reply, missed = outcomes[len(seen)]
+        seen.append((id(self), message, sorted(self.required_tool_names or [])))
+        self.missed_required_tool = missed
+        if missed:
+            self.note_failure("no_tool_call", "", "missed")
+            self.note_failure("no_tool_call", "", "missed again")
+        return reply
+    monkeypatch.setattr(logic_orchestration.Agent, "think", think)
+    return seen
+
+
+def test_a_squad_member_that_keeps_skipping_its_tool_gets_one_fresh_turn(library, monkeypatch):
+    save_squad()
+    require_on(library)
+    squad_scratchpad.begin("tr_fresh", "research", "q")
+    seen = scripted_turns(monkeypatch, [("made up", True), ("from the tool", False)])
+    assert subagent_runner.run_agent_turn("researcher", "Find sources.", trace_id="tr_fresh") == "from the tool"
+    assert len(seen) == 2 and seen[0][0] != seen[1][0], "the retry is a new agent with a clean conversation"
+    assert seen[1][1] == "Find sources.\n\n[Reminder] Call read_file now."
+    assert seen[1][2] == ["read_file"], "only the agent's listed tools count"
+
+
+def test_a_squad_member_that_misses_twice_more_is_failed_and_its_reply_discarded(library, monkeypatch):
+    save_squad()
+    require_on(library)
+    squad_scratchpad.begin("tr_fail", "research", "q")
+    scripted_turns(monkeypatch, [("made up", True), ("made up again", True)])
+    with pytest.raises(RequiredToolNotCalled, match=r"researcher replied 4 times without calling its tools \(read_file\); "
+                                                    r"its reply was discarded"):
+        subagent_runner.run_agent_turn("researcher", "Find sources.", trace_id="tr_fail")
+
+
+def test_outside_squad_runs_there_is_no_retry(library, monkeypatch):
+    save_squad()
+    require_on(library)
+    seen = scripted_turns(monkeypatch, [("made up", True)])
+    assert subagent_runner.run_agent_turn("researcher", "Find sources.") == "made up"
+    assert len(seen) == 1
+
+
+def test_the_lead_sees_the_failure_and_can_send_the_member_again(library, lead, monkeypatch):
+    save_squad()
+    attempts = []
+
+    def turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        attempts.append(agent_id)
+        if agent_id == "researcher" and attempts.count("researcher") == 1:
+            raise RequiredToolNotCalled("researcher replied 4 times without calling its tools (read_file); its reply "
+                                        "was discarded so nothing made up reaches the next step.")
+        return f"{agent_id} done"
+
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", turn)
+    lead([delegate("researcher", "Find sources"), delegate("researcher", "Find sources"),
+          delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert results[0].startswith("Failed: researcher replied 4 times without calling its tools")
+    assert results[1:] == ["researcher done", "writer done"]
+
+
+def test_the_reminder_shows_in_the_members_context_snapshot(library, lead, members):
+    save_squad()
+    require_on(library)
+    lead([delegate("researcher", "Find sources"), delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    context = next(json.loads(entry["content"]) for entry in entries(trace_id, "context")
+                   if entry["title"] == "T1 member context")
+    assert json.dumps(context["sections"]).count("Call read_file now.") == 1
+    assert "Reminder (added to the end of the message)" in json.dumps(context["sections"])
+
+
+# --- Saving the setting ----------------------------------------------------------------------
+
+def test_set_agent_reminder_writes_require_tool_call_and_keeps_the_rest(library):
+    save_squad()
+    result = agent_library.set_agent_reminder("subagent", "researcher", True, "Call read_file now.", True)
+    assert result["require_tool_call"] is True
+    data = yaml.safe_load((library / "squads" / "research" / "researcher.yaml").read_text(encoding="utf-8"))
+    assert (data["remind_every_turn"], data["tool_reminder"], data["require_tool_call"]) == (True, "Call read_file now.", True)
+    assert data["tools"] == ["read_file"] and data["prompt"].startswith("# Researcher")
+    agent_library.set_agent_reminder("subagent", "researcher", True, "Call read_file now.")  # None keeps it
+    data = yaml.safe_load((library / "squads" / "research" / "researcher.yaml").read_text(encoding="utf-8"))
+    assert data["require_tool_call"] is True
+
+
+def folder_save(members, **lead_extra):
+    return SquadFolderSave(
+        name="Research", objective="Answer research questions.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead.",
+              **lead_extra},
+        members=members)
+
+
+def test_the_squad_builder_saves_and_loads_tool_use_settings(library):
+    squad_architect.save_folder("research", folder_save([
+        {"agent_id": "researcher", "name": "Researcher", "tools": ["read_file"], "prompt": "# Researcher",
+         "remind_every_turn": True, "tool_reminder": "Call read_file now.", "require_tool_call": True},
+        {"agent_id": "writer", "name": "Writer", "prompt": "# Writer"},
+    ]))
+    node = squad_architect.folder_detail("research")["nodes"]["researcher"]
+    assert (node["remind_every_turn"], node["tool_reminder"], node["require_tool_call"]) == (True, "Call read_file now.", True)
+    writer = yaml.safe_load((library / "squads" / "research" / "writer.yaml").read_text(encoding="utf-8"))
+    assert "require_tool_call" not in writer, "an agent saved without the settings gets no keys"
+    # A later save that leaves them out keeps them.
+    squad_architect.save_folder("research", folder_save([
+        {"agent_id": "researcher", "name": "Researcher", "tools": ["read_file"], "prompt": None},
+        {"agent_id": "writer", "name": "Writer", "prompt": None},
+    ]))
+    assert squad_architect.folder_detail("research")["nodes"]["researcher"]["require_tool_call"] is True
+
+
+@pytest.mark.parametrize("members, lead_extra, message", [
+    ([{"agent_id": "save-file", "name": "Save", "require_tool_call": True}], {}, "takes no reminder or tool settings"),
+    ([{"agent_id": "writer", "name": "Writer", "prompt": "# W", "require_tool_call": True}], {}, "needs at least one tool"),
+    ([{"agent_id": "writer", "name": "Writer", "prompt": "# W"}], {"require_tool_call": True}, "the Lead has no tools"),
+])
+def test_tool_use_settings_are_refused_where_they_cannot_work(library, members, lead_extra, message):
+    with pytest.raises(ValueError, match=message):
+        squad_architect.save_folder("research", folder_save(members, **lead_extra))
+
+
+# --- Save to file ------------------------------------------------------------------------------
+
+@pytest.fixture
+def files(tmp_path, monkeypatch):
+    root = tmp_path / "files"
+    root.mkdir()
+    monkeypatch.setattr(file_backend, "workspace_root", lambda: root)
+    return root
+
+
+def save_with_writer_and_save_step():
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Answer research questions.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=[{"agent_id": "writer", "name": "Writer", "description": "writes the report", "prompt": "# Writer"},
+                 {"agent_id": "save-file", "name": "Save to file", "tools": [], "prompt": None}],
+        pipeline=PipelineDraft(nodes=[{"agent": "writer"}, {"agent": "save-file"}],
+                               edges=[["START", "writer"], ["START", "save-file"], ["writer", "save-file"],
+                                      ["save-file", "FINISH"]]),
+    ))
+
+
+def expected_name():
+    return LeadPattern.report_file_name("research", QUERY, datetime.now().strftime("%Y-%m-%d"))
+
+
+@pytest.mark.parametrize("squad, request_text, name", [
+    ("literature-review", "Write a literature review on the effects of microplastics on human health.",
+     "literature_review_effects_microplastics_human_health_2026-11-29.txt"),
+    ("planner", "", "planner_2026-11-29.txt"),
+    ("literature-review", "history and global economic consequences of the transatlantic slave trade across centuries",
+     "literature_review_history_global_economic_consequences_transatlantic_slave_2026-11-29.txt"),
+])
+def test_reports_are_named_from_the_request_and_the_date(squad, request_text, name):
+    assert LeadPattern.report_file_name(squad, request_text, "2026-11-29") == name
+
+
+def test_the_save_step_writes_the_writers_own_text_in_code(library, lead, files, monkeypatch):
+    save_with_writer_and_save_step()
+
+    def turn(agent_id, prompt, parameters=None, trace_id=None, **hooks):
+        squad_scratchpad.post(trace_id, "writer", "note", "Draft outline", "1. Intro")
+        return "TITLE: Heating\n\nINTRODUCTION\nHeat pumps are efficient."
+
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", turn)
+    model = lead([delegate("writer", "Write the review"), delegate("save-file", "Save the review"), finish(), FINAL])
+    trace_id = run().trace_id
+    saved = files / "squad_reports" / expected_name()
+    assert saved.read_text(encoding="utf-8") == "TITLE: Heating\n\nINTRODUCTION\nHeat pumps are efficient.", \
+        "the notes block a result may carry is not saved"
+    result = [entry["content"] for entry in entries(trace_id, "result")][1]
+    assert result == (f"Saved 54 characters from T1 (writer) to squad_reports/{expected_name()} "
+                      "in the file manager folder.")
+    assert "| save-file | Novous step: saves the previous step's full result as a .txt file" in \
+        model.calls[0]["messages"][1]["content"]
+
+
+def test_heading_marks_are_removed_only_when_plain_text_was_asked_for(library, lead, files, monkeypatch):
+    assert LeadPattern.plain_text("## TITLE\nHeat\n### Theme 1\nText with # inside\n#hashtag") == \
+        "TITLE\nHeat\nTheme 1\nText with # inside\n#hashtag"
+    save_with_writer_and_save_step()
+    monkeypatch.setattr(subagent_runner, "run_agent_turn", lambda *a, **k: "## TITLE\nHeat pumps.")
+    lead([delegate("writer", "Write the review"), delegate("save-file", "Save the review as plain text"), finish(), FINAL])
+    run()
+    assert (files / "squad_reports" / expected_name()).read_text(encoding="utf-8") == "TITLE\nHeat pumps."
+    lead([delegate("writer", "Write the review"), delegate("save-file", "Save the review"), finish(), FINAL])
+    run()
+    second = files / "squad_reports" / expected_name().replace(".txt", "-2.txt")
+    assert second.read_text(encoding="utf-8") == "## TITLE\nHeat pumps.", "otherwise the text is saved word for word"
+
+
+def test_the_save_step_never_overwrites(library, lead, members, files):
+    save_with_writer_and_save_step()
+    (files / "squad_reports").mkdir()
+    (files / "squad_reports" / expected_name()).write_text("older review", encoding="utf-8")
+    lead([delegate("writer", "Write the review"), delegate("save-file", "Save the review"), finish(), FINAL])
+    run()
+    assert (files / "squad_reports" / expected_name()).read_text(encoding="utf-8") == "older review"
+    assert (files / "squad_reports" / expected_name().replace(".txt", "-2.txt")).read_text(encoding="utf-8") == "writer result #1"
+
+
+def test_the_save_step_refuses_when_there_is_nothing_new_to_save(library, lead, members, files):
+    save_with_writer_and_save_step()
+    lead([delegate("save-file", "Save the review"), finish("blocked"), FINAL])
+    trace_id = run().trace_id
+    assert entries(trace_id, "result")[0]["content"] == "Failed: There is nothing to save yet: no step has finished."
+
+    members.failures["writer"] = 1
+    lead([delegate("writer", "Write the review"), delegate("save-file", "Save the review"), finish("blocked"), FINAL])
+    trace_id = run().trace_id
+    assert entries(trace_id, "result")[1]["content"].startswith(
+        "Failed: The last step (T1 writer) did not finish, so there is no new result to save.")
+    assert not (files / "squad_reports").exists()
+
+
+# --- Check citations, and the writer -> check -> writer loop ----------------------------------
+
+EVIDENCE = json.dumps({"results": [
+    {"title": "Plastics in people", "url": "https://doi.org/10.1007/s13280-021-01589-9"},
+    {"url": "https://en.wikipedia.org/wiki/Microplastics", "text": "..."}]})
+REAL = ("TITLE: Microplastics\n\nINTRODUCTION\nText (Blackburn & Green, 2021).\n\nREFERENCES\n"
+        "Blackburn, K. J., & Green, D. (2021). The potential effects. AMBIO. https://doi.org/10.1007/s13280-021-01589-9\n\n"
+        "Microplastics. (n.d.). In Wikipedia. https://en.wikipedia.org/wiki/Microplastics")
+FAKE_REFS = REAL + ("\n\nAronne, L. J. (2017). Time-restricted feeding. Nutrition. https://doi.org/10.1016/j.nut.2017.03.012"
+                    "\n\nVarady, K. A. (2011). Intermittent fasting and human health.")
+
+
+def test_the_citation_check_finds_references_no_tool_returned():
+    assert citation_problems(REAL, EVIDENCE) == ([], 2)
+    problems, checked = citation_problems(FAKE_REFS, EVIDENCE)
+    assert checked == 4 and len(problems) == 2
+    assert "10.1016/j.nut.2017.03.012 was not returned by any tool" in problems[0]
+    assert problems[1].startswith("- Varady, K. A. (2011)") and "has no DOI or URL" in problems[1]
+    assert citation_problems("No list here.", EVIDENCE) == (["There is no REFERENCES section to check."], 0)
+    one_per_line = REAL.replace("\n\nMicroplastics.", "\nMicroplastics.")
+    assert citation_problems(one_per_line, EVIDENCE) == ([], 2)
+
+
+def test_a_failed_check_sends_the_writer_back_with_the_problems_then_the_review_is_saved(library, lead, files, monkeypatch):
+    squad_architect.save_folder("research", SquadFolderSave(
+        name="Research", objective="Answer research questions.",
+        lead={"agent_id": "research-lead", "name": "Research Lead", "prompt": "# Research Lead\n\n## Role\nYou lead."},
+        members=[{"agent_id": "writer", "name": "Writer", "prompt": "# Writer"},
+                 {"agent_id": "check-citations", "name": "Check citations", "tools": [], "prompt": None},
+                 {"agent_id": "save-file", "name": "Save to file", "tools": [], "prompt": None}],
+        pipeline=PipelineDraft(nodes=[{"agent": "writer"}, {"agent": "check-citations"}, {"agent": "save-file"}],
+                               edges=[["START", "writer"], ["writer", "check-citations"], ["check-citations", "writer"],
+                                      ["check-citations", "save-file"], ["save-file", "FINISH"]]),
+    ))
+    monkeypatch.setattr(logic_orchestration, "tool_results",
+                        lambda trace_id: (ToolResult("factual_lookup", EVIDENCE),))
+    prompts, replies = [], [FAKE_REFS, REAL]
+    monkeypatch.setattr(subagent_runner, "run_agent_turn",
+                        lambda agent_id, prompt, *a, **k: prompts.append(prompt) or replies.pop(0))
+    model = lead([delegate("writer", "Write the review"), delegate("check-citations", "Check the references"),
+                  delegate("writer", "Fix the references the check listed"), delegate("check-citations", "Check again"),
+                  delegate("save-file", "Save the review"), finish(), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert results[1].startswith("Failed: The citation check found 2 problems in T1 (writer) (4 references checked):")
+    assert "Problems the citation check found in your last result (T2)" in prompts[1]
+    assert "10.1016/j.nut.2017.03.012 was not returned by any tool" in prompts[1], "the writer is shown the problems"
+    assert results[3] == ("Citation check passed: all 2 references in T3 (writer) carry a DOI or URL that a tool "
+                          "returned in this run, none is listed twice, and every in-text citation has a reference.")
+    assert (files / "squad_reports" / expected_name()).read_text(encoding="utf-8") == REAL, "the fixed review is saved"
+    # After the failed check, the loop edge back to the writer was open to the Lead.
+    assert "writer" in json.dumps(model.calls[2]["format"]["properties"]["agent"]["enum"])
+
+
+def test_tool_results_are_recorded_per_run():
+    logic_orchestration.record_tool_evidence("tr_evidence", ["first result", "", "second result"])
+    assert logic_orchestration.tool_evidence("tr_evidence") == "first result\nsecond result"
+    logic_orchestration.record_tool_evidence(None, ["ignored"])
+    # With the tool's name; notepad reads hold what models wrote, so they are not evidence.
+    logic_orchestration.record_tool_evidence("tr_named", [("factual_lookup", "{}"), ("read_squad_scratchpad", "10.1/x")])
+    assert logic_orchestration.tool_results("tr_named") == (ToolResult("factual_lookup", "{}"),
+                                                            ToolResult("read_squad_scratchpad", "10.1/x"))
+    assert logic_orchestration.tool_evidence("tr_named") == "{}"
 
 ```
 
@@ -60822,10 +68609,12 @@ class TestToolCatalog(unittest.TestCase):
             "search_knowledge_branch",
             "list_knowledge_branch_documents",
             "read_knowledge_branch_document",
+            # micro agents (orchestration/logic_orchestration.py): a sub-agent asks its micro agent
+            "ask_micro_agent",
         }
         for exp in expected:
             self.assertIn(exp, names)
-        self.assertEqual(len(tools), 32)  # core built-ins plus promoted custom tools
+        self.assertEqual(len(tools), 36)  # core built-ins, promoted custom tools, the 3 web tools and ask_micro_agent
 
     def test_tools_directory_contains_only_the_soc_modules_and_promoted_module(self):
         # allowed_paths.json is private local configuration and may be absent.
@@ -60838,6 +68627,7 @@ class TestToolCatalog(unittest.TestCase):
                 "logic_tools.py",
                 "promoted_tools.py",
                 "schemas_tools.py",
+                "web_tools.py",  # web research tools (search, scrape, factual lookup)
             },
         )
 
@@ -61857,6 +69647,370 @@ if __name__ == "__main__":
     unittest.main()
 
 ````
+
+## `tests/test_web_tools.py`
+```python
+"""Web research tools: the URL finder (ddgs stubbed), the page scraper and the free-API factual
+lookup (httpx stubbed with MockTransport). Nothing here touches the network."""
+
+import json
+
+import httpx
+import pytest
+
+from tools import web_tools as w
+
+
+# --- helpers ---------------------------------------------------------------------------------
+
+class FakeDDGS:
+    """Answers ddgs queries from a function of (method, query, backend) -> list of hits."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    def text(self, query, max_results=10, backend="auto"):
+        self.calls.append(("text", query, backend))
+        return self.answer("text", query, backend)[:max_results]
+
+    def news(self, query, max_results=10, backend="auto"):
+        self.calls.append(("news", query, backend))
+        return self.answer("news", query, backend)[:max_results]
+
+
+@pytest.fixture
+def ddgs(monkeypatch):
+    def install(answer):
+        fake = FakeDDGS(answer)
+        monkeypatch.setattr(w, "_ddgs", lambda: fake)
+        return fake
+    return install
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """Route every httpx request to handler(request); every host counts as public."""
+    def install(handler):
+        monkeypatch.setattr(w, "_TRANSPORT", httpx.MockTransport(handler))
+        monkeypatch.setattr(w, "_resolve", lambda host: ["93.184.216.34"])
+        w._robots_cache.clear()
+        w._wb_countries.clear()
+    yield install
+    w._robots_cache.clear()
+    w._wb_countries.clear()
+
+
+def html_page(title, body):
+    return f"<html><head><title>{title}</title></head><body><article><h1>{title}</h1>" \
+           f"<p>{body}</p></article><nav>menu menu</nav></body></html>"
+
+
+def hits(*urls):
+    return [{"title": f"T{i}", "href": u, "url": u} for i, u in enumerate(urls)]
+
+
+# --- 1. internet_Search_URL_finder -----------------------------------------------------------
+
+def test_search_needs_a_phrase(ddgs):
+    ddgs(lambda *a: [])
+    out = json.loads(w.internet_Search_URL_finder("   "))
+    assert out["results"] == [] and "search_term" in out["error"]
+
+
+def test_search_reads_a_json_object_argument(ddgs):
+    fake = ddgs(lambda m, q, b: hits("https://en.wikipedia.org/wiki/Moon"))
+    out = json.loads(w.internet_Search_URL_finder('{"query": "the  Moon", "search": "wikipedia", "max_results": 2}'))
+    assert out["phrase"] == "the Moon" and out["search"] == "wikipedia"
+    assert out["results"][0]["url"] == "https://en.wikipedia.org/wiki/Moon"
+    assert "site:en.wikipedia.org" in fake.calls[0][1]
+
+
+def test_search_unknown_mode_becomes_factual_and_filters_domains(ddgs):
+    ddgs(lambda m, q, b: hits("https://www.npr.org/a", "https://spam.example.com/x",
+                              "https://www.npr.org/a", "https://news.bbc.com/b"))
+    out = json.loads(w.internet_Search_URL_finder("topic", "nonsense", "10"))
+    assert out["search"] == "factual"
+    urls = [r["url"] for r in out["results"]]
+    assert "https://spam.example.com/x" not in urls
+    assert urls.count("https://www.npr.org/a") == 1          # de-duplicated
+    assert {r["source"] for r in out["results"]} <= {"npr.org", "news.bbc.com"}
+
+
+def test_search_factual_mix_leaves_out_britannica(ddgs):
+    fake = ddgs(lambda *a: [])
+    w.internet_Search_URL_finder("topic")
+    assert all("britannica" not in q for _, q, _ in fake.calls)
+
+
+def test_search_falls_back_to_an_unfiltered_search(ddgs):
+    def answer(method, query, backend):
+        return [] if "site:" in query else hits("https://anything.example.org/page")
+    ddgs(answer)
+    out = json.loads(w.internet_Search_URL_finder("rare topic", "reference"))
+    assert [r["source"] for r in out["results"]] == ["anything.example.org"]
+
+
+def test_search_tries_bing_when_auto_returns_nothing(ddgs):
+    fake = ddgs(lambda m, q, b: hits("https://en.wikipedia.org/wiki/X") if b == "bing" else [])
+    out = json.loads(w.internet_Search_URL_finder("x", "wikipedia"))
+    assert out["results"] and ("text", fake.calls[1][1], "bing") in fake.calls
+
+
+def test_search_uses_wikipedia_api_when_web_search_is_down(ddgs, web):
+    ddgs(lambda *a: (_ for _ in ()).throw(RuntimeError("blocked")))
+    web(lambda req: httpx.Response(200, json={"query": {"search": [{"title": "Hubble Space Telescope"}]}}))
+    out = json.loads(w.internet_Search_URL_finder("hubble"))
+    assert out["results"][0]["url"] == "https://en.wikipedia.org/wiki/Hubble_Space_Telescope"
+    assert "Wikipedia" in out["note"]
+
+
+def test_search_clamps_max_results(ddgs):
+    ddgs(lambda m, q, b: hits(*[f"https://site{i}.example.com/" for i in range(30)]))
+    out = json.loads(w.internet_Search_URL_finder("x", "general", "99"))
+    assert len(out["results"]) == 10
+    out = json.loads(w.internet_Search_URL_finder("x", "general", "abc"))
+    assert len(out["results"]) == 6
+
+
+# --- 2. scrape_urls --------------------------------------------------------------------------
+
+def site(pages, robots=None):
+    """A fake web: url -> (status, content-type, body)."""
+    def handler(request):
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(200, text=robots or "") if robots else httpx.Response(404)
+        status, ctype, body = pages.get(url, (404, "text/html", "missing"))
+        headers = {"content-type": ctype}
+        if 300 <= status < 400:
+            headers["location"] = body
+            body = ""
+        return httpx.Response(status, headers=headers, text=body)
+    return handler
+
+
+def test_extract_urls_from_search_json_and_text():
+    search_json = json.dumps({"results": [{"url": "https://a.org/x"}, {"url": "https://b.org/y"}]})
+    assert w._extract_urls(search_json) == ["https://a.org/x", "https://b.org/y"]
+    assert w._extract_urls("see https://a.org/x, and (https://c.org/z).") == ["https://a.org/x", "https://c.org/z"]
+
+
+def test_scrape_reads_main_text(web):
+    body = "The telescope was launched in 1990 and has made many discoveries. " * 5
+    web(site({"https://a.org/x": (200, "text/html; charset=utf-8", html_page("Hubble", body))}))
+    out = json.loads(w.scrape_urls(json.dumps({"results": [{"url": "https://a.org/x"}]})))
+    page = out["pages"][0]
+    assert page["url"] == "https://a.org/x" and page["source"] == "a.org"
+    assert "launched in 1990" in page["text"] and "menu menu" not in page["text"]
+    assert out["failed"] == []
+
+
+def test_scrape_returns_the_author_date_and_site_a_page_declares(web):
+    body = "Microplastics were found in human blood samples in a new study. " * 6
+    page = html_page("Plastic in blood", body).replace(
+        "<head>", '<head><meta name="author" content="Jane Doe"><meta property="og:site_name" content="Example News">'
+                  '<meta property="article:published_time" content="2023-05-04">')
+    web(site({"https://news.example.org/a": (200, "text/html", page)}))
+    found = json.loads(w.scrape_urls("https://news.example.org/a"))["pages"][0]
+    assert found["author"] == "Jane Doe" and found["date"].startswith("2023-05-04") and found["site"] == "Example News"
+    web(site({"https://a.org/x": (200, "text/html", html_page("Plain", body))}))
+    plain = json.loads(w.scrape_urls("https://a.org/x"))["pages"][0]
+    assert "author" not in plain, "only what the page declares"
+
+
+def test_scrape_needs_links(web):
+    web(site({}))
+    out = json.loads(w.scrape_urls("no links here"))
+    assert out["pages"] == [] and "No http" in out["error"]
+
+
+def test_scrape_caps_the_number_of_pages(web):
+    pages = {f"https://s{i}.org/": (200, "text/html", html_page(f"P{i}", "words " * 50)) for i in range(7)}
+    web(site(pages))
+    out = json.loads(w.scrape_urls(" ".join(pages)))
+    assert len(out["pages"]) == 5
+    assert [f["reason"] for f in out["failed"]] == ["over the 5-page limit"] * 2
+
+
+def test_scrape_refuses_private_addresses(web, monkeypatch):
+    web(site({"http://intranet.local/": (200, "text/html", html_page("secret", "secret " * 40))}))
+    monkeypatch.setattr(w, "_resolve", lambda host: ["10.0.0.5"])
+    out = json.loads(w.scrape_urls("http://intranet.local/"))
+    assert out["pages"] == [] and "public" in out["failed"][0]["reason"]
+
+
+def test_scrape_refuses_redirects_to_private_addresses(web, monkeypatch):
+    web(site({"https://a.org/go": (302, "text/html", "http://127.0.0.1/admin")}))
+    monkeypatch.setattr(w, "_resolve", lambda host: ["127.0.0.1"] if host == "127.0.0.1" else ["93.184.216.34"])
+    out = json.loads(w.scrape_urls("https://a.org/go"))
+    assert out["pages"] == [] and "public" in out["failed"][0]["reason"]
+
+
+def test_scrape_respects_robots_txt(web):
+    web(site({"https://a.org/private/x": (200, "text/html", html_page("x", "y " * 40))},
+             robots="User-agent: *\nDisallow: /private/"))
+    out = json.loads(w.scrape_urls("https://a.org/private/x"))
+    assert out["pages"] == [] and "robots.txt" in out["failed"][0]["reason"]
+
+
+def test_scrape_rejects_non_html_and_reports_http_errors(web):
+    web(site({"https://a.org/file.pdf": (200, "application/pdf", "%PDF"),
+              "https://a.org/gone": (500, "text/html", "oops")}))
+    out = json.loads(w.scrape_urls("https://a.org/file.pdf https://a.org/gone"))
+    reasons = {f["url"]: f["reason"] for f in out["failed"]}
+    assert "not a web page" in reasons["https://a.org/file.pdf"]
+    assert reasons["https://a.org/gone"] == "HTTP 500"
+
+
+def test_scrape_truncates_each_page_and_the_whole_output(web):
+    pages = {f"https://s{i}.org/": (200, "text/html", html_page(f"P{i}", "longword " * 3000)) for i in range(5)}
+    web(site(pages))
+    out = json.loads(w.scrape_urls(" ".join(pages), "5000"))
+    assert all(p["truncated"] for p in out["pages"])
+    assert sum(len(p["text"]) for p in out["pages"]) <= w.SCRAPE_OUTPUT_CAP
+    out = json.loads(w.scrape_urls("https://s0.org/", "600"))
+    assert len(out["pages"][0]["text"]) <= 602
+
+
+# --- 3. factual_lookup -----------------------------------------------------------------------
+
+def test_lookup_rejects_unknown_source_and_empty_query(web):
+    web(lambda req: httpx.Response(500))
+    assert "Unknown source" in json.loads(w.factual_lookup("x", "myspace"))["error"]
+    assert "non-empty" in json.loads(w.factual_lookup("  "))["error"]
+
+
+def test_lookup_wikipedia(web):
+    web(lambda req: httpx.Response(200, json={"query": {"pages": [
+        {"index": 2, "title": "B", "fullurl": "https://en.wikipedia.org/wiki/B", "extract": "Second."},
+        {"index": 1, "title": "A", "fullurl": "https://en.wikipedia.org/wiki/A", "extract": "First. " * 600},
+    ]}}))
+    out = json.loads(w.factual_lookup("a", "wikipedia", "2"))
+    assert [r["title"] for r in out["results"]] == ["A", "B"]
+    assert len(out["results"][0]["text"]) <= w.LOOKUP_ENTRY_CAP + 2
+    assert "data" not in out["results"][0]
+
+
+def test_lookup_wikidata_labels_linked_items(web):
+    def handler(req):
+        params = dict(req.url.params)
+        if params.get("action") == "wbsearchentities":
+            return httpx.Response(200, json={"search": [{"id": "Q1"}]})
+        if params.get("props") == "labels":
+            return httpx.Response(200, json={"entities": {"Q5": {"labels": {"en": {"value": "human"}}}}})
+        return httpx.Response(200, json={"entities": {"Q1": {
+            "labels": {"en": {"value": "Ada Lovelace"}}, "descriptions": {"en": {"value": "mathematician"}},
+            "claims": {
+                "P31": [{"mainsnak": {"datavalue": {"type": "wikibase-entityid", "value": {"id": "Q5"}}}}],
+                "P569": [{"mainsnak": {"datavalue": {"type": "time", "value": {"time": "+1815-12-10T00:00:00Z"}}}}],
+            }}}})
+    web(handler)
+    result = json.loads(w.factual_lookup("Ada Lovelace", "wikidata"))["results"][0]
+    assert result["url"] == "https://www.wikidata.org/wiki/Q1"
+    assert result["data"] == {"instance of": "human", "date of birth": "1815-12-10"}
+
+
+def test_lookup_scholar_rebuilds_the_abstract(web):
+    web(lambda req: httpx.Response(200, json={"results": [{
+        "display_name": "Paper", "doi": "https://doi.org/10.1/x", "publication_year": 2020,
+        "abstract_inverted_index": {"world": [1], "hello": [0]}, "authorships": [], "cited_by_count": 3}]}))
+    result = json.loads(w.factual_lookup("x", "scholar"))["results"][0]
+    assert result["text"] == "hello world" and result["data"]["year"] == 2020
+
+
+def test_lookup_scholar_returns_everything_an_apa_reference_needs(web):
+    web(lambda req: httpx.Response(200, json={"results": [{
+        "display_name": "Plastics in people", "doi": "https://doi.org/10.1/y", "publication_year": 2021,
+        "authorships": [{"author": {"display_name": "Ann Lee"}}, {"author": {"display_name": "Bo Kim"}}],
+        "biblio": {"volume": "371", "issue": "6530", "first_page": "672", "last_page": "674"},
+        "primary_location": {"source": {"display_name": "Science"}}}]}))
+    data = json.loads(w.factual_lookup("x", "scholar"))["results"][0]["data"]
+    assert data == {"year": 2021, "authors": "Ann Lee, Bo Kim", "author_count": 2, "journal": "Science",
+                    "volume": "371", "issue": "6530", "pages": "672-674", "doi": "https://doi.org/10.1/y"}
+
+
+def test_lookup_scholar_keeps_the_last_author_of_a_long_list(web):
+    people = [{"author": {"display_name": f"Author {chr(65 + i)} Person{i}"}} for i in range(25)]
+    web(lambda req: httpx.Response(200, json={"results": [{
+        "display_name": "Big study", "doi": "https://doi.org/10.1/z", "publication_year": 2020, "authorships": people}]}))
+    data = json.loads(w.factual_lookup("x", "scholar"))["results"][0]["data"]
+    names = data["authors"].split(", ")
+    assert len(names) == 20 and names[18] == "Author S Person18" and names[19] == "Author Y Person24"
+    assert data["author_count"] == 25
+
+
+def test_lookup_arxiv_parses_atom(web):
+    atom = """<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1</id>
+    <title> Dark  matter </title><summary>About it.</summary><published>2020-01-02T00:00:00Z</published>
+    <author><name>A. Author</name></author></entry></feed>"""
+    web(lambda req: httpx.Response(200, text=atom, headers={"content-type": "application/atom+xml"}))
+    result = json.loads(w.factual_lookup("dark matter", "arxiv"))["results"][0]
+    assert result == {"title": "Dark matter", "url": "http://arxiv.org/abs/1", "text": "About it.",
+                      "data": {"published": "2020-01-02", "authors": "A. Author"}}
+
+
+def test_lookup_worldbank_matches_indicator_and_country(web):
+    def handler(req):
+        path = req.url.path
+        if path == "/v2/country":
+            return httpx.Response(200, json=[{}, [
+                {"id": "MEX", "name": "Mexico", "region": {"value": "Latin America & Caribbean"}},
+                {"id": "CAN", "name": "Canada", "region": {"value": "North America"}},
+            ]])
+        assert path == "/v2/country/MEX/indicator/NY.GDP.PCAP.CD"
+        return httpx.Response(200, json=[{}, [
+            {"date": "2024", "value": 13000.5, "countryiso3code": "MEX",
+             "indicator": {"value": "GDP per capita"}, "country": {"value": "Mexico"}}]])
+    web(handler)
+    result = json.loads(w.factual_lookup("what can GDP per capita in Mexico be", "worldbank"))["results"][0]
+    assert result["data"] == {"2024": 13000.5} and "MEX" in result["url"]
+
+
+def test_lookup_worldbank_explains_what_it_needs(web):
+    web(lambda req: httpx.Response(200, json=[{}, [{"id": "MEX", "name": "Mexico", "region": {"value": "x"}}]]))
+    assert "indicator" in json.loads(w.factual_lookup("Mexico", "worldbank"))["error"]
+    assert "country" in json.loads(w.factual_lookup("GDP of Atlantis", "worldbank"))["error"]
+
+
+def test_lookup_reports_http_errors_and_empty_results(web):
+    web(lambda req: httpx.Response(429))
+    assert json.loads(w.factual_lookup("x", "news"))["error"] == "HTTP 429 from api.gdeltproject.org"
+    web(lambda req: httpx.Response(200, json={"docs": []}))
+    assert "Nothing found" in json.loads(w.factual_lookup("x", "books"))["error"]
+
+
+def test_tools_are_registered_with_string_parameters():
+    from core_engine.logic_core_engine import tool_catalog
+    # A clean reload: this test module already imported web_tools, which registered its tools once.
+    tool_catalog.load_tools(reload=True)
+    for name in ("internet_Search_URL_finder", "scrape_urls", "factual_lookup"):
+        assert name in tool_catalog.registry, name
+    assert not any("web_tools" in key for key in tool_catalog.load_errors)
+
+
+def test_workbench_gets_a_runnable_copy_of_each_plugin_tool():
+    """Opening a web tool in the Tool Workbench brings the file's helpers along, leaves the other
+    tools and the Novous `tool` import out, and puts the chosen tool first among public functions."""
+    from test_environment.logic_test_environment import tool_workbench
+
+    for name in ("internet_Search_URL_finder", "scrape_urls", "factual_lookup"):
+        source = tool_workbench.get_custom_tool_source(name)["test_source"]
+        assert tool_workbench.get_function_definition(source).name == name
+        assert "FACTUAL_SOURCES" in source and "def _dump" in source
+        assert "core_engine" not in source and "@tool" not in source
+        others = {"internet_Search_URL_finder", "scrape_urls", "factual_lookup"} - {name}
+        assert not any(f"def {other}(" in source for other in others)
+        compile(source, name, "exec")
+
+
+def test_workbench_leaves_other_tools_as_a_single_function():
+    from test_environment.logic_test_environment import tool_workbench
+
+    assert tool_workbench.plugin_test_source("tools/promoted_tools.py", "ask_user_window") is None
+    assert tool_workbench.plugin_test_source("tools/logic_tools.py", "read_file") is None
+
+```
 
 ## `tools/__init__.py`
 ```python
@@ -63309,6 +71463,769 @@ class MapPageRequest(BaseModel):
 
 ```
 
+## `tools/web_tools.py`
+```python
+"""Web research tools: find URLs on factual sites, scrape pages to clean text, and look up
+facts through free public APIs (Wikipedia, Wikidata, OpenAlex, arXiv, PubMed, World Bank,
+Open Library, GDELT).
+
+Every tool returns a JSON string and never raises for network trouble: failures are
+reported in the result so the model can carry on. Each tool caps its own run time and
+output size, because Novous runs tools in the server process with no limit of its own.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import socket
+import threading
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+
+import httpx
+
+from core_engine.logic_core_engine import tool
+
+USER_AGENT = "NovousResearchBot/1.0 (+local research assistant)"
+HTTP_TIMEOUT = 10.0
+# Tests replace this with an httpx.MockTransport.
+_TRANSPORT: httpx.BaseTransport | None = None
+
+# ---------------------------------------------------------------------------
+# Factual site groups used by the URL finder
+# ---------------------------------------------------------------------------
+
+FACTUAL_SOURCES: dict[str, list[str]] = {
+    "wikipedia": ["en.wikipedia.org"],
+    "reference": [
+        "en.wikipedia.org",
+        "britannica.com",
+        "encyclopedia.com",
+        "infoplease.com",
+        "scholarpedia.org",
+    ],
+    "news": ["apnews.com", "reuters.com", "npr.org", "pbs.org", "bbc.com"],
+    "data": [
+        "data.gov",
+        "data.worldbank.org",
+        "cia.gov",
+        "census.gov",
+        "pubmed.ncbi.nlm.nih.gov",
+        "usgs.gov",
+    ],
+    "science": ["arxiv.org", "openalex.org", "nasa.gov", "nih.gov", "nature.com"],
+}
+# The default mix leaves out Britannica, whose terms limit automated copying.
+FACTUAL_SOURCES["factual"] = (
+    [d for d in FACTUAL_SOURCES["reference"] if d != "britannica.com"]
+    + FACTUAL_SOURCES["news"]
+    + FACTUAL_SOURCES["data"]
+)
+_FACTUAL_GROUPS = ("reference", "news", "data")
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+def _client(timeout: float = HTTP_TIMEOUT, follow_redirects: bool = True) -> httpx.Client:
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+        transport=_TRANSPORT,
+    )
+
+
+def _cap(text: str, limit: int) -> tuple[str, bool]:
+    """Cut text to at most ``limit`` characters at a word boundary; returns (text, truncated)."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text, False
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    if space > limit * 0.8:
+        cut = cut[:space]
+    return cut.rstrip() + " …", True
+
+
+def _int_arg(value, default: int, low: int, high: int) -> int:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        number = default
+    return max(low, min(high, number))
+
+
+def _host(url: str) -> str:
+    return urlparse(url).netloc.lower().split("@")[-1].split(":")[0].removeprefix("www.")
+
+
+def _resolve(host: str) -> list[str]:
+    """IP addresses a host name resolves to (tests replace this)."""
+    return [info[4][0] for info in socket.getaddrinfo(host, None)]
+
+
+def _is_public_host(host: str) -> bool:
+    """True when every address the host resolves to is a public internet address."""
+    if not host:
+        return False
+    try:
+        addresses = _resolve(host)
+    except OSError:
+        return False
+    if not addresses:
+        return False
+    for address in addresses:
+        ip = ipaddress.ip_address(address.split("%")[0])
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return True
+
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]{},]+", re.IGNORECASE)
+
+
+def _extract_urls(text) -> list[str]:
+    """Every distinct http(s) URL in any input: a list, a JSON document or plain text."""
+    if isinstance(text, (list, dict)):
+        text = json.dumps(text)
+    found: list[str] = []
+    for match in _URL_RE.findall(str(text or "")):
+        url = match.rstrip(".;:!?'\"")
+        if url not in found:
+            found.append(url)
+    return found
+
+
+_robots_cache: dict[str, RobotFileParser | None] = {}
+_robots_lock = threading.Lock()
+
+
+def _robots_allowed(url: str, client: httpx.Client) -> bool:
+    """Respect robots.txt. A missing file allows everything; 401/403 forbids everything;
+    an unreachable file is treated as allowed."""
+    parts = urlparse(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    with _robots_lock:
+        cached = _robots_cache.get(origin, ...)
+    if cached is ...:
+        parser: RobotFileParser | None = RobotFileParser()
+        try:
+            response = client.get(origin + "/robots.txt", timeout=5.0)
+            if response.status_code in (401, 403):
+                parser.disallow_all = True
+            elif response.status_code >= 400:
+                parser = None
+            else:
+                parser.parse(response.text.splitlines())
+        except httpx.HTTPError:
+            parser = None
+        with _robots_lock:
+            _robots_cache[origin] = parser
+        cached = parser
+    return True if cached is None else cached.can_fetch(USER_AGENT, url)
+
+
+def _dump(obj: dict) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# 1. URL finder
+# ---------------------------------------------------------------------------
+
+def _ddgs():
+    from ddgs import DDGS  # imported lazily so a missing package only breaks this tool's call
+
+    return DDGS(timeout=10)
+
+
+# ddgs backends are often rate-limited one at a time; "auto" rotates engines, Bing is the steadiest.
+_SEARCH_BACKENDS = ("auto", "bing")
+# Web search stops starting new queries after this many seconds and uses what it has
+# (or the Wikipedia fallback): blocked engines otherwise make one call take 30+ seconds.
+SEARCH_BUDGET_S = 12.0
+
+
+def _search(engine, method: str, query: str, max_results: int, deadline: float | None = None) -> list:
+    """Run one ddgs query, trying the next backend when one returns nothing or fails.
+    Past ``deadline`` (a time.monotonic() value) no new query is started."""
+    last: Exception | None = None
+    for backend in _SEARCH_BACKENDS:
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        try:
+            items = getattr(engine, method)(query, max_results=max_results, backend=backend) or []
+        except Exception as exc:
+            last = exc
+            continue
+        if items:
+            return items
+    if last is not None and "no results" not in str(last).lower():
+        raise last
+    return []
+
+
+def _wikipedia_urls(phrase: str, limit: int) -> list[dict]:
+    """Last resort when web search gives nothing: Wikipedia's own search API."""
+    with _client() as client:
+        data = _get_json(client, "https://en.wikipedia.org/w/api.php", {
+            "action": "query", "format": "json", "formatversion": "2", "list": "search",
+            "srsearch": phrase, "srlimit": limit,
+        })
+    return [{"title": hit.get("title", ""),
+             "url": "https://en.wikipedia.org/wiki/" + hit.get("title", "").replace(" ", "_"),
+             "source": "en.wikipedia.org"}
+            for hit in (data.get("query") or {}).get("search") or []]
+
+
+def _collect(items, url_key: str, allowed: list[str] | None, seen: set[str],
+             results: list[dict], limit: int) -> None:
+    for item in items or []:
+        if len(results) >= limit:
+            return
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get(url_key) or item.get("href") or item.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        host = _host(url)
+        if allowed is not None and not any(host == d or host.endswith(f".{d}") for d in allowed):
+            continue
+        seen.add(url)
+        results.append({"title": str(item.get("title") or "").strip(), "url": url, "source": host or "web"})
+
+
+@tool
+def internet_Search_URL_finder(search_term: str, search: str = "factual", max_results: str = "6") -> str:
+    """Search the web for pages about a phrase and return their titles and URLs, preferring free factual sites.
+
+    search picks the sites: factual (reference + news + data, the default), wikipedia,
+    reference, news, data, science, or general (the whole web). When the chosen sites give
+    nothing, an unfiltered web search is used instead. Returns JSON:
+    {phrase, search, results: [{title, url, source}], error?}.
+    """
+    phrase = search_term
+    if isinstance(search_term, dict):
+        data = search_term
+    else:
+        data = {}
+        text = str(search_term or "").strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                data = parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                data = {}
+    if data:
+        phrase = data.get("search_term") or data.get("query") or data.get("phrase") or data.get("term") or ""
+        search = data.get("search") or search
+        max_results = data.get("max_results") or max_results
+    phrase = " ".join(str(phrase or "").split())
+
+    mode = str(search or "factual").strip().lower()
+    if mode not in FACTUAL_SOURCES and mode != "general":
+        mode = "factual"
+    limit = _int_arg(max_results, 6, 1, 10)
+
+    if not phrase:
+        return _dump({"phrase": "", "search": mode, "results": [],
+                      "error": "Provide a non-empty phrase in 'search_term'."})
+
+    results: list[dict] = []
+    seen: set[str] = set()
+    error: str | None = None
+    deadline = time.monotonic() + SEARCH_BUDGET_S
+    try:
+        engine = _ddgs()
+        if mode in FACTUAL_SOURCES:
+            groups = [FACTUAL_SOURCES[g] for g in _FACTUAL_GROUPS] if mode == "factual" else [FACTUAL_SOURCES[mode]]
+            if mode == "factual":
+                groups[0] = [d for d in groups[0] if d != "britannica.com"]
+            per_group = max(3, limit // len(groups) + 2)
+            for group in groups:
+                if len(results) >= limit:
+                    break
+                scoped = f"{phrase} ({' OR '.join(f'site:{d}' for d in group)})"
+                method, key = ("news", "url") if mode == "news" else ("text", "href")
+                before = len(results)
+                try:
+                    _collect(_search(engine, method, scoped, per_group, deadline), key, group, seen, results, limit)
+                except Exception:  # one failing group should not end the search
+                    pass
+                # Some engines ignore "site:a OR site:b"; ask the group's top sites one at a time.
+                for domain in group[:2] if len(results) == before else ():
+                    try:
+                        _collect(_search(engine, method, f"{phrase} site:{domain}", per_group, deadline),
+                                 key, group, seen, results, min(limit, before + per_group))
+                    except Exception:
+                        continue
+        if not results:
+            try:
+                _collect(_search(engine, "text", phrase, limit, deadline), "href", None, seen, results, limit)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+
+    fallback = None
+    if not results:
+        try:
+            _collect(_wikipedia_urls(phrase, limit), "url", None, seen, results, limit)
+            fallback = "wikipedia-api" if results else None
+        except Exception as exc:
+            error = error or f"{type(exc).__name__}: {exc}"
+
+    out = {"phrase": phrase, "search": mode, "results": results[:limit]}
+    if fallback:
+        out["note"] = "Web search returned nothing; these come from Wikipedia's search."
+    if error and not results:
+        out["error"] = error
+    return _dump(out)
+
+
+# ---------------------------------------------------------------------------
+# 2. Scraper
+# ---------------------------------------------------------------------------
+
+MAX_SCRAPE_URLS = 5
+SCRAPE_BUDGET_S = 40.0
+MAX_PAGE_BYTES = 2_000_000
+SCRAPE_OUTPUT_CAP = 12_000
+_MAX_REDIRECTS = 5
+
+
+def _fetch_html(url: str, client: httpx.Client) -> tuple[str, str]:
+    """Fetch one page, checking every redirect hop; returns (final_url, html)."""
+    current = url
+    for _ in range(_MAX_REDIRECTS + 1):
+        parts = urlparse(current)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("only http and https links can be read")
+        if not _is_public_host(parts.hostname or ""):
+            raise ValueError("address is not a public internet host")
+        if not _robots_allowed(current, client):
+            raise ValueError("the site's robots.txt does not allow reading this page")
+        with client.stream("GET", current) as response:
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    raise ValueError(f"redirect without a location (HTTP {response.status_code})")
+                current = urljoin(current, location)
+                continue
+            if response.status_code >= 400:
+                raise ValueError(f"HTTP {response.status_code}")
+            ctype = response.headers.get("content-type", "").lower()
+            if ctype and not any(t in ctype for t in ("text/html", "application/xhtml", "text/plain")):
+                raise ValueError(f"not a web page ({ctype.split(';')[0]})")
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > MAX_PAGE_BYTES:
+                    break
+            encoding = response.encoding or "utf-8"
+            return current, bytes(body[:MAX_PAGE_BYTES]).decode(encoding, errors="replace")
+    raise ValueError("too many redirects")
+
+
+def _strip_tags(html: str) -> str:
+    html = re.sub(r"(?is)<(script|style|noscript|nav|footer|header|svg)[^>]*>.*?</\1>", " ", html)
+    text = re.sub(r"(?s)<[^>]+>", " ", html)
+    text = re.sub(r"&nbsp;|&#160;", " ", text)
+    return " ".join(text.split())
+
+
+def _page_text(html: str, url: str) -> tuple[str, str, dict]:
+    """(title, main text, metadata) of a page; metadata holds the author, date and site name the
+    page declares, when it does (citations are built from them)."""
+    title, text, info = "", "", {}
+    try:
+        import trafilatura
+
+        text = trafilatura.extract(html, url=url, include_comments=False, include_tables=True) or ""
+        meta = trafilatura.extract_metadata(html)
+        title = (getattr(meta, "title", None) or "") if meta else ""
+        for key, attribute in (("author", "author"), ("date", "date"), ("site", "sitename")):
+            value = " ".join(str(getattr(meta, attribute, None) or "").split()) if meta else ""
+            if value:
+                info[key] = value[:200]
+    except Exception:
+        text = ""
+    if not title:
+        match = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+        title = " ".join(match.group(1).split()) if match else ""
+    if not text.strip():
+        text = _strip_tags(html)
+    return title.strip(), text.strip(), info
+
+
+def _scrape_one(url: str) -> dict:
+    with _client(follow_redirects=False) as client:
+        final_url, html = _fetch_html(url, client)
+    title, text, info = _page_text(html, final_url)
+    if not text:
+        raise ValueError("no readable text on the page")
+    return {"url": final_url, "source": _host(final_url), "title": title, **info, "text": text}
+
+
+@tool
+def scrape_urls(urls: str, max_chars_per_page: str = "2500") -> str:
+    """Read up to 5 web pages and return each page's main text, without menus or ads.
+
+    urls can be anything containing links: a JSON list, the output of
+    internet_Search_URL_finder, or plain text. Pages whose robots.txt forbids reading,
+    non-public addresses and non-HTML files are skipped. Returns JSON:
+    {pages: [{url, source, title, author?, date?, site?, chars, truncated, text}], failed: [{url, reason}]}.
+    """
+    found = [u for u in _extract_urls(urls) if urlparse(u).scheme in ("http", "https")]
+    skipped = found[MAX_SCRAPE_URLS:]
+    targets = found[:MAX_SCRAPE_URLS]
+    per_page = _int_arg(max_chars_per_page, 2500, 500, 5000)
+    if not targets:
+        return _dump({"pages": [], "failed": [],
+                      "error": "No http(s) links found in 'urls'. Pass the URLs to read."})
+
+    outcomes: dict[str, dict] = {}
+    pool = ThreadPoolExecutor(max_workers=min(5, len(targets)))
+    futures = {pool.submit(_scrape_one, url): url for url in targets}
+    try:
+        for future in as_completed(futures, timeout=SCRAPE_BUDGET_S):
+            url = futures[future]
+            try:
+                outcomes[url] = {"ok": future.result()}
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+                if isinstance(exc, httpx.TimeoutException):
+                    reason = "timed out"
+                elif isinstance(exc, httpx.HTTPError):
+                    reason = f"{type(exc).__name__}: {exc}"
+                outcomes[url] = {"error": reason}
+    except TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    good = [outcomes[u]["ok"] for u in targets if "ok" in outcomes.get(u, {})]
+    # Share the output cap between the pages that worked.
+    if good:
+        per_page = min(per_page, max(500, (SCRAPE_OUTPUT_CAP - 1500) // len(good)))
+    pages = []
+    for page in good:
+        text, truncated = _cap(page["text"], per_page)
+        pages.append({**{k: page[k] for k in ("url", "source", "title")},
+                      **{k: page[k] for k in ("author", "date", "site") if page.get(k)},
+                      "chars": len(page["text"]), "truncated": truncated, "text": text})
+    failed = [{"url": u, "reason": outcomes.get(u, {}).get("error", "timed out")}
+              for u in targets if "ok" not in outcomes.get(u, {})]
+    failed += [{"url": u, "reason": f"over the {MAX_SCRAPE_URLS}-page limit"} for u in skipped]
+    return _dump({"pages": pages, "failed": failed})
+
+
+# ---------------------------------------------------------------------------
+# 3. Factual lookup through free APIs
+# ---------------------------------------------------------------------------
+
+LOOKUP_ENTRY_CAP = 1500
+LOOKUP_OUTPUT_CAP = 8000
+
+
+def _get_json(client: httpx.Client, url: str, params: dict) -> dict | list:
+    response = client.get(url, params=params)
+    response.raise_for_status()
+    return response.json()
+
+
+def _lookup_wikipedia(client, query, limit):
+    data = _get_json(client, "https://en.wikipedia.org/w/api.php", {
+        "action": "query", "format": "json", "formatversion": "2",
+        "generator": "search", "gsrsearch": query, "gsrlimit": limit,
+        "prop": "extracts|info", "exintro": "1", "explaintext": "1", "exlimit": "max",
+        "inprop": "url", "redirects": "1",
+    })
+    pages = sorted((data.get("query") or {}).get("pages") or [], key=lambda p: p.get("index", 0))
+    return [{"title": p.get("title", ""), "url": p.get("fullurl") or
+             f"https://en.wikipedia.org/wiki/{p.get('title', '').replace(' ', '_')}",
+             "text": p.get("extract", "")} for p in pages]
+
+
+_WIKIDATA_FACTS = {
+    "P31": "instance of", "P17": "country", "P36": "capital", "P569": "date of birth",
+    "P570": "date of death", "P571": "founded", "P576": "dissolved", "P1082": "population",
+    "P2046": "area", "P6": "head of government", "P35": "head of state", "P856": "website",
+    "P106": "occupation", "P27": "citizenship", "P625": "coordinates",
+}
+
+
+def _claim_value(snak: dict):
+    value = (snak.get("datavalue") or {}).get("value")
+    kind = (snak.get("datavalue") or {}).get("type")
+    if kind == "wikibase-entityid":
+        return ("entity", value.get("id"))
+    if kind == "time":
+        return ("text", value.get("time", "").lstrip("+").split("T")[0])
+    if kind == "quantity":
+        return ("text", value.get("amount", "").lstrip("+"))
+    if kind == "globecoordinate":
+        return ("text", f"{value.get('latitude')}, {value.get('longitude')}")
+    if kind in ("string", "external-id"):
+        return ("text", str(value))
+    if kind == "monolingualtext":
+        return ("text", value.get("text", ""))
+    return None
+
+
+def _lookup_wikidata(client, query, limit):
+    api = "https://www.wikidata.org/w/api.php"
+    hits = _get_json(client, api, {"action": "wbsearchentities", "search": query, "language": "en",
+                                   "format": "json", "limit": limit}).get("search") or []
+    ids = [h["id"] for h in hits if h.get("id")]
+    if not ids:
+        return []
+    entities = _get_json(client, api, {"action": "wbgetentities", "ids": "|".join(ids), "format": "json",
+                                       "props": "labels|descriptions|claims", "languages": "en"}).get("entities") or {}
+    raw: dict[str, dict[str, list]] = {}
+    linked: set[str] = set()
+    for qid in ids:
+        claims = (entities.get(qid) or {}).get("claims") or {}
+        facts: dict[str, list] = {}
+        for prop, label in _WIKIDATA_FACTS.items():
+            for claim in (claims.get(prop) or [])[:3]:
+                value = _claim_value(claim.get("mainsnak") or {})
+                if value:
+                    facts.setdefault(label, []).append(value)
+                    if value[0] == "entity":
+                        linked.add(value[1])
+        raw[qid] = facts
+    labels: dict[str, str] = {}
+    linked_ids = sorted(linked)
+    for start in range(0, len(linked_ids), 50):
+        chunk = _get_json(client, api, {"action": "wbgetentities", "ids": "|".join(linked_ids[start:start + 50]),
+                                        "format": "json", "props": "labels", "languages": "en"}).get("entities") or {}
+        for eid, ent in chunk.items():
+            labels[eid] = ((ent.get("labels") or {}).get("en") or {}).get("value", eid)
+    results = []
+    for qid in ids:
+        ent = entities.get(qid) or {}
+        facts = {label: ", ".join(labels.get(v, v) if kind == "entity" else v for kind, v in values)
+                 for label, values in raw[qid].items()}
+        results.append({
+            "title": ((ent.get("labels") or {}).get("en") or {}).get("value", qid),
+            "url": f"https://www.wikidata.org/wiki/{qid}",
+            "text": ((ent.get("descriptions") or {}).get("en") or {}).get("value", ""),
+            "data": facts,
+        })
+    return results
+
+
+def _lookup_scholar(client, query, limit):
+    data = _get_json(client, "https://api.openalex.org/works", {"search": query, "per-page": limit})
+    results = []
+    for work in data.get("results") or []:
+        inverted = work.get("abstract_inverted_index") or {}
+        positions = sorted((pos, word) for word, spots in inverted.items() for pos in spots)
+        authorships = work.get("authorships") or []
+        # APA 7 lists up to 20 authors; with more, the first 19 and the last (author_count says so).
+        listed = authorships if len(authorships) <= 20 else authorships[:19] + authorships[-1:]
+        authors = [a.get("author", {}).get("display_name", "") for a in listed]
+        biblio = work.get("biblio") or {}
+        pages = "-".join(p for p in (biblio.get("first_page"), biblio.get("last_page")) if p)
+        source = ((work.get("primary_location") or {}).get("source") or {}).get("display_name") or ""
+        # Everything an APA reference needs, so the model never has to fill gaps from memory.
+        citation = {"year": work.get("publication_year"), "authors": ", ".join(a for a in authors if a),
+                    "author_count": len(authorships), "journal": source, "volume": biblio.get("volume"),
+                    "issue": biblio.get("issue"), "pages": pages, "doi": work.get("doi"),
+                    "cited_by": work.get("cited_by_count")}
+        results.append({
+            "title": work.get("display_name") or work.get("title") or "",
+            "url": work.get("doi") or work.get("id") or "",
+            "text": " ".join(word for _, word in positions),
+            "data": {k: v for k, v in citation.items() if v not in (None, "")},
+        })
+    return results
+
+
+_ATOM = {"a": "http://www.w3.org/2005/Atom"}
+
+
+def _lookup_arxiv(client, query, limit):
+    response = client.get("https://export.arxiv.org/api/query",
+                          params={"search_query": f"all:{query}", "max_results": limit})
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    results = []
+    for entry in root.findall("a:entry", _ATOM):
+        def field(name):
+            node = entry.find(f"a:{name}", _ATOM)
+            return " ".join((node.text or "").split()) if node is not None else ""
+        authors = [" ".join((a.findtext("a:name", "", _ATOM)).split()) for a in entry.findall("a:author", _ATOM)][:5]
+        results.append({"title": field("title"), "url": field("id"), "text": field("summary"),
+                        "data": {"published": field("published")[:10], "authors": ", ".join(authors)}})
+    return results
+
+
+def _lookup_pubmed(client, query, limit):
+    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+    ids = (_get_json(client, base + "esearch.fcgi", {"db": "pubmed", "term": query, "retmode": "json",
+                                                     "retmax": limit}).get("esearchresult") or {}).get("idlist") or []
+    if not ids:
+        return []
+    response = client.get(base + "efetch.fcgi", params={"db": "pubmed", "id": ",".join(ids), "retmode": "xml"})
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    results = []
+    for article in root.findall(".//PubmedArticle"):
+        pmid = article.findtext(".//PMID", "")
+        title = "".join(article.find(".//ArticleTitle").itertext()) if article.find(".//ArticleTitle") is not None else ""
+        abstract = " ".join("".join(node.itertext()) for node in article.findall(".//Abstract/AbstractText"))
+        year = article.findtext(".//PubDate/Year", "") or article.findtext(".//PubDate/MedlineDate", "")[:4]
+        results.append({"title": " ".join(title.split()), "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                        "text": " ".join(abstract.split()), "data": {"year": year,
+                        "journal": article.findtext(".//Journal/Title", "")}})
+    return results
+
+
+# Longer phrases first so "gdp per capita" wins over "gdp".
+_WB_INDICATORS = [
+    ("gdp per capita", "NY.GDP.PCAP.CD"), ("gdp growth", "NY.GDP.MKTP.KD.ZG"), ("gdp", "NY.GDP.MKTP.CD"),
+    ("life expectancy", "SP.DYN.LE00.IN"), ("population", "SP.POP.TOTL"),
+    ("inflation", "FP.CPI.TOTL.ZG"), ("unemployment", "SL.UEM.TOTL.ZS"),
+    ("literacy", "SE.ADT.LITR.ZS"), ("poverty", "SI.POV.DDAY"), ("internet", "IT.NET.USER.ZS"),
+    ("electricity", "EG.ELC.ACCS.ZS"), ("exports", "NE.EXP.GNFS.CD"), ("imports", "NE.IMP.GNFS.CD"),
+    ("debt", "GC.DOD.TOTL.GD.ZS"), ("fertility", "SP.DYN.TFRT.IN"), ("infant mortality", "SP.DYN.IMRT.IN"),
+]
+_wb_countries: dict[str, str] = {}
+
+
+def _wb_country(client, query: str) -> tuple[str, str] | None:
+    if not _wb_countries:
+        data = _get_json(client, "https://api.worldbank.org/v2/country", {"format": "json", "per_page": 400})
+        for c in (data[1] if isinstance(data, list) and len(data) > 1 else []) or []:
+            if (c.get("region") or {}).get("value") != "Aggregates" or c.get("id") == "WLD":
+                _wb_countries[c["name"].lower()] = c["id"]
+    text = " " + re.sub(r"[^\w\s]", " ", query.lower()) + " "
+    for name in sorted(_wb_countries, key=len, reverse=True):
+        if f" {name} " in text:
+            return name, _wb_countries[name]
+    # ISO3 codes count only when written in capitals ("GDP MEX"), so "can" is not Canada.
+    codes = set(_wb_countries.values())
+    for token in re.findall(r"\b[A-Z]{3}\b", query):
+        if token in codes and token != "GDP":
+            return token.lower(), token
+    return None
+
+
+def _lookup_worldbank(client, query, limit):
+    lowered = query.lower()
+    indicator = next((code for phrase, code in _WB_INDICATORS if phrase in lowered), None)
+    if not indicator:
+        raise ValueError("Name an indicator: " + ", ".join(p for p, _ in _WB_INDICATORS) + ".")
+    country = _wb_country(client, query)
+    if not country:
+        raise ValueError("Name a country, for example 'GDP Mexico'.")
+    data = _get_json(client, f"https://api.worldbank.org/v2/country/{country[1]}/indicator/{indicator}",
+                     {"format": "json", "mrv": 5})
+    rows = data[1] if isinstance(data, list) and len(data) > 1 and data[1] else []
+    if not rows:
+        return []
+    series = {r.get("date"): r.get("value") for r in rows}
+    first = rows[0]
+    return [{
+        "title": f"{(first.get('indicator') or {}).get('value', indicator)} - {(first.get('country') or {}).get('value', '')}",
+        "url": f"https://data.worldbank.org/indicator/{indicator}?locations={first.get('countryiso3code') or country[1]}",
+        "text": "",
+        "data": series,
+    }]
+
+
+def _lookup_books(client, query, limit):
+    data = _get_json(client, "https://openlibrary.org/search.json",
+                     {"q": query, "limit": limit, "fields": "key,title,author_name,first_publish_year,subject"})
+    return [{"title": d.get("title", ""), "url": f"https://openlibrary.org{d.get('key', '')}",
+             "text": ", ".join((d.get("subject") or [])[:10]),
+             "data": {"authors": ", ".join((d.get("author_name") or [])[:3]),
+                      "first_published": d.get("first_publish_year")}}
+            for d in data.get("docs") or []]
+
+
+def _lookup_news(client, query, limit):
+    # GDELT is slow; give it longer than the other sources.
+    response = client.get("https://api.gdeltproject.org/api/v2/doc/doc", timeout=25.0,
+                          params={"query": query, "mode": "artlist", "format": "json",
+                                  "maxrecords": max(limit, 3), "sort": "datedesc"})
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except ValueError:  # GDELT answers rate limits and bad queries with plain text
+        raise ValueError(" ".join(response.text.split())[:200] or "GDELT returned no data")
+    return [{"title": a.get("title", ""), "url": a.get("url", ""), "text": "",
+             "data": {"date": a.get("seendate", ""), "site": a.get("domain", "")}}
+            for a in (data.get("articles") or [])[:limit]]
+
+
+_LOOKUPS = {
+    "wikipedia": _lookup_wikipedia,
+    "wikidata": _lookup_wikidata,
+    "scholar": _lookup_scholar,
+    "arxiv": _lookup_arxiv,
+    "pubmed": _lookup_pubmed,
+    "worldbank": _lookup_worldbank,
+    "books": _lookup_books,
+    "news": _lookup_news,
+}
+
+
+@tool
+def factual_lookup(query: str, source: str = "wikipedia", max_results: str = "3") -> str:
+    """Look up facts in free public databases and return short texts with their URLs, no scraping needed.
+
+    source: wikipedia (article intros, the default), wikidata (structured facts such as
+    dates, population, capital), scholar (OpenAlex papers with abstracts), arxiv (science
+    preprints), pubmed (medical abstracts), worldbank (country statistics, e.g.
+    'GDP per capita Mexico'), books (Open Library), news (recent articles via GDELT).
+    Returns JSON: {query, source, results: [{title, url, text, data?}], error?}.
+    """
+    text = " ".join(str(query or "").split())
+    name = str(source or "wikipedia").strip().lower()
+    limit = _int_arg(max_results, 3, 1, 10)
+    out: dict = {"query": text, "source": name, "results": []}
+    if not text:
+        out["error"] = "Provide a non-empty 'query'."
+        return _dump(out)
+    lookup = _LOOKUPS.get(name)
+    if lookup is None:
+        out["error"] = f"Unknown source '{name}'. Use one of: {', '.join(_LOOKUPS)}."
+        return _dump(out)
+    try:
+        with _client() as client:
+            results = lookup(client, text, limit)[:limit]
+    except Exception as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            message = f"HTTP {exc.response.status_code} from {_host(str(exc.request.url))}"
+        elif isinstance(exc, httpx.TimeoutException):
+            message = "the source timed out"
+        else:
+            message = str(exc) or type(exc).__name__
+        out["error"] = message
+        return _dump(out)
+
+    budget = LOOKUP_OUTPUT_CAP
+    for item in results:
+        entry_cap = max(200, min(LOOKUP_ENTRY_CAP, budget // max(1, len(results))))
+        item["text"], _ = _cap(str(item.get("text") or ""), entry_cap)
+        if not item.get("data"):
+            item.pop("data", None)
+        out["results"].append(item)
+    if not out["results"]:
+        out["error"] = "Nothing found. Try other words or another source."
+    return _dump(out)
+
+```
+
 ## `tools/data/tool_drafts.json`
 ```json
 {}
@@ -63324,7 +72241,10 @@ class MapPageRequest(BaseModel):
   "read_knowledge_branch_document": "Read the full text of one indexed document. Pass document_path exactly as a search result or list_knowledge_branch_documents shows it; knowledge_branch_id is optional (empty = the default branch).",
   "get_knowledge_catalog": "List the knowledge branches with their names, ids and document counts. Only needed to search a branch other than the default one.",
   "write_squad_scratchpad": "Save an extra note for later steps of this squad run, under your agent name and a title. Your reply is saved for the Lead automatically, so use this only for additional material, never instead of replying with your result.",
-  "read_squad_scratchpad": "Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content."
+  "read_squad_scratchpad": "Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content.",
+  "internet_Search_URL_finder": "Search the web for pages about a phrase, preferring free factual sites (search: factual, wikipedia, reference, news, data, science or general). Returns titles and URLs only; pass the URLs to scrape_urls to read them. Never invent URLs.",
+  "scrape_urls": "Read up to 5 web pages and get each page's main text with its URL. Pass the links exactly as you received them (the URL finder's result works as is). Pages that fail are listed under failed; use only the text returned.",
+  "factual_lookup": "Look up facts in free public databases with no web search needed: wikipedia (default), wikidata (dates, population, capital), scholar, arxiv, pubmed, worldbank (e.g. 'GDP per capita Mexico'), books, news. Each result has a URL to cite."
 }
 
 ```
