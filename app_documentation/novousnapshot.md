@@ -1,7 +1,7 @@
-Date: 2026-11-29
+Date: 2026-12-01
 Name: Novous Application Snapshot
-Filename: NOVOUS_APP_SNAPSHOT_20261129_new.md
-Commit: 43b6b27
+Filename: NOVOUS_APP_SNAPSHOT_20261201_new.md
+Commit: cd08907
 Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.
 
 # NOVOUS APPLICATION SNAPSHOT
@@ -208,9 +208,26 @@ process-local inference lock.
 - library/squads/literature-review/source_finder.yaml
 - library/squads/literature-review/squad.json
 - library/squads/literature-review/url_finder.yaml
+- library/squads/python-flask-squad/
+- library/squads/python-flask-squad/micro/
+- library/squads/python-flask-squad/micro/flask-evidence-checker.yaml
+- library/squads/python-flask-squad/python-flask-backend-builder.yaml
+- library/squads/python-flask-squad/python-flask-engineer.yaml
+- library/squads/python-flask-squad/python-flask-lead.md
+- library/squads/python-flask-squad/python-flask-planner.yaml
+- library/squads/python-flask-squad/python-flask-pseudocode.yaml
+- library/squads/python-flask-squad/python-flask-template-builder.yaml
+- library/squads/python-flask-squad/python-flask-tester.yaml
+- library/squads/python-flask-squad/python-flask-ui-reader.yaml
+- library/squads/python-flask-squad/python-flask-verifier.yaml
+- library/squads/python-flask-squad/squad.json
 - library/squads/rag-squad/
 - library/squads/rag-squad/rag-presenter.md
 - library/squads/rag-squad/rag-retriever.yaml
+- library/squads/zz-micro-test/
+- library/squads/zz-micro-test/squad.json
+- library/squads/zz-micro-test/zz-micro-lead.md
+- library/squads/zz-micro-test/zz-micro-writer.yaml
 - library/uncategorized/
 - library/uncategorized/README.md
 - mcpServers/
@@ -3073,6 +3090,9 @@ _CURRENT_AGENT_ID: ContextVar[str] = ContextVar("current_agent_id", default="")
 # Called after every successful tool call with (trace_id, agent_id, tool, args, result_text), so a
 # squad run can keep live evidence of what each tool really returned (orchestration registers one).
 TOOL_RESULT_HOOKS: list[Callable[[str, str, str, Any, str], None]] = []
+# What a turn returns when it used every tool round without writing a final answer. It is not a
+# result: a squad run fails the task when a member returns it.
+ROUNDS_EXHAUSTED_REPLY = "(Executed maximum tool rounds without final text summary.)"
 # The chat session whose turn is running; chat scratchpad tools read and write under it.
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("current_session_id", default="")
 MODEL_INFERENCE_LOCK = threading.RLock()
@@ -3186,6 +3206,18 @@ Lead with the direct answer, then follow with brief supporting detail. Use bulle
 
 
 # --- Agent definition parsing (pure helpers) ---------------------------------------
+
+def markdown_preamble(md_text: str) -> str:
+    """The text before the first '## ' section, without '# ' title lines. A Markdown agent's prompt is
+    built from its '## ' sections, so without this, instructions written before them were dropped."""
+    lines = []
+    for line in md_text.splitlines():
+        if line.startswith("## "):
+            break
+        if not line.startswith("# "):
+            lines.append(line)
+    return "\n".join(lines).strip()
+
 
 def parse_markdown_sections(md_text: str) -> dict:
     sections = {}
@@ -3512,6 +3544,7 @@ class AgentLibrary:
 
         prompt_parts = [
             f"You are {profile.name}.",
+            markdown_preamble(body),
             f"ROLE:\n{profile.role}" if profile.role else "",
             f"PURPOSE:\n{profile.purpose}" if profile.purpose else "",
             f"BOUNDARIES:\n{profile.boundaries}" if profile.boundaries else "",
@@ -4507,7 +4540,7 @@ class Agent:
                 self.observe(tool_name, result)
 
         self.note_failure("rounds_exhausted", "", "Maximum tool rounds reached without a final answer.")
-        return "(Executed maximum tool rounds without final text summary.)"
+        return ROUNDS_EXHAUSTED_REPLY
 
     def think_stream(self, user_input: str):
         """Like think(), but yields token / tool_event dicts as they happen."""
@@ -4563,7 +4596,7 @@ class Agent:
                 for event in self.tool_events[before:]:
                     yield {"type": "tool_event", "event": event}
         else:
-            final_text = "(Executed maximum tool rounds without final text summary.)"
+            final_text = ROUNDS_EXHAUSTED_REPLY
             self.note_failure("rounds_exhausted", "", "Maximum tool rounds reached without a final answer.")
 
         yield {"type": "done", "reply": final_text}
@@ -33171,8 +33204,8 @@ export function microSectionText(entries, defs = {}) {
     'After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.',
     ...lines,
     'To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.',
-    `Before you reply you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have it checked first `
-      + `(at most ${ASK_MICRO_PER_TASK} times per task).`].join('\n');
+    `Only after your own tools have run, you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have `
+      + `it checked before you reply (at most ${ASK_MICRO_PER_TASK} times per task). Asking does not replace your tools.`].join('\n');
 }
 
 /** The prompt's "## Micro Agents" section, or ''. */
@@ -41357,7 +41390,11 @@ always_run: [verify_numbers, check_links]  # micro tools Python runs on every it
                               #   Citations: check_citations, list_citable_sources
                               #   Code: check_python_syntax, check_imports, list_undefined_names
                               #   Text and editing: diff_facts, check_required_sections, text_stats
-input: claims                 # what Novous hands it, one item at a time:
+# fail_when: [check_claimed_tools.invented]  # optional tool.field rules over always_run outputs: when the
+                              #   field is set (non-empty list, text or true), Python fails the item
+                              #   without asking the model
+# quotes_from: evidence       # optional, checkers: quotes must come from the evidence, not the sub-agent's result
+input: claims               # what Novous hands it, one item at a time:
                               #   work        the sub-agent's whole result
                               #   claims      each sentence that states a fact
                               #   tool_calls  the result with each tool result it was given
@@ -42183,6 +42220,676 @@ prompt: |
 
 ```
 
+### library/squads/python-flask-squad/python-flask-backend-builder.yaml
+
+```yaml
+id: python-flask-backend-builder
+name: Flask Backend Builder
+description: Writes the four backend files from the skill and checks them
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+max_tool_rounds: 10
+tools:
+  - read_file
+  - write_file
+  - run_python_code
+  - ask_micro_agent
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask backend builder
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Your job is one command. Run exactly this line with run_python_code, replacing <project>:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); build_backend("<project>")
+  It writes app/__init__.py, app/routes.py, run.py and requirements.txt as novous-flask-skills/backend.md shows, using the site name the planner saved, then checks them. Do not write these files yourself and write no other Python, whatever the Lead's task lists. Only if the request names a route other than /, read backend.md and add that route as it describes.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the RESULT line your command printed, copied exactly. For example: DONE: RESULT: PASS build_tests: 3 tests ran, all passed. Use BLOCKED when the line says BLOCKED or the command failed, and add the exact error.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### read_file
+  Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
+
+  Parameters:
+  - path (required): The file or folder path, relative to the workspace root.
+  - request: An optional question or focus area to guide what is returned.
+
+  ### write_file
+  Write UTF-8 content to a workspace file by relative path (bare filenames go in the root).  Overwrites existing files and creates missing parent directories. Supports formats such as .txt, .md, .py, .json, .html, .css, and .js. Returns JSON with the resolved path and bytes written.
+
+  Parameters:
+  - path (required): The file or folder path, relative to the workspace root.
+  - content (required): The text to save.
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/python-flask-engineer.yaml
+
+```yaml
+id: python-flask-engineer
+name: Python Flask Engineer
+description: Fixes one named problem with the fixed fix commands or the skill content
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+max_tool_rounds: 10
+tools:
+  - read_file
+  - write_file
+  - run_python_code
+  - ask_micro_agent
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask correction engineer
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Fix only the problem the Lead names. Each fix is one line for run_python_code in this form; change only the command and <project>:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); fix_lint("<project>")
+
+  ## Which command
+  Ruff problems (codes such as I001 or F401): fix_lint("<project>").
+  A missing or broken app/__init__.py, app/routes.py, run.py or requirements.txt: build_backend("<project>").
+  A missing or different base.html, style.css, index.html or README.md: build_templates("<project>").
+  A missing or broken tests/test_app.py: build_tests("<project>").
+  Each build command rewrites its own files with the values the planner saved, then checks them. Anything else: run verify_project("<project>") and report its RESULT lines. Write a file by hand only when no command covers the problem.
+
+  Never create environments, install packages, edit the shared originals or touch other projects.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the RESULT line your command printed, copied exactly. For example: DONE: RESULT: PASS build_tests: 3 tests ran, all passed. Use BLOCKED when the line says BLOCKED or the command failed, and add the exact error.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### read_file
+  Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
+
+  Parameters:
+  - path (required): The file or folder path, relative to the workspace root.
+  - request: An optional question or focus area to guide what is returned.
+
+  ### write_file
+  Write UTF-8 content to a workspace file by relative path (bare filenames go in the root).  Overwrites existing files and creates missing parent directories. Supports formats such as .txt, .md, .py, .json, .html, .css, and .js. Returns JSON with the resolved path and bytes written.
+
+  Parameters:
+  - path (required): The file or folder path, relative to the workspace root.
+  - content (required): The text to save.
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/python-flask-lead.md
+
+```markdown
+---
+id: python-flask-lead
+name: "Python Flask Project Lead"
+description: "Coordinates planning, implementation and verified delivery"
+mode: agent
+model: "qwen2.5-coder:14b"
+environment: workspace
+version: 1
+tools: []
+---
+
+# Flask project lead
+
+## Order
+Planner, UI reader, pseudocode, backend builder, template builder, tester, verifier, then Finish. Each agent does only its own step with its own command. Never give one agent the whole project.
+
+## Every task
+Name the project folder in every task exactly as the request gives it, for example "Project folder: squad-validation-5". The planner saves the site name and page text in the project, so later agents need only the folder name. Keep each task to one sentence and do not list files or code. In expected_output, ask for "the RESULT line of your command"; never write a RESULT line yourself. If the planner reports that the folder already exists, finish blocked instead of reusing it.
+
+## When a step fails
+A result that starts with "Failed:" did not succeed, and its reason follows. Either send the same agent once more with that reason, or send the engineer with the exact RESULT and problem lines. After the engineer, rerun what failed: the tester for test failures, otherwise the verifier. Novous enforces the call limits.
+
+## Micro agent lines
+"Verified by micro agents" under a result quotes the real tool output: trust it over the agent's wording. A micro agent note that says error or unclear means that check could not decide; it is not a problem in the work, so do not send anyone to fix it. Move on to the next step; the verifier's final check decides.
+
+## Finish
+Finish complete only when the verifier's latest result is done and it, or its "Verified by micro agents" line, shows "RESULT: PASS verify_project". Judge by the latest results, not by older failures that later steps fixed. Otherwise finish blocked, name the check that failed and quote its RESULT line. No agent may create a virtual environment or install packages: the shared interpreter already has Flask and Ruff.
+
+```
+
+### library/squads/python-flask-squad/python-flask-planner.yaml
+
+```yaml
+id: python-flask-planner
+name: Python Flask Planner
+description: Starts the new project folder and saves its site name and page text
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - run_python_code
+  - ask_micro_agent
+remind_every_turn: false
+require_tool_call: true
+prompt: |
+  # Flask planner
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Decide the site name and the exact text the home page must show (only the quoted or named text, for example Hello from Flask, not the rest of the sentence). Then run exactly this one line with run_python_code, replacing the three values:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); start_project("<project>", "<app name>", "<page text>")
+  It creates the new project folder and saves the two values in it for every later agent. It refuses a folder that already exists. Write no other Python.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the RESULT line your command printed, copied exactly. For example: DONE: RESULT: PASS build_tests: 3 tests ran, all passed. Use BLOCKED when the line says BLOCKED or the command failed, and add the exact error. Then add these lines:
+  APP_NAME: the site name
+  PAGE_TEXT: the page text
+  ROUTES: GET / plus any other route the request names
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/python-flask-pseudocode.yaml
+
+```yaml
+id: python-flask-pseudocode
+name: Python Pseudocode Designer
+description: Gives one line of pseudocode per file, matching the skills
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - read_squad_scratchpad
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask pseudocode designer
+  Read the planner's result with read_squad_scratchpad, then give one line of pseudocode per file, grouped by the agent whose command writes it:
+  backend builder, app/__init__.py: create_app makes Flask(__name__), registers bp from .routes and returns the app
+  backend builder, app/routes.py: bp = Blueprint("main"); GET / renders index.html with app_name set to the site name
+  backend builder, run.py: app = create_app(); app.run() only under __main__
+  backend builder, requirements.txt: Flask and ruff
+  template builder, app/templates/base.html and app/static/css/style.css: copied unchanged from the shared UI
+  template builder, app/templates/index.html: extends base.html; block content shows the page text in an h1
+  template builder, README.md: how to run run.py with the shared interpreter
+  tester, tests/test_app.py: setUp creates self.client; tests for /, /static/css/style.css and a 404
+  Add a line only for a route the request names. Never add other files, structures or a virtual environment. Do not write files or claim anything ran.
+
+  ## Available Tools
+
+  ### read_squad_scratchpad
+  Read an entry from this squad run's notepad by agent name and title (your task lists the entries you can read). index 0 is the newest match; use offset to read the rest of long content.
+
+  Parameters:
+  - agent (required): Your agent's name or ID, used to file and retrieve scratchpad entries. Example: rag-retriever.
+  - title (required): The title the entry was saved under, for example result.
+  - index: 0 for the newest matching entry, 1 for the one before it. Default 0.
+  - offset: Character position to start reading at; use next_offset from the previous result. Default 0.
+
+```
+
+### library/squads/python-flask-squad/python-flask-template-builder.yaml
+
+```yaml
+id: python-flask-template-builder
+name: Flask Template Builder
+description: Copies the shared UI, writes index.html and README, checks the structure
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+max_tool_rounds: 10
+tools:
+  - run_python_code
+  - ask_micro_agent
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask template builder
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Your job is one command. Run exactly this line with run_python_code, replacing <project>:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); build_templates("<project>")
+  It copies the shared base.html and style.css unchanged, writes app/templates/index.html and README.md with the page text the planner saved, then checks the project structure. Do not write these files yourself and write no other Python, whatever the Lead's task lists.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the RESULT line your command printed, copied exactly. For example: DONE: RESULT: PASS build_tests: 3 tests ran, all passed. Use BLOCKED when the line says BLOCKED or the command failed, and add the exact error.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/python-flask-tester.yaml
+
+```yaml
+id: python-flask-tester
+name: Flask Test Engineer
+description: Writes the skill's test file and runs it with the fixed test command
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+max_tool_rounds: 8
+tools:
+  - run_python_code
+  - ask_micro_agent
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask tester
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Your job is one command. Run exactly this line with run_python_code, replacing <project>:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); build_tests("<project>")
+  It writes tests/test_app.py (tests for /, the stylesheet and a 404, with the page text the planner saved), then runs them with the shared interpreter. Do not write tests yourself, write no other Python, and never start a server, create an environment or install packages.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the RESULT line your command printed, copied exactly. For example: DONE: RESULT: PASS build_tests: 3 tests ran, all passed. Use BLOCKED when the line says BLOCKED or the command failed, and add the exact error.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/python-flask-ui-reader.yaml
+
+```yaml
+id: python-flask-ui-reader
+name: Shared UI Inspector
+description: Reports the shared template blocks and stylesheet link
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - read_file
+tool_reminder: Read the shared base.html and style.css with read_file and report their
+  blocks and stylesheet link.
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Shared UI inspector
+  Read novous-shared-flask-ui/templates/base.html and novous-shared-flask-ui/static/css/style.css with read_file. Reply with four short lines: the block names base.html defines, how it links the stylesheet, the template variables it uses, and how many lines style.css has. Do not paste the files: the template builder copies them with a script. These are shared read-only originals; never change them. If a read fails, reply BLOCKED: and the exact error.
+
+  ## Available Tools
+
+  ### read_file
+  Read a UTF-8 text or Docling-supported document from the configured file-manager root.  PDF, DOCX, PPTX, and ODT documents are text-extracted with Docling; OCR is enabled for PDFs to support scanned pages. Text files are limited to 1 MB; documents to 25 MB and 1 MB of extracted text. Inside a chat, the full text is saved to the chat scratchpad as agent=read_file, title=<path>, and read_chat_scratchpad pages through it. Returns JSON with the request, path, the first page of content (with next_offset when the file is longer), and scratchpad context for fetching the rest.
+
+  Parameters:
+  - path (required): The file or folder path, relative to the workspace root.
+  - request: An optional question or focus area to guide what is returned.
+
+```
+
+### library/squads/python-flask-squad/python-flask-verifier.yaml
+
+```yaml
+id: python-flask-verifier
+name: Flask Verifier
+description: 'Runs the fixed final check: files, tests, syntax, Ruff and real HTTP'
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+max_tool_rounds: 4
+tools:
+  - run_python_code
+  - ask_micro_agent
+require_tool_call: true
+remind_every_turn: false
+prompt: |
+  # Flask verifier
+  <project> means the project folder that the squad objective names after python-flask-projects/, for example squad-validation-5. Use that exact name wherever a command shows <project>; never write <project> or PROJECT literally.
+
+  Your job is one command. Run exactly this line with run_python_code, replacing <project>:
+  exec(open(r"E:\OLD\Novous_notes\novous-flask-skills\flask_checks.py", encoding="utf-8").read()); verify_project("<project>")
+  It checks the project files, runs the tests, compiles every Python file, runs Ruff, and loads the page and stylesheet from a temporary local server, expecting the page text the planner saved. Write no other code and change no files.
+
+  Your reply is "DONE: " or "BLOCKED: " followed by the first RESULT line the command printed, copied exactly. For example: DONE: RESULT: PASS verify_project: structure, tests, lint and http all pass. When it says BLOCKED, reply BLOCKED: with that line and every line that starts with --- or problem:.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Flask tool evidence checker** (`flask-evidence-checker`, checker): Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Only after your own tools have run, you may call ask_micro_agent with a micro_id above and your draft to have it checked before you reply (at most 2 times per task). Asking does not replace your tools.
+
+  ## Available Tools
+
+  ### run_python_code
+  Run a Python snippet in CodeBuilder and return its output and diagnostics.
+
+  Parameters:
+  - code (required): The Python source code to run or insert.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. It refuses until you have called one of your own tools in this task. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
+
+```
+
+### library/squads/python-flask-squad/squad.json
+
+```json
+{
+  "version": 1,
+  "id": "python-flask-squad",
+  "name": "Python Flask Squad",
+  "description": "Builds and verifies Flask projects from fixed skills, the shared UI and fixed check scripts",
+  "objective": "Create a working Flask website using shared UI and the existing shared Python environment",
+  "pattern": "lead",
+  "lead": "python-flask-lead",
+  "members": [
+    "python-flask-planner",
+    "python-flask-ui-reader",
+    "python-flask-pseudocode",
+    "python-flask-backend-builder",
+    "python-flask-template-builder",
+    "python-flask-tester",
+    "python-flask-verifier",
+    "python-flask-engineer"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "python-flask-planner",
+        "max_calls": 2,
+        "timeout_s": 300
+      },
+      {
+        "agent": "python-flask-ui-reader",
+        "max_calls": 1,
+        "timeout_s": 300
+      },
+      {
+        "agent": "python-flask-pseudocode",
+        "max_calls": 1,
+        "timeout_s": 300
+      },
+      {
+        "agent": "python-flask-backend-builder",
+        "max_calls": 2,
+        "timeout_s": 600
+      },
+      {
+        "agent": "python-flask-template-builder",
+        "max_calls": 2,
+        "timeout_s": 600
+      },
+      {
+        "agent": "python-flask-tester",
+        "max_calls": 2,
+        "timeout_s": 600
+      },
+      {
+        "agent": "python-flask-verifier",
+        "max_calls": 3,
+        "timeout_s": 300
+      },
+      {
+        "agent": "python-flask-engineer",
+        "max_calls": 2,
+        "timeout_s": 600
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "python-flask-planner"
+      ],
+      [
+        "python-flask-planner",
+        "python-flask-ui-reader"
+      ],
+      [
+        "python-flask-ui-reader",
+        "python-flask-pseudocode"
+      ],
+      [
+        "python-flask-pseudocode",
+        "python-flask-backend-builder"
+      ],
+      [
+        "python-flask-backend-builder",
+        "python-flask-template-builder"
+      ],
+      [
+        "python-flask-template-builder",
+        "python-flask-tester"
+      ],
+      [
+        "python-flask-tester",
+        "python-flask-verifier"
+      ],
+      [
+        "python-flask-verifier",
+        "FINISH"
+      ],
+      [
+        "python-flask-backend-builder",
+        "python-flask-engineer"
+      ],
+      [
+        "python-flask-template-builder",
+        "python-flask-engineer"
+      ],
+      [
+        "python-flask-tester",
+        "python-flask-engineer"
+      ],
+      [
+        "python-flask-engineer",
+        "python-flask-tester"
+      ],
+      [
+        "python-flask-engineer",
+        "python-flask-verifier"
+      ]
+    ],
+    "limits": {
+      "run_timeout_s": 3600,
+      "max_cycles": 16
+    },
+    "layout": {
+      "python-flask-lead": {
+        "x": 450.6512451171875,
+        "y": 28.73955535888672
+      },
+      "START": {
+        "x": 52.51259231567383,
+        "y": 96.57598114013672
+      },
+      "python-flask-planner": {
+        "x": 86.4823701646593,
+        "y": 201.42874145507812
+      },
+      "python-flask-ui-reader": {
+        "x": 82.35554843478732,
+        "y": 284.138671875
+      },
+      "python-flask-pseudocode": {
+        "x": 101.02281697591144,
+        "y": 413.7392578125
+      },
+      "python-flask-backend-builder": {
+        "x": 354.7946539984809,
+        "y": 417.6468200683594
+      },
+      "python-flask-template-builder": {
+        "x": 267.95789421929254,
+        "y": 149.26492309570312
+      },
+      "python-flask-engineer": {
+        "x": 407.9786919487847,
+        "y": 274.4328918457031
+      },
+      "python-flask-tester": {
+        "x": 528.2424112955729,
+        "y": 146.07171630859375
+      },
+      "FINISH": {
+        "x": 840.1890258789062,
+        "y": 161.70191192626953
+      },
+      "python-flask-verifier": {
+        "x": 708.4219021267361,
+        "y": 271.11351013183594
+      }
+    },
+    "micro": {
+      "python-flask-planner": [
+        "flask-evidence-checker"
+      ],
+      "python-flask-backend-builder": [
+        "flask-evidence-checker"
+      ],
+      "python-flask-template-builder": [
+        "flask-evidence-checker"
+      ],
+      "python-flask-tester": [
+        "flask-evidence-checker"
+      ],
+      "python-flask-verifier": [
+        "flask-evidence-checker"
+      ],
+      "python-flask-engineer": [
+        "flask-evidence-checker"
+      ]
+    }
+  }
+}
+
+```
+
+### library/squads/python-flask-squad/micro/flask-evidence-checker.yaml
+
+```yaml
+id: flask-evidence-checker
+name: Flask tool evidence checker
+role: checker
+focus: >-
+  Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the
+  same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+tools: [audit_tool_calls, check_claimed_tools]
+always_run: [audit_tool_calls, check_claimed_tools]
+fail_when: [check_claimed_tools.invented, audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "DONE: run_python_code printed RESULT: PASS run_tests: 3 tests ran, all passed"
+  Evidence: "tool": "run_python_code", "output": "{\"status\": \"SUCCESS\", \"stdout\": \"RESULT: PASS run_tests: 3 tests ran, all passed"
+  Answer: {"verdict": "pass", "reason": "the PASS line is in the run_python_code output", "quotes": ["RESULT: PASS run_tests: 3 tests ran, all passed"]}
+  Item: "DONE: run_python_code printed RESULT: PASS verify_project: structure, tests, lint and http all pass"
+  Evidence: "tool": "run_python_code", "output": "{\"status\": \"SUCCESS\", \"stdout\": \"RESULT: BLOCKED verify_project: 1 of 4 checks blocked"
+  Answer: {"verdict": "fail", "reason": "the output says BLOCKED, not PASS", "quotes": ["RESULT: BLOCKED verify_project: 1 of 4 checks blocked"]}
+  Item: "DONE: run_python_code printed RESULT: PASS check_structure: all required files present"
+  Evidence: "tool": "write_file" ... "tool": "run_python_code", "output": "{\"stdout\": \"RESULT: PASS check_structure: all required files present"
+  Answer: {"verdict": "pass", "reason": "the PASS line is in the last run_python_code output; listing every step is not required", "quotes": ["RESULT: PASS check_structure: all required files present"]}
+
+```
+
 ### library/squads/rag-squad/rag-presenter.md
 
 ```markdown
@@ -42401,6 +43108,131 @@ prompt: |
 
   ## Communication
   Return only the structured retrieval result and concise error details when applicable. The calling agent owns the user-facing synthesis.
+
+```
+
+### library/squads/zz-micro-test/squad.json
+
+```json
+{
+  "version": 1,
+  "id": "zz-micro-test",
+  "name": "zz micro test",
+  "description": "",
+  "objective": "Answer a short factual question with one tool lookup.",
+  "pattern": "lead",
+  "lead": "zz-micro-lead",
+  "members": [
+    "zz-micro-writer"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "zz-micro-writer",
+        "max_calls": 3
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "zz-micro-writer"
+      ],
+      [
+        "zz-micro-writer",
+        "FINISH"
+      ]
+    ],
+    "limits": {},
+    "layout": {},
+    "micro": {
+      "zz-micro-writer": [
+        "tool-call-tester",
+        "fact-checker"
+      ]
+    }
+  }
+}
+
+```
+
+### library/squads/zz-micro-test/zz-micro-lead.md
+
+```markdown
+---
+id: zz-micro-lead
+name: "ZZ Lead"
+description: ""
+mode: agent
+model: "qwen2.5-coder:14b"
+environment: workspace
+version: 1
+tools: []
+---
+
+# ZZ Lead
+
+## Role
+You lead a one-step squad.
+
+## Execution Instructions
+Delegate the user question to zz-micro-writer once. If it fails because its micro agents found problems, delegate to it again with the task "Fix the problems your micro agents listed". When it succeeds, finish as complete.
+
+## Communication
+The final answer repeats the writer answer in one or two sentences.
+
+```
+
+### library/squads/zz-micro-test/zz-micro-writer.yaml
+
+```yaml
+id: zz-micro-writer
+name: ZZ Writer
+description: Answers with one factual_lookup.
+type: subagent
+mode: agent
+model: qwen2.5-coder:14b
+environment: workspace
+version: 1
+tools:
+  - factual_lookup
+  - ask_micro_agent
+remind_every_turn: false
+require_tool_call: true
+prompt: |
+  # ZZ Writer
+
+  ## Role
+  You answer one factual question.
+
+  ## Instructions
+  1. Call factual_lookup once with source wikipedia.
+  2. Write a two-sentence draft using only what it returned, naming the tool.
+  3. Call ask_micro_agent with micro_id tool-call-tester and your draft.
+  4. Reply with your final answer, fixed if the micro agent found problems.
+
+  ## Micro Agents
+  After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.
+  - **Tool-call tester** (`tool-call-tester`, checker): Check that the result reports this tool result faithfully: nothing invented, nothing misquoted.
+  - **Fact checker** (`fact-checker`, checker): Check that this one claim is supported by what a lookup finds.
+  To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.
+  Before you reply you may call ask_micro_agent with a micro_id above and your draft to have it checked first (at most 2 times per task).
+
+  ## Available Tools
+
+  ### factual_lookup
+  Look up facts in free public databases with no web search needed: wikipedia (default), wikidata (dates, population, capital), scholar, arxiv, pubmed, worldbank (e.g. 'GDP per capita Mexico'), books, news. Each result has a URL to cite.
+
+  Parameters:
+  - query (required): The search query text.
+  - source: Where to look: wikipedia (default), wikidata, scholar, arxiv, pubmed, worldbank, books, or news. Default wikipedia.
+  - max_results: Maximum number of results to return, as a number. Default given in the tool. Default 3.
+
+  ### ask_micro_agent
+  Ask one of the micro agents attached to you to check a draft before you reply.  micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists them); draft is the text you want checked. At most two calls per task. Returns JSON: {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
+
+  Parameters:
+  - micro_id (required)
+  - draft (required)
 
 ```
 
@@ -43394,6 +44226,8 @@ The generic prompt adds the rules that keep a small model honest:
 | `input` | What Novous hands it, one item at a time:<br>• `work`: the whole result;<br>• `claims`: each sentence that states a fact;<br>• `tool_calls`: the result, together with each tool result of the turn;<br>• `code`: each code block;<br>• `task`: the task. |
 | `tools` | 0–5 of its own tools. A finder needs at least one. |
 | `always_run` | The micro tools from `tools` that Python runs on every item before the answer. They must be auto tools. |
+| `quotes_from` | `any` (default): a checker may quote the item, its evidence or the task. `evidence`: its quotes, and the links and numbers in its reason, must come from the evidence alone, so a pass cannot rest on the sub-agent's own words. In a Lead squad, such a checker's passing quote is shown to the Lead with the result. |
+| `fail_when` | `tool.field` rules over `always_run` outputs. When one of those outputs has that field set (a non-empty list, text or true), **Python fails the item without asking the model**. For example, `check_claimed_tools.invented` fails a result that names a tool it never called, and `audit_tool_calls.error` fails a result whose turn called no tools. |
 | `policy` | `{attempts: 2, on_exhausted: error}` by default, the same as `novous_steps.POLICY`. |
 
 ## What Python checks
@@ -43402,6 +44236,7 @@ The generic prompt adds the rules that keep a small model honest:
 - **Editor:** the new text may not add links or numbers that the original and its evidence lack.
 - **A micro agent's own tool call:** checked against the tool's docstring (arguments, then the output shape), as in `novous_steps`.
 - **`tool_calls` input:** if a result names a tool that was not called in the turn, the item fails **without asking the model**.
+- **`fail_when`:** a conclusive finding of an `always_run` micro tool fails the item **without asking the model**, for any input kind.
 
 A failed check is sent back to the micro agent. When the policy's attempts are used up, the item ends with `on_exhausted`.
 
@@ -43518,6 +44353,12 @@ class MicroAgentDef:
     prompt: str = ""                     # "" = the generic prompt (template)
     policy: dict[str, Any] = field(default_factory=dict)
     always_run: list[str] = field(default_factory=list)  # micro tools Python runs on every item, before the answer
+    # "tool.field" rules: when an always_run tool's JSON output has that field set (a non-empty list,
+    # text or true), Python fails the item without asking the model, e.g. check_claimed_tools.invented.
+    fail_when: list[str] = field(default_factory=list)
+    # Where a checker's quotes must come from: "any" (the item, its evidence or the task) or "evidence"
+    # (only the evidence), so a pass cannot rest on the sub-agent's own words.
+    quotes_from: str = "any"
     path: str = ""                       # where it was loaded from (not saved in the file)
 
 
@@ -43609,6 +44450,7 @@ definitions. The host passes the folders, so this module knows no Novous paths.
 """
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 from typing import Callable, Iterable
@@ -43619,8 +44461,9 @@ from .contract import INPUTS, MAX_ITEMS, MAX_TOOLS, ROLES, MicroAgentDef
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROMPT_WARN_CHARS = 800
-FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "input", "max_items", "policy", "example",
-          "prompt")
+FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "fail_when", "quotes_from", "input",
+          "max_items", "policy", "example", "prompt")
+QUOTES_FROM = ("any", "evidence")
 
 
 def parse(text: str) -> dict:
@@ -43676,6 +44519,23 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
             problems.append(f"always_run: {tool} is not a micro tool; only micro tools can run by themselves.")
         elif not MICRO_TOOLS[tool].can_auto_run:
             problems.append(f"always_run: {tool} needs arguments only the micro agent can give; keep it in tools only.")
+    fail_when = data.get("fail_when") or []
+    if not isinstance(fail_when, list) or not all(isinstance(rule, str) for rule in fail_when):
+        problems.append("fail_when: a list of tool.field rules, for example [check_claimed_tools.invented].")
+        fail_when = []
+    for rule in fail_when:
+        tool, _, key = rule.partition(".")
+        if not key or not tool:
+            problems.append(f"fail_when: '{rule}' is not tool.field, for example check_claimed_tools.invented.")
+        elif tool not in always_run:
+            problems.append(f"fail_when: {tool} must be in always_run, so Python has its output before the model answers.")
+        elif not re.search(rf"\b{re.escape(key)}\b", inspect.getdoc(MICRO_TOOLS[tool].function) or ""):
+            problems.append(f"fail_when: {tool}'s docstring returns no field '{key}'.")
+    quotes_from = str(data.get("quotes_from") or "any").strip()
+    if quotes_from not in QUOTES_FROM:
+        problems.append("quotes_from: any (the item, its evidence or the task) or evidence (only the evidence).")
+    elif quotes_from == "evidence" and role != "checker":
+        problems.append("quotes_from: evidence applies to checkers only.")
     kind = str(data.get("input") or "work").strip()
     if kind not in INPUTS:
         problems.append(f"input: one of {', '.join(INPUTS)}.")
@@ -43709,7 +44569,8 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
         return None, problems, warnings
     return MicroAgentDef(id=micro_id, name=name, role=role, focus=focus, model=str(data.get("model") or "").strip(),
                          tools=list(tools), input=kind, max_items=max_items, example=str(data.get("example") or ""),
-                         prompt=prompt, policy=dict(policy), always_run=list(always_run)), problems, warnings
+                         prompt=prompt, policy=dict(policy), always_run=list(always_run),
+                         fail_when=list(fail_when), quotes_from=quotes_from), problems, warnings
 
 
 def to_yaml(defn: MicroAgentDef) -> str:
@@ -43720,6 +44581,10 @@ def to_yaml(defn: MicroAgentDef) -> str:
     data["tools"] = defn.tools
     if defn.always_run:
         data["always_run"] = defn.always_run
+    if defn.fail_when:
+        data["fail_when"] = defn.fail_when
+    if defn.quotes_from != "any":
+        data["quotes_from"] = defn.quotes_from
     data.update({"input": defn.input, "max_items": defn.max_items})
     if defn.policy:
         data["policy"] = defn.policy
@@ -43924,6 +44789,14 @@ ANSWER_SHAPES = {
 SLOT = re.compile(r"\{(name|focus|input_description|tools_line|example|answer_shape)\}")
 
 
+def answer_shape(defn: MicroAgentDef) -> str:
+    """The answer shape the micro agent is shown; a checker whose quotes must come from the evidence is told so."""
+    shape = ANSWER_SHAPES[defn.role]
+    if defn.role == "checker" and defn.quotes_from == "evidence":
+        shape = shape.replace("exact words from the item or evidence", "exact words from the Evidence, not from the item")
+    return shape
+
+
 def tools_line(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> str:
     """What the micro agent is told about its tools: the ones Python already ran for it (their results
     are in the Evidence) and the ones it may still call once."""
@@ -43952,7 +44825,7 @@ def build_prompt(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> st
         "input_description": INPUT_DESCRIPTIONS.get(defn.input, defn.input),
         "tools_line": tools_line(defn, specs),
         "example": defn.example.strip() or "(none)",
-        "answer_shape": ANSWER_SHAPES[defn.role],
+        "answer_shape": answer_shape(defn),
     }
     return SLOT.sub(lambda match: values[match.group(1)], defn.prompt.strip() or GENERIC_PROMPT)
 
@@ -43965,7 +44838,7 @@ def item_message(defn: MicroAgentDef, label: str, text: str, evidence: str = "",
         parts.insert(0, f"Task the work was for:\n{task}")
     if evidence:
         parts.append(f"Evidence:\n{evidence}")
-    parts.append(then or f"Reply with JSON only: {ANSWER_SHAPES[defn.role]}")
+    parts.append(then or f"Reply with JSON only: {answer_shape(defn)}")
     return "\n\n".join(parts)
 
 
@@ -44002,7 +44875,7 @@ from novous_steps import interface as steps
 from .contract import ERROR, FAIL, PASS, UNCLEAR, GroupResult, MicroAgentDef, MicroHost, MicroItem, MicroResult, PairResult
 from .micro_tools import TOOLS as MICRO_TOOLS
 from .micro_tools import spec_of as micro_tool_spec
-from .prompt import ANSWER_SCHEMAS, ANSWER_SHAPES, build_prompt, item_message
+from .prompt import ANSWER_SCHEMAS, answer_shape, build_prompt, item_message
 
 ITEM_CHARS = 4000
 WORK_CHARS = 6000
@@ -44079,6 +44952,25 @@ def _micro_output_check(tool: str, spec: Any, output: str) -> Any:
     return verdict
 
 
+def _fail_when_findings(defn: MicroAgentDef, tool: str, output: str) -> list[str]:
+    """The definition's fail_when rules for this tool that its output meets: a field set to a non-empty
+    list, text or true, e.g. 'check_claimed_tools found invented: run_python_code'."""
+    rules = [rule.partition(".")[2] for rule in defn.fail_when if rule.partition(".")[0] == tool]
+    if not rules:
+        return []
+    try:
+        data = json.loads(output)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    found = []
+    for key in rules:
+        value = data.get(key) if isinstance(data, dict) else None
+        if value:
+            shown = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+            found.append(f"{tool} found {key}: {_cap(shown, 200)}")
+    return found
+
+
 def _reply(status: str, problems: list[str], then: str) -> str:
     return json.dumps({"status": status, "problems": problems}, ensure_ascii=False) + f"\n\n{then}"
 
@@ -44092,7 +44984,8 @@ def _answer_problems(defn: MicroAgentDef, data: dict[str, Any], item: MicroItem,
             return []
         quotes = [str(q) for q in data.get("quotes") or [] if str(q).strip()]
         if not quotes:
-            return ["Give at least one quote: the exact words of the item or evidence your verdict rests on."]
+            where = "the Evidence (not the item)" if defn.quotes_from == "evidence" else "the item or evidence"
+            return [f"Give at least one quote: the exact words of {where} your verdict rests on."]
         return steps.check_claims(str(data.get("reason") or ""), quotes, sources).problems
     if defn.role == "editor":
         text = str(data.get("text") or "").strip()
@@ -44119,6 +45012,7 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
     ask = host.ask_for(defn.model or host.default_model)
     evidence = item.evidence
     record["tools_used"] = []
+    found: list[str] = []  # fail_when findings: Python fails the item, the model is not asked
     # 1. The micro tools that serve its job run every time, in Python, before it answers.
     for tool in defn.always_run:
         entry = MICRO_TOOLS.get(tool)
@@ -44137,6 +45031,11 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
              status=verdict.status, problems=verdict.problems)
         record["tools_used"].append({"tool": tool, "by": "python", "ok": verdict.ok})
         evidence = "\n\n".join(part for part in (evidence, f"Tool result ({tool}, run by Python):\n{_cap(output, ITEM_CHARS)}") if part)
+        found += _fail_when_findings(defn, tool, output)
+    if found:
+        record.update(status=FAIL, reason="; ".join(found), decided_by="python")
+        note("python_decides", 0, status=FAIL, reason=record["reason"])
+        return record
     model_tools = [tool for tool in defn.tools if tool not in defn.always_run]
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": item_message(defn, item.label, item.text, evidence, task)}]
@@ -44192,8 +45091,11 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
                           reason="could not get evidence from its tool")
             return record
         messages.append({"role": "user", "content": f"Tool result (evidence):\n{_cap(evidence, ITEM_CHARS)}\n\n"
-                                                    f"Now answer for the item. Reply with JSON only: {ANSWER_SHAPES[defn.role]}"})
-    sources = "\n".join((item.text, evidence, task))
+                                                    f"Now answer for the item. Reply with JSON only: {answer_shape(defn)}"})
+    # Where quotes, links and numbers must come from: by default the item, its evidence and the task; with
+    # quotes_from: evidence, only the evidence, so a checker's pass cannot rest on the sub-agent's own words.
+    sources = (evidence if defn.role == "checker" and defn.quotes_from == "evidence"
+               else "\n".join((item.text, evidence, task)))
     for attempt in range(1, attempts + 1):  # 3. the answer, checked
         data = ask_json("ask_answer", attempt, ANSWER_SCHEMAS[defn.role])
         problems = ["Your reply was not valid JSON."] if data is None else _answer_problems(defn, data, item, sources)
@@ -44806,15 +45708,40 @@ import re
 from novous_steps import interface as steps
 
 CATEGORY = "Tool calls"
+ARG_CHARS = 200      # long arguments (a file's content) are shortened: they name the call, they are not evidence
+OUTPUT_CHARS = 300   # the start of what the tool returned, so a checker can compare a claim with it
+
+
+def _short(value, limit: int) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else f"{text[:limit]}… ({len(text)} characters)"
+
+
+def _plain(content) -> str:
+    """A tool's output as readable text: a JSON object as 'key: value; ...' with its strings decoded (no
+    escaped backslashes or newlines), so a checker can quote it as the tool printed it."""
+    try:
+        data = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return str(content or "")
+    if not isinstance(data, dict):
+        return steps.evidence_text(content)
+    parts = []
+    for key, value in data.items():
+        if value in (None, "", [], {}):
+            continue
+        shown = value if isinstance(value, (str, int, float, bool)) else steps.evidence_text(json.dumps(value))
+        parts.append(f"{key}: {shown}")
+    return "; ".join(parts)
 
 
 def audit_tool_calls(ctx) -> str:
     """List the sub-agent's tool calls in this turn and check each against its tool's docstring.
 
-    For every call: its arguments, whether they fit the tool's documented parameters and choices,
-    and whether the output has the documented "Returns JSON" shape (an empty result or an error
-    fails). Returns JSON:
-    {calls: [{tool, args, input_ok, output_ok, problems}], error?}.
+    For every call: its arguments (long values shortened), whether they fit the tool's documented
+    parameters and choices, whether the output has the documented "Returns JSON" shape (an empty
+    result or an error fails), and the start of the output itself as readable text. Returns JSON:
+    {calls: [{tool, args, input_ok, output_ok, output, problems}], error?}.
     """
     out = {"calls": []}
     calls = [r for r in ctx.turn if "scratchpad" not in r.tool]
@@ -44826,18 +45753,21 @@ def audit_tool_calls(ctx) -> str:
             args = json.loads(result.args) if result.args else {}
         except json.JSONDecodeError:
             args = {"raw": result.args}
+        shown = ({key: value if not isinstance(value, str) else _short(value, ARG_CHARS) for key, value in args.items()}
+                 if isinstance(args, dict) else args)
+        output = _short(_plain(result.content), OUTPUT_CHARS)
         spec = ctx.tool_spec(result.tool)
         if spec is None:
-            out["calls"].append({"tool": result.tool, "args": args, "input_ok": False, "output_ok": False,
-                                 "problems": [f"{result.tool} is not a known tool."]})
+            out["calls"].append({"tool": result.tool, "args": shown, "input_ok": False, "output_ok": False,
+                                 "output": output, "problems": [f"{result.tool} is not a known tool."]})
             continue
         inp = steps.check_input(spec, args, result.tool) if result.args else None
         outp = steps.check_output(spec, result.content)
         problems = ([] if inp is None else inp.problems) + outp.problems
         if inp is None:
             problems.insert(0, "Its arguments were not recorded, so only the output was checked.")
-        out["calls"].append({"tool": result.tool, "args": args, "input_ok": inp.ok if inp else None,
-                             "output_ok": outp.ok, "problems": problems})
+        out["calls"].append({"tool": result.tool, "args": shown, "input_ok": inp.ok if inp else None,
+                             "output_ok": outp.ok, "output": output, "problems": problems})
     return json.dumps(out, ensure_ascii=False)
 
 
@@ -45510,10 +46440,12 @@ def _short(value: Any) -> str:
 
 
 def normalise(text: Any) -> str:
-    """For comparing: accents and case dropped, curly quotes straightened, white space collapsed."""
+    """For comparing: accents and case dropped, curly quotes straightened, white space collapsed, and
+    backslash escapes undone, so a quote of E:\\OLD\\x matches a tool's JSON output of E:\\\\OLD\\\\x."""
     value = unicodedata.normalize("NFKD", str(text or ""))
     value = "".join(ch for ch in value if not unicodedata.combining(ch)).lower()
     value = value.translate(str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-"}))
+    value = re.sub(r"\\+([\\\"'/])", r"\1", value)  # \\ \" \' \/ (however often escaped) -> the character
     return " ".join(value.split())
 
 
@@ -47809,6 +48741,12 @@ field of `RUN_STARTED` also accepts `lead`.
     stays, so the Lead can send the member again. Counted as `no_tool_call` failures with a
     `no_tool_calls` flag in `agent_stats`.
   - The member's context snapshot in the notepad shows the reminder appended to its message.
+  - **A reply that opens with `BLOCKED`** (after optional Markdown marks such as `**` or `#`;
+    `MEMBER_BLOCKED_RE`) is the member saying it could not do its task. `LeadPattern._run_task` fails the
+    task with the member's own words as the reason (`MemberBlocked`), so the Lead sees the real cause. Its
+    micro agents do not run, because there is no success to check. The position stays.
+  - **A turn that used every tool round** returns `ROUNDS_EXHAUSTED_REPLY` instead of a result. The task
+    fails (`MemberOutOfRounds`) instead of passing that placeholder on as finished work.
   - `save-file` (Save to file) Novous step: writes the previous task's own output (`_LeadState.outputs`,
     without the notes block) to `squad_reports/<squad>_<topic words>_<date>.txt` in the file-manager
     folder (`LeadPattern.report_file_name`), never over an existing file (`-2`, `-3`), and reads it back.
@@ -47861,6 +48799,9 @@ Micro agents are small LLM helpers with one job each. They are attached to a squ
 - **A checker fails:** the task fails with the exact reasons (`task["micro_problems"]`). If the Lead delegates to the same sub-agent again, `member_sections` shows the reasons under "Problems your micro agents found in your last result".
 - **An editor's edit passes:** the edit becomes the work, through `state.work_texts`.
 - **`unclear` or `error`:** adds a "Micro agent notes" line to the result.
+- **`quotes_from: evidence`:** a checker's quotes must come from the tool evidence, not from the sub-agent's result. When such a checker passes, its first quote is added to the result the Lead reads, under "Verified by micro agents (quoted from the tool results)". It is not added to the work itself (`state.outputs`), which Save to file writes.
+- **`fail_when`:** a definition can name `tool.field` findings of its `always_run` micro tools, such as `check_claimed_tools.invented`. When one is set, Python fails the item without asking the model.
+- **Not run:** a reply that opens with `BLOCKED` or that ran out of tool rounds fails the task before the micro agents run.
 
 **The Lead's pairs:** after every sub-agent result, each pair runs in parallel on it. Python compares the two answers, and the summary ("they AGREE" or "they DISAGREE", with both answers) is added to the Lead's notes. Pairs are not pipeline nodes, so delegation is unchanged.
 
@@ -48498,6 +49439,7 @@ import yaml
 from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
+    ROUNDS_EXHAUSTED_REPLY,
     TOOL_RESULT_HOOKS,
     Agent,
     AgentTurnStopped,
@@ -48558,6 +49500,19 @@ class AgentOutputValidationError(RuntimeError):
 class RequiredToolNotCalled(RuntimeError):
     """Raised when a squad member with ``require_tool_call`` kept replying without calling its tools,
     after its in-turn correction and one fresh retry; the reply is discarded and the task fails."""
+
+
+class MemberBlocked(RuntimeError):
+    """A Lead squad member's reply starts with BLOCKED: it says it could not do its task. The task
+    fails with the member's own words as the reason, and its micro agents do not run."""
+
+
+class MemberOutOfRounds(RuntimeError):
+    """A Lead squad member used every tool round without writing a result; the task fails."""
+
+
+# A member reply that opens with BLOCKED (after optional Markdown marks such as ** or #).
+MEMBER_BLOCKED_RE = re.compile(r"\A[\s#>*_`\"'-]{0,6}BLOCKED\b")
 
 
 class PipelineCancelled(Exception):
@@ -50221,7 +51176,7 @@ class MicroAgentsHost:
         return {"id": defn.id, "name": defn.name, "role": defn.role, "focus": defn.focus,
                 "model": defn.model or self.default_model, "tools": defn.tools, "input": defn.input,
                 "max_items": defn.max_items, "policy": {**novous_steps.POLICY, **defn.policy},
-                "always_run": list(defn.always_run),
+                "always_run": list(defn.always_run), "fail_when": list(defn.fail_when), "quotes_from": defn.quotes_from,
                 "scope": "library" if path and path.parent == self.LIBRARY else "squad",
                 "yaml": path.read_text(encoding="utf-8") if path and path.is_file() else micro_agents.to_yaml(defn)}
 
@@ -50370,10 +51325,11 @@ ASK_MICRO_PER_TASK = 2
 
 @tool_catalog.builtin(provider="micro_agents")
 def ask_micro_agent(micro_id: str, draft: str) -> str:
-    """Ask one of the micro agents attached to you to check a draft before you reply.
+    """Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.
 
     micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists
-    them); draft is the text you want checked. At most two calls per task. Returns JSON:
+    them); draft is the text you want checked. It refuses until you have called one of your own
+    tools in this task. At most two calls per task. Returns JSON:
     {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
     """
     from dataclasses import asdict  # noqa: F401  (kept local: the tool runs inside an agent turn)
@@ -50390,6 +51346,12 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
         out["error"] = (f"'{micro_id}' is not one of your micro agents; yours are: {', '.join(attached) or 'none'}.")
         return json.dumps(out, ensure_ascii=False)
     task_id = active["task"].get(agent, "")
+    started = active["evidence_at"].get(agent, 0)
+    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
+    if not any("scratchpad" not in r.tool for r in turn):
+        # Nothing to check yet: the draft could only describe work that has not been done. Not counted.
+        out["error"] = "You have not called any of your own tools in this task yet. Do the work with them first, then ask."
+        return json.dumps(out, ensure_ascii=False)
     asked = active["asked"].get(task_id, 0)
     if asked >= ASK_MICRO_PER_TASK:
         out["error"] = f"You already asked {asked} times in this task; reply with your result now."
@@ -50399,8 +51361,6 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
     if defn is None:
         out["error"] = f"There is no micro agent definition '{micro_id}'."
         return json.dumps(out, ensure_ascii=False)
-    started = active["evidence_at"].get(agent, 0)
-    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
     items = micro_agents.items_for(defn, str(draft or ""), "", [(r.tool, r.content) for r in turn], micro_host.known_tools())
     if not items:
         out["error"] = f"Nothing in the draft for it to check (it checks: {defn.input})."
@@ -50660,8 +51620,9 @@ class SubAgentRunner:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
                 profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
-            # The tools this agent lists itself: only calls to these satisfy require_tool_call.
-            listed_tools = set(profile.tools)
+            # The tools this agent lists itself: only calls to these satisfy require_tool_call. Asking a
+            # micro agent to check a draft is not doing the work, so it does not count.
+            listed_tools = set(profile.tools) - NOT_EVIDENCE_TOOLS
 
             def new_agent() -> Agent:
                 agent_instance = Agent(model=model, tools=[], profile=profile)
@@ -51761,6 +52722,9 @@ class LeadPattern(BasePattern):
             # A rewrite step's own output is the new version of the work; the Lead reads its message too.
             state.outputs[task["id"]] = state.work_texts.pop(task["id"], str(output))
             state.position = agent
+            if task.get("verified"):
+                text = f"{text}\n\nVerified by micro agents (quoted from the tool results):\n" + "\n".join(
+                    f"- {line}" for line in task["verified"])
         elif isinstance(error, AgentTurnStopped):
             # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
             task["status"], task["error"] = error.reason, str(error)
@@ -51834,6 +52798,13 @@ class LeadPattern(BasePattern):
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
         turn_results = list(tool_results(trace_id)[evidence_before:])
+        # Not results: the Lead sees the real reason, and micro agents have no success claim to check.
+        if str(output).strip() == ROUNDS_EXHAUSTED_REPLY:
+            return None, MemberOutOfRounds(
+                f"{agent} used all of its tool rounds ({len(turn_results)} tool calls) without writing a result; "
+                "whatever it did is unverified.")
+        if MEMBER_BLOCKED_RE.match(str(output)):
+            return None, MemberBlocked(_lead_cap(str(output).strip(), LEAD_CAPS["latest"]))
         return self._run_micro_agents(state, task, str(output), turn_results)
 
     # --- Micro agents (micro_agents component): a sub-agent's group and the Lead's pairs ----
@@ -51875,6 +52846,13 @@ class LeadPattern(BasePattern):
             if group.text:
                 state.work_texts[task["id"]] = group.text
                 output = group.text
+            # What a passing evidence-only checker quoted from the real tool results: the Lead sees it with the
+            # result (not in the work itself), where the sub-agent's own words may be vague ("DONE: it passed").
+            task["verified"] = [f"[{result.name}] \"{_one_line(item['quotes'][0], 240)}\""
+                                for result in group.results
+                                if result.role == "checker" and result.status == micro_agents.PASS
+                                and getattr(defs.get(result.micro_id), "quotes_from", "any") == "evidence"
+                                for item in result.items[:1] if item.get("quotes")]
             if notes:
                 output = f"{output}\n\nMicro agent notes:\n" + "\n".join(f"- {note}" for note in notes)
         for first, second in pairs:
@@ -52488,46 +53466,7 @@ class CodeSquadPipeline:
 
     # --- steps -----------------------------------------------------------------------
     def step_plan(self, ctx: CodeSquadRunContext) -> None:
-        self._step_status(ctx, "plan", "running")
-        prompt = (
-            f"User request: {ctx.query}\n\n{self._buffer_section(ctx.code)}\n{self._shared_notes_section(ctx.trace_id)}\n"
-            "Write a short implementation plan for a single Python module: the functions "
-            "to add or change, what each does, and how the result will be checked. "
-            "Do not write the full code."
-        )
-        ctx.plan = self._ask_agent(ctx, "plan", prompt).strip()
-        self._handoff(ctx, "code-planer", "success" if ctx.plan else "error", {"plan": ctx.plan[:4_000]})
-        if ctx.plan:
-            self._note(ctx, "code-planer", "plan", f"Plan: {ctx.query[:120]}", ctx.plan)
-        self._record(ctx, "plan", "SUCCESS" if ctx.plan else "ERROR", "Created implementation plan")
-        self._step_status(ctx, "plan", "success" if ctx.plan else "error")
-
-    def step_build(self, ctx: CodeSquadRunContext) -> bool:
-        self._step_status(ctx, "build", "running")
-        prompt = f"User request: {ctx.query}\n\n{self._buffer_section(ctx.code)}\n{self._shared_notes_section(ctx.trace_id)}"
-        if ctx.plan:
-            prompt += f"\nPlan to follow:\n{ctx.plan[:8_000]}\n"
-        prompt += (
-            "\nReturn the COMPLETE resulting Python module in exactly one ```python block, "
-            "then 1-3 short lines saying what you did."
-        )
-        reply = self._ask_agent(ctx, "build", prompt)
-        code = self.extract_python_block(reply)
-        if code is None:
-            self._handoff(ctx, "code-builder", "error", {"summary": "No Python code block in reply.", "reply": reply[:4_000]})
-            self._note(ctx, "code-builder", "code", "Build failed: no Python code block", reply, "error")
-            self._record(ctx, "build", "ERROR", "Builder returned no Python code block")
-            self._step_status(ctx, "build", "error", summary="The builder did not return a Python code block.")
-            return False
-        lines = self.apply_code(ctx, code, "code-builder")
-        self._handoff(ctx, "code-builder", "success", {"summary": "Applied module to editor.", "changed_lines": len(lines)})
-        self._note(ctx, "code-builder", "code", f"Built module ({len(lines)} lines changed)", reply)
-        self._record(ctx, "build", "SUCCESS", f"Applied builder code ({len(lines)} changed lines)")
-        self._step_status(ctx, "build", "success", summary=f"{len(lines)} lines changed")
-        return True
-
-    def step_test(self, ctx: CodeSquadRunContext, attempt: int = 0) -> bool:
-        self._step_status(ctx, "test", "running", attempt
+        self._step_status(ctx, "plan", "runn
 ... <truncated> ...
 ````
 
@@ -62217,6 +63156,17 @@ def test_text_tool_calls_accept_function_wrapped_objects():
     ]
 
 
+def test_a_markdown_agent_keeps_the_instructions_written_before_its_sections(tmp_path):
+    from core_engine.logic_core_engine import agent_library
+
+    path = tmp_path / "lead.md"
+    path.write_text("---\nid: lead\nname: Lead\nmode: agent\ntools: []\n---\n\n# Lead\n\n### Order\nPlanner, then "
+                    "writer.\n\n## Role\nYou lead.\n", encoding="utf-8")
+    prompt = agent_library.load_agent_definition_from_md(path).system_prompt
+    assert prompt.startswith("You are Lead.\n\n### Order\nPlanner, then writer.\n\nROLE:\nYou lead.")
+    assert "# Lead" not in prompt.replace("### Order", ""), "the title line is not repeated"
+
+
 def test_max_tool_rounds_comes_from_the_agent_definition():
     from core_engine.logic_core_engine import agent_library
 
@@ -65982,6 +66932,53 @@ def test_saving_a_squad_rejects_unknown_micro_agents(library, micro_library):
         save_writer_squad({"writer": ["nope"]})
 
 
+def test_a_blocked_or_out_of_rounds_reply_fails_the_task_and_skips_the_micro_agents(library, lead, micro_library,
+                                                                                   monkeypatch):
+    save_writer_squad({"writer": ["tool-test", "judge-a"]})
+    scripted_writer(monkeypatch, ["**BLOCKED:** factual_lookup returned no article about the Transistor.",
+                                  logic_orchestration.ROUNDS_EXHAUSTED_REPLY])
+    asked = scripted_micro(monkeypatch, {})
+    lead([delegate("writer", "Write it"), delegate("writer", "Try again"), finish("blocked"), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert results[0].startswith("Failed: **BLOCKED:** factual_lookup returned no article about the Transistor.")
+    assert results[1].startswith("Failed: writer used all of its tool rounds (1 tool calls) without writing a result")
+    assert asked == [] and entries(trace_id, "check") == [], "no success claim, so no micro agent ran"
+    titles = [entry["title"] for entry in entries(trace_id, "result")]
+    assert titles[:2] == ["T1 result (failed)", "T2 result (failed)"]
+
+
+def test_the_lead_sees_what_an_evidence_only_checker_quoted_but_the_work_does_not(library, lead, micro_library,
+                                                                                 monkeypatch):
+    (micro_library / "proof.yaml").write_text(
+        "id: proof\nname: Proof\nrole: checker\nfocus: Check the claim against the tool result.\nmodel: p\n"
+        "tools: [audit_tool_calls]\nalways_run: [audit_tool_calls]\nquotes_from: evidence\ninput: work\nexample: x\n",
+        encoding="utf-8")
+    save_writer_squad({"writer": ["proof"]})
+    scripted_writer(monkeypatch, ["DONE: the lookup worked."])
+    scripted_micro(monkeypatch, {"p": [{"verdict": "pass", "reason": "the lookup returned it",
+                                        "quotes": ["The first working transistor was a point-contact transistor"]}]})
+    outputs = {}
+    real_consolidate = logic_orchestration.LeadPattern._consolidate
+
+    def consolidate(self, state):
+        outputs.update(state.outputs)
+        return real_consolidate(self, state)
+    monkeypatch.setattr(logic_orchestration.LeadPattern, "_consolidate", consolidate)
+    lead([delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    result = entries(trace_id, "result")[0]["content"]
+    assert result.startswith("DONE: the lookup worked.\n\nVerified by micro agents (quoted from the tool results):\n"
+                             '- [Proof] "The first working transistor was a point-contact transistor"')
+    assert outputs == {"T1": "DONE: the lookup worked."}, "the work itself (what save-file writes) stays clean"
+
+
+def test_only_a_reply_that_opens_with_blocked_counts_as_blocked():
+    match = logic_orchestration.MEMBER_BLOCKED_RE.match
+    assert all(match(text) for text in ("BLOCKED: x", "  **BLOCKED** x", "# BLOCKED\nx", "`BLOCKED`: x"))
+    assert not any(match(text) for text in ("DONE: nothing BLOCKED", "Blocked: x", "BLOCKEDNESS", '{"status": "BLOCKED"}'))
+
+
 # --- Connecting a sub-agent and its micro agents: live evidence, micro tools, ask_micro_agent ------
 
 from core_engine.logic_core_engine import Agent  # noqa: E402
@@ -66049,7 +67046,17 @@ def test_the_tool_call_tools_catch_invented_tool_use():
     assert call("check_result_counts", TURN, text="It found one result.")["claims"][0]["ok"] is True
     audit = call("audit_tool_calls", TURN)
     assert audit["calls"][0]["input_ok"] is False and "accepts only" in audit["calls"][0]["problems"][0]
+    assert audit["calls"][0]["output"].startswith("query: transistor; source: wikipedia; results: Transistor")
+    run_output = json.dumps({"status": "SUCCESS", "stdout": "RESULT: PASS run_tests: 3 tests ran\nproject: E:\\OLD\\x"})
+    shown = call("audit_tool_calls", [ToolResult("factual_lookup", run_output, "", "w")])["calls"][0]["output"]
+    assert shown == "status: SUCCESS; stdout: RESULT: PASS run_tests: 3 tests ran project: E:\\OLD\\x", \
+        "decoded: one backslash, no escaped newline"
+    assert steps.normalise('E:\\\\OLD\\\\x said \\"hi\\"') == steps.normalise('E:\\OLD\\x said "hi"')
     assert call("audit_tool_calls", [])["error"] == "The sub-agent called no tools in this turn."
+    long_write = ToolResult("factual_lookup", FOUND, json.dumps({"query": "x" * 900}), "writer")
+    shown = call("audit_tool_calls", [long_write])["calls"][0]
+    assert shown["args"]["query"].endswith("… (900 characters)") and len(shown["args"]["query"]) < 240, \
+        "a long argument such as a file's content is shortened, so later calls still fit in the evidence"
 
 
 def test_the_evidence_tools_catch_invented_facts():
@@ -66137,6 +67144,51 @@ def test_always_run_tools_run_in_python_before_the_answer():
                                 "skipped": "nothing in this item for it to check"}
 
 
+def test_fail_when_lets_python_fail_an_item_without_asking_the_model():
+    checker = defn(tools=["audit_tool_calls", "check_claimed_tools"], always_run=["audit_tool_calls", "check_claimed_tools"],
+                   fail_when=["check_claimed_tools.invented", "audit_tool_calls.error"])
+    host = Host({"m": [{"verdict": "pass", "reason": "the claim matches", "quotes": ["factual_lookup"]}]})
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    invented = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: scrape_urls printed the article.")], host)
+    assert invented.status == "fail" and host.asked == [], "decided by Python: the model was not asked"
+    assert invented.items[0]["reason"] == "check_claimed_tools found invented: scrape_urls"
+    assert invented.items[0]["decided_by"] == "python" and invented.trace[-1]["step"] == "python_decides"
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx([]))
+    nothing = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: wrote run.py")], host)
+    assert nothing.items[0]["reason"] == "audit_tool_calls found error: The sub-agent called no tools in this turn."
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    honest = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: factual_lookup found the article.")], host)
+    assert honest.status == "pass" and len(host.asked) == 1, "nothing conclusive: the model answers"
+    assert micro.to_yaml(checker).count("fail_when") == 1
+
+
+def test_quotes_from_evidence_rejects_a_verdict_that_quotes_only_the_sub_agents_words():
+    checker = defn(tools=["audit_tool_calls"], always_run=["audit_tool_calls"], quotes_from="evidence",
+                   policy={"attempts": 2, "on_exhausted": "error"})
+    host = Host({"m": [{"verdict": "pass", "reason": "the report says it passed", "quotes": ["DONE: all tests passed"]},
+                       {"verdict": "pass", "reason": "the lookup ran", "quotes": ["factual_lookup"]}]})
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    result = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: all tests passed")], host)
+    assert result.status == "pass" and result.items[0]["attempts"] == 2
+    retry = host.asked[1][1][-1]["content"]
+    assert 'The quote \\"DONE: all tests passed\\" is not in the tool result' in retry, "the item is not evidence"
+    assert "exact words from the Evidence, not from the item" in host.asked[0][1][0]["content"]
+    assert micro.to_yaml(checker).count("quotes_from: evidence") == 1
+    bad = micro.validate_text(json.dumps({"id": "e", "name": "E", "focus": "x", "role": "editor", "quotes_from": "evidence"}))
+    assert bad["problems"] == ["quotes_from: evidence applies to checkers only."]
+
+
+def test_fail_when_rules_must_name_an_always_run_tool_and_a_documented_field():
+    result = micro.validate_text(json.dumps({
+        "id": "t", "name": "T", "focus": "x", "tools": ["check_claimed_tools", "verify_quotes"],
+        "always_run": ["check_claimed_tools"],
+        "fail_when": ["check_claimed_tools.nope", "verify_quotes.results", "invented"]}), lambda t: t in KNOWN)
+    assert result["problems"] == [
+        "fail_when: check_claimed_tools's docstring returns no field 'nope'.",
+        "fail_when: verify_quotes must be in always_run, so Python has its output before the model answers.",
+        "fail_when: 'invented' is not tool.field, for example check_claimed_tools.invented."]
+
+
 def test_view_python_code_shows_the_tool_function_first():
     from fastapi.testclient import TestClient
     from server import app
@@ -66160,11 +67212,16 @@ def test_ask_micro_agent_rules():
     try:
         with telemetry_bus.agent_context(trace, "writer"):
             assert "not one of your micro agents; yours are: tool-test" in json.loads(ask_micro_agent("editor", "x"))["error"]
+            first = json.loads(ask_micro_agent("tool-test", "DONE: I wrote it."))
+        assert "not called any of your own tools" in first["error"] and ACTIVE_MICRO[trace]["asked"] == {}, \
+            "asking before doing the work is refused and not counted"
+        record_live_tool_result(trace, "writer", "factual_lookup", {"query": "transistor"}, FOUND)
         ACTIVE_MICRO[trace]["asked"]["T1"] = 2
         with telemetry_bus.agent_context(trace, "writer"):
             assert "already asked 2 times" in json.loads(ask_micro_agent("tool-test", "x"))["error"]
     finally:
         ACTIVE_MICRO.pop(trace, None)
+        TOOL_EVIDENCE.pop(trace, None)
 
 
 def test_a_writer_asks_its_micro_agent_mid_turn_and_is_still_checked_after(library, lead, micro_library, monkeypatch):
@@ -66919,6 +67976,15 @@ def test_a_squad_member_that_keeps_skipping_its_tool_gets_one_fresh_turn(library
     assert len(seen) == 2 and seen[0][0] != seen[1][0], "the retry is a new agent with a clean conversation"
     assert seen[1][1] == "Find sources.\n\n[Reminder] Call read_file now."
     assert seen[1][2] == ["read_file"], "only the agent's listed tools count"
+
+
+def test_asking_a_micro_agent_does_not_count_as_calling_a_required_tool(library, monkeypatch):
+    save_squad(tools={"researcher": ["read_file", "ask_micro_agent"]})
+    require_on(library)
+    squad_scratchpad.begin("tr_ask_only", "research", "q")
+    seen = scripted_turns(monkeypatch, [("from the tool", False)])
+    subagent_runner.run_agent_turn("researcher", "Find sources.", trace_id="tr_ask_only")
+    assert seen[0][2] == ["read_file"], "asking a micro agent to check a draft is not doing the work"
 
 
 def test_a_squad_member_that_misses_twice_more_is_failed_and_its_reply_discarded(library, monkeypatch):
