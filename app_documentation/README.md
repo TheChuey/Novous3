@@ -46,6 +46,9 @@ A squad runs in one of two patterns.
   - saves every reply to the run's squad scratchpad and keeps a task ledger;
   - repeats the cycle;
   - after Finish, runs a separate turn in which the Lead writes the final answer.
+- **Unfinished work:** a member reply that starts with `BLOCKED`, or a turn that exhausts its tool
+  rounds, fails the task before micro agents run. The Lead receives the failure and the pipeline
+  position does not advance.
 - **Prompts:** the Lead's prompt names its sub-agents but never says how to call them. A sub-agent's
   prompt only describes its job: Novous gives it its input and saves its reply.
 - **Limits:** max cycles, calls per agent, retries for invalid decisions, timeouts for the Lead, each
@@ -201,10 +204,18 @@ The code is the `micro_agents/` component; its README covers the details.
 
   - A micro agent's **`always_run`** list names the micro tools Python runs on every item before it
     answers; their outputs are part of its evidence. The model may pick one of its other tools.
+  - **`fail_when`** names `tool.field` findings from those automatic tools that cause an immediate
+    failure without a model call. **`quotes_from: evidence`** requires checker quotes and factual
+    references in the reason to come from evidence rather than the member's own result. Passing
+    evidence quotes are shown to the Lead but are not added to the work saved by Save to file.
   - Novous gives each micro tool the run's evidence (`ctx`); the model passes only the other arguments.
 - **Maker:** **New micro agent…** (canvas menu or Inventory) opens a YAML editor with **Validate**, the
   prompt it gets, its tools with **View Python code**, **Test** on pasted text, and **Save** to the
   shared library or to the squad.
+
+The Python Flask squad in `library/squads/python-flask-squad/` uses an external local Flask skills
+script and a shared interpreter with Flask and Ruff. Its definitions therefore need that local
+script and environment to be available before the squad can run on another machine.
 
 ## Memory and context
 

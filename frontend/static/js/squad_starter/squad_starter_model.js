@@ -713,8 +713,8 @@ export function microSectionText(entries, defs = {}) {
     'After each of your replies these micro agents check it in parallel; a fail sends you back with their reasons.',
     ...lines,
     'To pass: state only what your tools returned, quote it exactly, and name the tool behind each fact.',
-    `Before you reply you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have it checked first `
-      + `(at most ${ASK_MICRO_PER_TASK} times per task).`].join('\n');
+    `Only after your own tools have run, you may call ${ASK_MICRO_TOOL} with a micro_id above and your draft to have `
+      + `it checked before you reply (at most ${ASK_MICRO_PER_TASK} times per task). Asking does not replace your tools.`].join('\n');
 }
 
 /** The prompt's "## Micro Agents" section, or ''. */

@@ -35,6 +35,12 @@ class MicroAgentDef:
     prompt: str = ""                     # "" = the generic prompt (template)
     policy: dict[str, Any] = field(default_factory=dict)
     always_run: list[str] = field(default_factory=list)  # micro tools Python runs on every item, before the answer
+    # "tool.field" rules: when an always_run tool's JSON output has that field set (a non-empty list,
+    # text or true), Python fails the item without asking the model, e.g. check_claimed_tools.invented.
+    fail_when: list[str] = field(default_factory=list)
+    # Where a checker's quotes must come from: "any" (the item, its evidence or the task) or "evidence"
+    # (only the evidence), so a pass cannot rest on the sub-agent's own words.
+    quotes_from: str = "any"
     path: str = ""                       # where it was loaded from (not saved in the file)
 
 

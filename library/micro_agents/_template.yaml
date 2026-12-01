@@ -16,7 +16,11 @@ always_run: [verify_numbers, check_links]  # micro tools Python runs on every it
                               #   Citations: check_citations, list_citable_sources
                               #   Code: check_python_syntax, check_imports, list_undefined_names
                               #   Text and editing: diff_facts, check_required_sections, text_stats
-input: claims                 # what Novous hands it, one item at a time:
+# fail_when: [check_claimed_tools.invented]  # optional tool.field rules over always_run outputs: when the
+                              #   field is set (non-empty list, text or true), Python fails the item
+                              #   without asking the model
+# quotes_from: evidence       # optional, checkers: quotes must come from the evidence, not the sub-agent's result
+input: claims               # what Novous hands it, one item at a time:
                               #   work        the sub-agent's whole result
                               #   claims      each sentence that states a fact
                               #   tool_calls  the result with each tool result it was given

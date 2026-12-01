@@ -1,0 +1,23 @@
+id: flask-evidence-checker
+name: Flask tool evidence checker
+role: checker
+focus: >-
+  Check only that the RESULT line the DONE report quotes is in a run_python_code output in the Evidence, with the
+  same PASS or BLOCKED. The report itself is not evidence. Do not judge completeness or which steps it lists.
+tools: [audit_tool_calls, check_claimed_tools]
+always_run: [audit_tool_calls, check_claimed_tools]
+fail_when: [check_claimed_tools.invented, audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+example: |
+  Item: "DONE: run_python_code printed RESULT: PASS run_tests: 3 tests ran, all passed"
+  Evidence: "tool": "run_python_code", "output": "{\"status\": \"SUCCESS\", \"stdout\": \"RESULT: PASS run_tests: 3 tests ran, all passed"
+  Answer: {"verdict": "pass", "reason": "the PASS line is in the run_python_code output", "quotes": ["RESULT: PASS run_tests: 3 tests ran, all passed"]}
+  Item: "DONE: run_python_code printed RESULT: PASS verify_project: structure, tests, lint and http all pass"
+  Evidence: "tool": "run_python_code", "output": "{\"status\": \"SUCCESS\", \"stdout\": \"RESULT: BLOCKED verify_project: 1 of 4 checks blocked"
+  Answer: {"verdict": "fail", "reason": "the output says BLOCKED, not PASS", "quotes": ["RESULT: BLOCKED verify_project: 1 of 4 checks blocked"]}
+  Item: "DONE: run_python_code printed RESULT: PASS check_structure: all required files present"
+  Evidence: "tool": "write_file" ... "tool": "run_python_code", "output": "{\"stdout\": \"RESULT: PASS check_structure: all required files present"
+  Answer: {"verdict": "pass", "reason": "the PASS line is in the last run_python_code output; listing every step is not required", "quotes": ["RESULT: PASS check_structure: all required files present"]}

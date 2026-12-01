@@ -1605,6 +1605,17 @@ def test_text_tool_calls_accept_function_wrapped_objects():
     ]
 
 
+def test_a_markdown_agent_keeps_the_instructions_written_before_its_sections(tmp_path):
+    from core_engine.logic_core_engine import agent_library
+
+    path = tmp_path / "lead.md"
+    path.write_text("---\nid: lead\nname: Lead\nmode: agent\ntools: []\n---\n\n# Lead\n\n### Order\nPlanner, then "
+                    "writer.\n\n## Role\nYou lead.\n", encoding="utf-8")
+    prompt = agent_library.load_agent_definition_from_md(path).system_prompt
+    assert prompt.startswith("You are Lead.\n\n### Order\nPlanner, then writer.\n\nROLE:\nYou lead.")
+    assert "# Lead" not in prompt.replace("### Order", ""), "the title line is not repeated"
+
+
 def test_max_tool_rounds_comes_from_the_agent_definition():
     from core_engine.logic_core_engine import agent_library
 

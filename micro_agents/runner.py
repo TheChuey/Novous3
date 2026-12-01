@@ -23,7 +23,7 @@ from novous_steps import interface as steps
 from .contract import ERROR, FAIL, PASS, UNCLEAR, GroupResult, MicroAgentDef, MicroHost, MicroItem, MicroResult, PairResult
 from .micro_tools import TOOLS as MICRO_TOOLS
 from .micro_tools import spec_of as micro_tool_spec
-from .prompt import ANSWER_SCHEMAS, ANSWER_SHAPES, build_prompt, item_message
+from .prompt import ANSWER_SCHEMAS, answer_shape, build_prompt, item_message
 
 ITEM_CHARS = 4000
 WORK_CHARS = 6000
@@ -100,6 +100,25 @@ def _micro_output_check(tool: str, spec: Any, output: str) -> Any:
     return verdict
 
 
+def _fail_when_findings(defn: MicroAgentDef, tool: str, output: str) -> list[str]:
+    """The definition's fail_when rules for this tool that its output meets: a field set to a non-empty
+    list, text or true, e.g. 'check_claimed_tools found invented: run_python_code'."""
+    rules = [rule.partition(".")[2] for rule in defn.fail_when if rule.partition(".")[0] == tool]
+    if not rules:
+        return []
+    try:
+        data = json.loads(output)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    found = []
+    for key in rules:
+        value = data.get(key) if isinstance(data, dict) else None
+        if value:
+            shown = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+            found.append(f"{tool} found {key}: {_cap(shown, 200)}")
+    return found
+
+
 def _reply(status: str, problems: list[str], then: str) -> str:
     return json.dumps({"status": status, "problems": problems}, ensure_ascii=False) + f"\n\n{then}"
 
@@ -113,7 +132,8 @@ def _answer_problems(defn: MicroAgentDef, data: dict[str, Any], item: MicroItem,
             return []
         quotes = [str(q) for q in data.get("quotes") or [] if str(q).strip()]
         if not quotes:
-            return ["Give at least one quote: the exact words of the item or evidence your verdict rests on."]
+            where = "the Evidence (not the item)" if defn.quotes_from == "evidence" else "the item or evidence"
+            return [f"Give at least one quote: the exact words of {where} your verdict rests on."]
         return steps.check_claims(str(data.get("reason") or ""), quotes, sources).problems
     if defn.role == "editor":
         text = str(data.get("text") or "").strip()
@@ -140,6 +160,7 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
     ask = host.ask_for(defn.model or host.default_model)
     evidence = item.evidence
     record["tools_used"] = []
+    found: list[str] = []  # fail_when findings: Python fails the item, the model is not asked
     # 1. The micro tools that serve its job run every time, in Python, before it answers.
     for tool in defn.always_run:
         entry = MICRO_TOOLS.get(tool)
@@ -158,6 +179,11 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
              status=verdict.status, problems=verdict.problems)
         record["tools_used"].append({"tool": tool, "by": "python", "ok": verdict.ok})
         evidence = "\n\n".join(part for part in (evidence, f"Tool result ({tool}, run by Python):\n{_cap(output, ITEM_CHARS)}") if part)
+        found += _fail_when_findings(defn, tool, output)
+    if found:
+        record.update(status=FAIL, reason="; ".join(found), decided_by="python")
+        note("python_decides", 0, status=FAIL, reason=record["reason"])
+        return record
     model_tools = [tool for tool in defn.tools if tool not in defn.always_run]
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": item_message(defn, item.label, item.text, evidence, task)}]
@@ -213,8 +239,11 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
                           reason="could not get evidence from its tool")
             return record
         messages.append({"role": "user", "content": f"Tool result (evidence):\n{_cap(evidence, ITEM_CHARS)}\n\n"
-                                                    f"Now answer for the item. Reply with JSON only: {ANSWER_SHAPES[defn.role]}"})
-    sources = "\n".join((item.text, evidence, task))
+                                                    f"Now answer for the item. Reply with JSON only: {answer_shape(defn)}"})
+    # Where quotes, links and numbers must come from: by default the item, its evidence and the task; with
+    # quotes_from: evidence, only the evidence, so a checker's pass cannot rest on the sub-agent's own words.
+    sources = (evidence if defn.role == "checker" and defn.quotes_from == "evidence"
+               else "\n".join((item.text, evidence, task)))
     for attempt in range(1, attempts + 1):  # 3. the answer, checked
         data = ask_json("ask_answer", attempt, ANSWER_SCHEMAS[defn.role])
         problems = ["Your reply was not valid JSON."] if data is None else _answer_problems(defn, data, item, sources)

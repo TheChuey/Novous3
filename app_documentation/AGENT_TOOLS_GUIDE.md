@@ -183,6 +183,18 @@ them against hallucination.
   it answers (for example `audit_tool_calls`, `check_claimed_tools`, `verify_numbers`). Each `check`
   entry in the squad scratchpad lists the tools that ran, for example "Tools: audit_tool_calls (Python),
   factual_lookup (model)".
+- **Let Python decide what it can:** list conclusive findings in `fail_when`, for example
+  `[check_claimed_tools.invented, audit_tool_calls.error]`. A result that names a tool it never called,
+  or a turn with no tool calls, then fails without a model answer. The model is left with the judgement
+  Python cannot make.
+- **Make it quote the tools, not the report:** `quotes_from: evidence` makes a checker's quotes come
+  from the tool evidence only. Without it, a checker can "confirm" a claim by quoting the claim itself.
+- **Honest failures are not checked:** a member reply that opens with `BLOCKED`, or a turn that ran out of
+  tool rounds, fails the task with that reason, and its micro agents do not run. Teach tool-using members
+  to start their reply with `DONE:` or `BLOCKED:`.
+- **Keep the checker's job narrow:** in the Flask squad runs, checkers asked to judge a whole report
+  failed honest work for missing steps. A checker that only compares the report's claim with the tool
+  output it names was right on the realistic cases.
 - **Try one before you attach it:** **Test micro agent** (one tool, with saved test conditions and the
   step-by-step flow), or the maker's **Test** on a pasted result. Inventory → **Micro agents** shows every
   micro tool's docstring and Python code.

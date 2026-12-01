@@ -47,6 +47,9 @@ _CURRENT_AGENT_ID: ContextVar[str] = ContextVar("current_agent_id", default="")
 # Called after every successful tool call with (trace_id, agent_id, tool, args, result_text), so a
 # squad run can keep live evidence of what each tool really returned (orchestration registers one).
 TOOL_RESULT_HOOKS: list[Callable[[str, str, str, Any, str], None]] = []
+# What a turn returns when it used every tool round without writing a final answer. It is not a
+# result: a squad run fails the task when a member returns it.
+ROUNDS_EXHAUSTED_REPLY = "(Executed maximum tool rounds without final text summary.)"
 # The chat session whose turn is running; chat scratchpad tools read and write under it.
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("current_session_id", default="")
 MODEL_INFERENCE_LOCK = threading.RLock()
@@ -160,6 +163,18 @@ Lead with the direct answer, then follow with brief supporting detail. Use bulle
 
 
 # --- Agent definition parsing (pure helpers) ---------------------------------------
+
+def markdown_preamble(md_text: str) -> str:
+    """The text before the first '## ' section, without '# ' title lines. A Markdown agent's prompt is
+    built from its '## ' sections, so without this, instructions written before them were dropped."""
+    lines = []
+    for line in md_text.splitlines():
+        if line.startswith("## "):
+            break
+        if not line.startswith("# "):
+            lines.append(line)
+    return "\n".join(lines).strip()
+
 
 def parse_markdown_sections(md_text: str) -> dict:
     sections = {}
@@ -486,6 +501,7 @@ class AgentLibrary:
 
         prompt_parts = [
             f"You are {profile.name}.",
+            markdown_preamble(body),
             f"ROLE:\n{profile.role}" if profile.role else "",
             f"PURPOSE:\n{profile.purpose}" if profile.purpose else "",
             f"BOUNDARIES:\n{profile.boundaries}" if profile.boundaries else "",
@@ -1481,7 +1497,7 @@ class Agent:
                 self.observe(tool_name, result)
 
         self.note_failure("rounds_exhausted", "", "Maximum tool rounds reached without a final answer.")
-        return "(Executed maximum tool rounds without final text summary.)"
+        return ROUNDS_EXHAUSTED_REPLY
 
     def think_stream(self, user_input: str):
         """Like think(), but yields token / tool_event dicts as they happen."""
@@ -1537,7 +1553,7 @@ class Agent:
                 for event in self.tool_events[before:]:
                     yield {"type": "tool_event", "event": event}
         else:
-            final_text = "(Executed maximum tool rounds without final text summary.)"
+            final_text = ROUNDS_EXHAUSTED_REPLY
             self.note_failure("rounds_exhausted", "", "Maximum tool rounds reached without a final answer.")
 
         yield {"type": "done", "reply": final_text}

@@ -385,6 +385,53 @@ def test_saving_a_squad_rejects_unknown_micro_agents(library, micro_library):
         save_writer_squad({"writer": ["nope"]})
 
 
+def test_a_blocked_or_out_of_rounds_reply_fails_the_task_and_skips_the_micro_agents(library, lead, micro_library,
+                                                                                   monkeypatch):
+    save_writer_squad({"writer": ["tool-test", "judge-a"]})
+    scripted_writer(monkeypatch, ["**BLOCKED:** factual_lookup returned no article about the Transistor.",
+                                  logic_orchestration.ROUNDS_EXHAUSTED_REPLY])
+    asked = scripted_micro(monkeypatch, {})
+    lead([delegate("writer", "Write it"), delegate("writer", "Try again"), finish("blocked"), FINAL])
+    trace_id = run().trace_id
+    results = [entry["content"] for entry in entries(trace_id, "result")]
+    assert results[0].startswith("Failed: **BLOCKED:** factual_lookup returned no article about the Transistor.")
+    assert results[1].startswith("Failed: writer used all of its tool rounds (1 tool calls) without writing a result")
+    assert asked == [] and entries(trace_id, "check") == [], "no success claim, so no micro agent ran"
+    titles = [entry["title"] for entry in entries(trace_id, "result")]
+    assert titles[:2] == ["T1 result (failed)", "T2 result (failed)"]
+
+
+def test_the_lead_sees_what_an_evidence_only_checker_quoted_but_the_work_does_not(library, lead, micro_library,
+                                                                                 monkeypatch):
+    (micro_library / "proof.yaml").write_text(
+        "id: proof\nname: Proof\nrole: checker\nfocus: Check the claim against the tool result.\nmodel: p\n"
+        "tools: [audit_tool_calls]\nalways_run: [audit_tool_calls]\nquotes_from: evidence\ninput: work\nexample: x\n",
+        encoding="utf-8")
+    save_writer_squad({"writer": ["proof"]})
+    scripted_writer(monkeypatch, ["DONE: the lookup worked."])
+    scripted_micro(monkeypatch, {"p": [{"verdict": "pass", "reason": "the lookup returned it",
+                                        "quotes": ["The first working transistor was a point-contact transistor"]}]})
+    outputs = {}
+    real_consolidate = logic_orchestration.LeadPattern._consolidate
+
+    def consolidate(self, state):
+        outputs.update(state.outputs)
+        return real_consolidate(self, state)
+    monkeypatch.setattr(logic_orchestration.LeadPattern, "_consolidate", consolidate)
+    lead([delegate("writer", "Write it"), finish(), FINAL])
+    trace_id = run().trace_id
+    result = entries(trace_id, "result")[0]["content"]
+    assert result.startswith("DONE: the lookup worked.\n\nVerified by micro agents (quoted from the tool results):\n"
+                             '- [Proof] "The first working transistor was a point-contact transistor"')
+    assert outputs == {"T1": "DONE: the lookup worked."}, "the work itself (what save-file writes) stays clean"
+
+
+def test_only_a_reply_that_opens_with_blocked_counts_as_blocked():
+    match = logic_orchestration.MEMBER_BLOCKED_RE.match
+    assert all(match(text) for text in ("BLOCKED: x", "  **BLOCKED** x", "# BLOCKED\nx", "`BLOCKED`: x"))
+    assert not any(match(text) for text in ("DONE: nothing BLOCKED", "Blocked: x", "BLOCKEDNESS", '{"status": "BLOCKED"}'))
+
+
 # --- Connecting a sub-agent and its micro agents: live evidence, micro tools, ask_micro_agent ------
 
 from core_engine.logic_core_engine import Agent  # noqa: E402
@@ -452,7 +499,17 @@ def test_the_tool_call_tools_catch_invented_tool_use():
     assert call("check_result_counts", TURN, text="It found one result.")["claims"][0]["ok"] is True
     audit = call("audit_tool_calls", TURN)
     assert audit["calls"][0]["input_ok"] is False and "accepts only" in audit["calls"][0]["problems"][0]
+    assert audit["calls"][0]["output"].startswith("query: transistor; source: wikipedia; results: Transistor")
+    run_output = json.dumps({"status": "SUCCESS", "stdout": "RESULT: PASS run_tests: 3 tests ran\nproject: E:\\OLD\\x"})
+    shown = call("audit_tool_calls", [ToolResult("factual_lookup", run_output, "", "w")])["calls"][0]["output"]
+    assert shown == "status: SUCCESS; stdout: RESULT: PASS run_tests: 3 tests ran project: E:\\OLD\\x", \
+        "decoded: one backslash, no escaped newline"
+    assert steps.normalise('E:\\\\OLD\\\\x said \\"hi\\"') == steps.normalise('E:\\OLD\\x said "hi"')
     assert call("audit_tool_calls", [])["error"] == "The sub-agent called no tools in this turn."
+    long_write = ToolResult("factual_lookup", FOUND, json.dumps({"query": "x" * 900}), "writer")
+    shown = call("audit_tool_calls", [long_write])["calls"][0]
+    assert shown["args"]["query"].endswith("… (900 characters)") and len(shown["args"]["query"]) < 240, \
+        "a long argument such as a file's content is shortened, so later calls still fit in the evidence"
 
 
 def test_the_evidence_tools_catch_invented_facts():
@@ -540,6 +597,51 @@ def test_always_run_tools_run_in_python_before_the_answer():
                                 "skipped": "nothing in this item for it to check"}
 
 
+def test_fail_when_lets_python_fail_an_item_without_asking_the_model():
+    checker = defn(tools=["audit_tool_calls", "check_claimed_tools"], always_run=["audit_tool_calls", "check_claimed_tools"],
+                   fail_when=["check_claimed_tools.invented", "audit_tool_calls.error"])
+    host = Host({"m": [{"verdict": "pass", "reason": "the claim matches", "quotes": ["factual_lookup"]}]})
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    invented = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: scrape_urls printed the article.")], host)
+    assert invented.status == "fail" and host.asked == [], "decided by Python: the model was not asked"
+    assert invented.items[0]["reason"] == "check_claimed_tools found invented: scrape_urls"
+    assert invented.items[0]["decided_by"] == "python" and invented.trace[-1]["step"] == "python_decides"
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx([]))
+    nothing = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: wrote run.py")], host)
+    assert nothing.items[0]["reason"] == "audit_tool_calls found error: The sub-agent called no tools in this turn."
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    honest = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: factual_lookup found the article.")], host)
+    assert honest.status == "pass" and len(host.asked) == 1, "nothing conclusive: the model answers"
+    assert micro.to_yaml(checker).count("fail_when") == 1
+
+
+def test_quotes_from_evidence_rejects_a_verdict_that_quotes_only_the_sub_agents_words():
+    checker = defn(tools=["audit_tool_calls"], always_run=["audit_tool_calls"], quotes_from="evidence",
+                   policy={"attempts": 2, "on_exhausted": "error"})
+    host = Host({"m": [{"verdict": "pass", "reason": "the report says it passed", "quotes": ["DONE: all tests passed"]},
+                       {"verdict": "pass", "reason": "the lookup ran", "quotes": ["factual_lookup"]}]})
+    host.call_tool = lambda name, args: micro.call_micro_tool(name, args, ctx(TURN))
+    result = micro.run_micro(checker, [micro.MicroItem("the result", "DONE: all tests passed")], host)
+    assert result.status == "pass" and result.items[0]["attempts"] == 2
+    retry = host.asked[1][1][-1]["content"]
+    assert 'The quote \\"DONE: all tests passed\\" is not in the tool result' in retry, "the item is not evidence"
+    assert "exact words from the Evidence, not from the item" in host.asked[0][1][0]["content"]
+    assert micro.to_yaml(checker).count("quotes_from: evidence") == 1
+    bad = micro.validate_text(json.dumps({"id": "e", "name": "E", "focus": "x", "role": "editor", "quotes_from": "evidence"}))
+    assert bad["problems"] == ["quotes_from: evidence applies to checkers only."]
+
+
+def test_fail_when_rules_must_name_an_always_run_tool_and_a_documented_field():
+    result = micro.validate_text(json.dumps({
+        "id": "t", "name": "T", "focus": "x", "tools": ["check_claimed_tools", "verify_quotes"],
+        "always_run": ["check_claimed_tools"],
+        "fail_when": ["check_claimed_tools.nope", "verify_quotes.results", "invented"]}), lambda t: t in KNOWN)
+    assert result["problems"] == [
+        "fail_when: check_claimed_tools's docstring returns no field 'nope'.",
+        "fail_when: verify_quotes must be in always_run, so Python has its output before the model answers.",
+        "fail_when: 'invented' is not tool.field, for example check_claimed_tools.invented."]
+
+
 def test_view_python_code_shows_the_tool_function_first():
     from fastapi.testclient import TestClient
     from server import app
@@ -563,11 +665,16 @@ def test_ask_micro_agent_rules():
     try:
         with telemetry_bus.agent_context(trace, "writer"):
             assert "not one of your micro agents; yours are: tool-test" in json.loads(ask_micro_agent("editor", "x"))["error"]
+            first = json.loads(ask_micro_agent("tool-test", "DONE: I wrote it."))
+        assert "not called any of your own tools" in first["error"] and ACTIVE_MICRO[trace]["asked"] == {}, \
+            "asking before doing the work is refused and not counted"
+        record_live_tool_result(trace, "writer", "factual_lookup", {"query": "transistor"}, FOUND)
         ACTIVE_MICRO[trace]["asked"]["T1"] = 2
         with telemetry_bus.agent_context(trace, "writer"):
             assert "already asked 2 times" in json.loads(ask_micro_agent("tool-test", "x"))["error"]
     finally:
         ACTIVE_MICRO.pop(trace, None)
+        TOOL_EVIDENCE.pop(trace, None)
 
 
 def test_a_writer_asks_its_micro_agent_mid_turn_and_is_still_checked_after(library, lead, micro_library, monkeypatch):

@@ -999,6 +999,12 @@ field of `RUN_STARTED` also accepts `lead`.
     stays, so the Lead can send the member again. Counted as `no_tool_call` failures with a
     `no_tool_calls` flag in `agent_stats`.
   - The member's context snapshot in the notepad shows the reminder appended to its message.
+  - **A reply that opens with `BLOCKED`** (after optional Markdown marks such as `**` or `#`;
+    `MEMBER_BLOCKED_RE`) is the member saying it could not do its task. `LeadPattern._run_task` fails the
+    task with the member's own words as the reason (`MemberBlocked`), so the Lead sees the real cause. Its
+    micro agents do not run, because there is no success to check. The position stays.
+  - **A turn that used every tool round** returns `ROUNDS_EXHAUSTED_REPLY` instead of a result. The task
+    fails (`MemberOutOfRounds`) instead of passing that placeholder on as finished work.
   - `save-file` (Save to file) Novous step: writes the previous task's own output (`_LeadState.outputs`,
     without the notes block) to `squad_reports/<squad>_<topic words>_<date>.txt` in the file-manager
     folder (`LeadPattern.report_file_name`), never over an existing file (`-2`, `-3`), and reads it back.
@@ -1051,6 +1057,9 @@ Micro agents are small LLM helpers with one job each. They are attached to a squ
 - **A checker fails:** the task fails with the exact reasons (`task["micro_problems"]`). If the Lead delegates to the same sub-agent again, `member_sections` shows the reasons under "Problems your micro agents found in your last result".
 - **An editor's edit passes:** the edit becomes the work, through `state.work_texts`.
 - **`unclear` or `error`:** adds a "Micro agent notes" line to the result.
+- **`quotes_from: evidence`:** a checker's quotes must come from the tool evidence, not from the sub-agent's result. When such a checker passes, its first quote is added to the result the Lead reads, under "Verified by micro agents (quoted from the tool results)". It is not added to the work itself (`state.outputs`), which Save to file writes.
+- **`fail_when`:** a definition can name `tool.field` findings of its `always_run` micro tools, such as `check_claimed_tools.invented`. When one is set, Python fails the item without asking the model.
+- **Not run:** a reply that opens with `BLOCKED` or that ran out of tool rounds fails the task before the micro agents run.
 
 **The Lead's pairs:** after every sub-agent result, each pair runs in parallel on it. Python compares the two answers, and the summary ("they AGREE" or "they DISAGREE", with both answers) is added to the Lead's notes. Pairs are not pipeline nodes, so delegation is unchanged.
 

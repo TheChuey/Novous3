@@ -45,6 +45,8 @@ The generic prompt adds the rules that keep a small model honest:
 | `input` | What Novous hands it, one item at a time:<br>• `work`: the whole result;<br>• `claims`: each sentence that states a fact;<br>• `tool_calls`: the result, together with each tool result of the turn;<br>• `code`: each code block;<br>• `task`: the task. |
 | `tools` | 0–5 of its own tools. A finder needs at least one. |
 | `always_run` | The micro tools from `tools` that Python runs on every item before the answer. They must be auto tools. |
+| `quotes_from` | `any` (default): a checker may quote the item, its evidence or the task. `evidence`: its quotes, and the links and numbers in its reason, must come from the evidence alone, so a pass cannot rest on the sub-agent's own words. In a Lead squad, such a checker's passing quote is shown to the Lead with the result. |
+| `fail_when` | `tool.field` rules over `always_run` outputs. When one of those outputs has that field set (a non-empty list, text or true), **Python fails the item without asking the model**. For example, `check_claimed_tools.invented` fails a result that names a tool it never called, and `audit_tool_calls.error` fails a result whose turn called no tools. |
 | `policy` | `{attempts: 2, on_exhausted: error}` by default, the same as `novous_steps.POLICY`. |
 
 ## What Python checks
@@ -53,6 +55,7 @@ The generic prompt adds the rules that keep a small model honest:
 - **Editor:** the new text may not add links or numbers that the original and its evidence lack.
 - **A micro agent's own tool call:** checked against the tool's docstring (arguments, then the output shape), as in `novous_steps`.
 - **`tool_calls` input:** if a result names a tool that was not called in the turn, the item fails **without asking the model**.
+- **`fail_when`:** a conclusive finding of an `always_run` micro tool fails the item **without asking the model**, for any input kind.
 
 A failed check is sent back to the micro agent. When the policy's attempts are used up, the item ends with `on_exhausted`.
 

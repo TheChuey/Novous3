@@ -6,6 +6,7 @@ definitions. The host passes the folders, so this module knows no Novous paths.
 """
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 from typing import Callable, Iterable
@@ -16,8 +17,9 @@ from .contract import INPUTS, MAX_ITEMS, MAX_TOOLS, ROLES, MicroAgentDef
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROMPT_WARN_CHARS = 800
-FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "input", "max_items", "policy", "example",
-          "prompt")
+FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "fail_when", "quotes_from", "input",
+          "max_items", "policy", "example", "prompt")
+QUOTES_FROM = ("any", "evidence")
 
 
 def parse(text: str) -> dict:
@@ -73,6 +75,23 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
             problems.append(f"always_run: {tool} is not a micro tool; only micro tools can run by themselves.")
         elif not MICRO_TOOLS[tool].can_auto_run:
             problems.append(f"always_run: {tool} needs arguments only the micro agent can give; keep it in tools only.")
+    fail_when = data.get("fail_when") or []
+    if not isinstance(fail_when, list) or not all(isinstance(rule, str) for rule in fail_when):
+        problems.append("fail_when: a list of tool.field rules, for example [check_claimed_tools.invented].")
+        fail_when = []
+    for rule in fail_when:
+        tool, _, key = rule.partition(".")
+        if not key or not tool:
+            problems.append(f"fail_when: '{rule}' is not tool.field, for example check_claimed_tools.invented.")
+        elif tool not in always_run:
+            problems.append(f"fail_when: {tool} must be in always_run, so Python has its output before the model answers.")
+        elif not re.search(rf"\b{re.escape(key)}\b", inspect.getdoc(MICRO_TOOLS[tool].function) or ""):
+            problems.append(f"fail_when: {tool}'s docstring returns no field '{key}'.")
+    quotes_from = str(data.get("quotes_from") or "any").strip()
+    if quotes_from not in QUOTES_FROM:
+        problems.append("quotes_from: any (the item, its evidence or the task) or evidence (only the evidence).")
+    elif quotes_from == "evidence" and role != "checker":
+        problems.append("quotes_from: evidence applies to checkers only.")
     kind = str(data.get("input") or "work").strip()
     if kind not in INPUTS:
         problems.append(f"input: one of {', '.join(INPUTS)}.")
@@ -106,7 +125,8 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
         return None, problems, warnings
     return MicroAgentDef(id=micro_id, name=name, role=role, focus=focus, model=str(data.get("model") or "").strip(),
                          tools=list(tools), input=kind, max_items=max_items, example=str(data.get("example") or ""),
-                         prompt=prompt, policy=dict(policy), always_run=list(always_run)), problems, warnings
+                         prompt=prompt, policy=dict(policy), always_run=list(always_run),
+                         fail_when=list(fail_when), quotes_from=quotes_from), problems, warnings
 
 
 def to_yaml(defn: MicroAgentDef) -> str:
@@ -117,6 +137,10 @@ def to_yaml(defn: MicroAgentDef) -> str:
     data["tools"] = defn.tools
     if defn.always_run:
         data["always_run"] = defn.always_run
+    if defn.fail_when:
+        data["fail_when"] = defn.fail_when
+    if defn.quotes_from != "any":
+        data["quotes_from"] = defn.quotes_from
     data.update({"input": defn.input, "max_items": defn.max_items})
     if defn.policy:
         data["policy"] = defn.policy

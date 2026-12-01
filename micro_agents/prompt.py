@@ -64,6 +64,14 @@ ANSWER_SHAPES = {
 SLOT = re.compile(r"\{(name|focus|input_description|tools_line|example|answer_shape)\}")
 
 
+def answer_shape(defn: MicroAgentDef) -> str:
+    """The answer shape the micro agent is shown; a checker whose quotes must come from the evidence is told so."""
+    shape = ANSWER_SHAPES[defn.role]
+    if defn.role == "checker" and defn.quotes_from == "evidence":
+        shape = shape.replace("exact words from the item or evidence", "exact words from the Evidence, not from the item")
+    return shape
+
+
 def tools_line(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> str:
     """What the micro agent is told about its tools: the ones Python already ran for it (their results
     are in the Evidence) and the ones it may still call once."""
@@ -92,7 +100,7 @@ def build_prompt(defn: MicroAgentDef, specs: dict[str, Any] | None = None) -> st
         "input_description": INPUT_DESCRIPTIONS.get(defn.input, defn.input),
         "tools_line": tools_line(defn, specs),
         "example": defn.example.strip() or "(none)",
-        "answer_shape": ANSWER_SHAPES[defn.role],
+        "answer_shape": answer_shape(defn),
     }
     return SLOT.sub(lambda match: values[match.group(1)], defn.prompt.strip() or GENERIC_PROMPT)
 
@@ -105,7 +113,7 @@ def item_message(defn: MicroAgentDef, label: str, text: str, evidence: str = "",
         parts.insert(0, f"Task the work was for:\n{task}")
     if evidence:
         parts.append(f"Evidence:\n{evidence}")
-    parts.append(then or f"Reply with JSON only: {ANSWER_SHAPES[defn.role]}")
+    parts.append(then or f"Reply with JSON only: {answer_shape(defn)}")
     return "\n\n".join(parts)
 
 

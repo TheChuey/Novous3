@@ -380,7 +380,7 @@ test('the "## Micro Agents" section is written before the tools, refreshed in pl
   const one = applyMicroSection(prompt, microSectionText(['fact-checker'], defs));
   assert.ok(one.indexOf('## Micro Agents') < one.indexOf('## Available Tools'));
   assert.ok(microSectionOf(one).includes('- **Fact checker** (`fact-checker`, checker): Check claims.'));
-  assert.ok(microSectionOf(one).includes('call ask_micro_agent with a micro_id above and your draft'));
+  assert.ok(microSectionOf(one).includes('Only after your own tools have run, you may call ask_micro_agent with a micro_id above'));
   const two = applyMicroSection(one, microSectionText(['fact-checker', 'editor'], defs));
   assert.equal(two.match(/## Micro Agents/g).length, 1);
   assert.ok(two.includes('- **editor** (`editor`).'));

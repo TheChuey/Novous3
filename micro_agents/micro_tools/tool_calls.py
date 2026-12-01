@@ -12,15 +12,40 @@ import re
 from novous_steps import interface as steps
 
 CATEGORY = "Tool calls"
+ARG_CHARS = 200      # long arguments (a file's content) are shortened: they name the call, they are not evidence
+OUTPUT_CHARS = 300   # the start of what the tool returned, so a checker can compare a claim with it
+
+
+def _short(value, limit: int) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else f"{text[:limit]}… ({len(text)} characters)"
+
+
+def _plain(content) -> str:
+    """A tool's output as readable text: a JSON object as 'key: value; ...' with its strings decoded (no
+    escaped backslashes or newlines), so a checker can quote it as the tool printed it."""
+    try:
+        data = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return str(content or "")
+    if not isinstance(data, dict):
+        return steps.evidence_text(content)
+    parts = []
+    for key, value in data.items():
+        if value in (None, "", [], {}):
+            continue
+        shown = value if isinstance(value, (str, int, float, bool)) else steps.evidence_text(json.dumps(value))
+        parts.append(f"{key}: {shown}")
+    return "; ".join(parts)
 
 
 def audit_tool_calls(ctx) -> str:
     """List the sub-agent's tool calls in this turn and check each against its tool's docstring.
 
-    For every call: its arguments, whether they fit the tool's documented parameters and choices,
-    and whether the output has the documented "Returns JSON" shape (an empty result or an error
-    fails). Returns JSON:
-    {calls: [{tool, args, input_ok, output_ok, problems}], error?}.
+    For every call: its arguments (long values shortened), whether they fit the tool's documented
+    parameters and choices, whether the output has the documented "Returns JSON" shape (an empty
+    result or an error fails), and the start of the output itself as readable text. Returns JSON:
+    {calls: [{tool, args, input_ok, output_ok, output, problems}], error?}.
     """
     out = {"calls": []}
     calls = [r for r in ctx.turn if "scratchpad" not in r.tool]
@@ -32,18 +57,21 @@ def audit_tool_calls(ctx) -> str:
             args = json.loads(result.args) if result.args else {}
         except json.JSONDecodeError:
             args = {"raw": result.args}
+        shown = ({key: value if not isinstance(value, str) else _short(value, ARG_CHARS) for key, value in args.items()}
+                 if isinstance(args, dict) else args)
+        output = _short(_plain(result.content), OUTPUT_CHARS)
         spec = ctx.tool_spec(result.tool)
         if spec is None:
-            out["calls"].append({"tool": result.tool, "args": args, "input_ok": False, "output_ok": False,
-                                 "problems": [f"{result.tool} is not a known tool."]})
+            out["calls"].append({"tool": result.tool, "args": shown, "input_ok": False, "output_ok": False,
+                                 "output": output, "problems": [f"{result.tool} is not a known tool."]})
             continue
         inp = steps.check_input(spec, args, result.tool) if result.args else None
         outp = steps.check_output(spec, result.content)
         problems = ([] if inp is None else inp.problems) + outp.problems
         if inp is None:
             problems.insert(0, "Its arguments were not recorded, so only the output was checked.")
-        out["calls"].append({"tool": result.tool, "args": args, "input_ok": inp.ok if inp else None,
-                             "output_ok": outp.ok, "problems": problems})
+        out["calls"].append({"tool": result.tool, "args": shown, "input_ok": inp.ok if inp else None,
+                             "output_ok": outp.ok, "output": output, "problems": problems})
     return json.dumps(out, ensure_ascii=False)
 
 

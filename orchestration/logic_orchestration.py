@@ -32,6 +32,7 @@ import yaml
 from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
+    ROUNDS_EXHAUSTED_REPLY,
     TOOL_RESULT_HOOKS,
     Agent,
     AgentTurnStopped,
@@ -92,6 +93,19 @@ class AgentOutputValidationError(RuntimeError):
 class RequiredToolNotCalled(RuntimeError):
     """Raised when a squad member with ``require_tool_call`` kept replying without calling its tools,
     after its in-turn correction and one fresh retry; the reply is discarded and the task fails."""
+
+
+class MemberBlocked(RuntimeError):
+    """A Lead squad member's reply starts with BLOCKED: it says it could not do its task. The task
+    fails with the member's own words as the reason, and its micro agents do not run."""
+
+
+class MemberOutOfRounds(RuntimeError):
+    """A Lead squad member used every tool round without writing a result; the task fails."""
+
+
+# A member reply that opens with BLOCKED (after optional Markdown marks such as ** or #).
+MEMBER_BLOCKED_RE = re.compile(r"\A[\s#>*_`\"'-]{0,6}BLOCKED\b")
 
 
 class PipelineCancelled(Exception):
@@ -1755,7 +1769,7 @@ class MicroAgentsHost:
         return {"id": defn.id, "name": defn.name, "role": defn.role, "focus": defn.focus,
                 "model": defn.model or self.default_model, "tools": defn.tools, "input": defn.input,
                 "max_items": defn.max_items, "policy": {**novous_steps.POLICY, **defn.policy},
-                "always_run": list(defn.always_run),
+                "always_run": list(defn.always_run), "fail_when": list(defn.fail_when), "quotes_from": defn.quotes_from,
                 "scope": "library" if path and path.parent == self.LIBRARY else "squad",
                 "yaml": path.read_text(encoding="utf-8") if path and path.is_file() else micro_agents.to_yaml(defn)}
 
@@ -1904,10 +1918,11 @@ ASK_MICRO_PER_TASK = 2
 
 @tool_catalog.builtin(provider="micro_agents")
 def ask_micro_agent(micro_id: str, draft: str) -> str:
-    """Ask one of the micro agents attached to you to check a draft before you reply.
+    """Ask one of the micro agents attached to you to check a draft before you reply, after your own tools ran.
 
     micro_id is the id of one of your micro agents (your prompt's "## Micro Agents" section lists
-    them); draft is the text you want checked. At most two calls per task. Returns JSON:
+    them); draft is the text you want checked. It refuses until you have called one of your own
+    tools in this task. At most two calls per task. Returns JSON:
     {micro_id, status, findings: [{item, status, reason, quotes}], error?}.
     """
     from dataclasses import asdict  # noqa: F401  (kept local: the tool runs inside an agent turn)
@@ -1924,6 +1939,12 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
         out["error"] = (f"'{micro_id}' is not one of your micro agents; yours are: {', '.join(attached) or 'none'}.")
         return json.dumps(out, ensure_ascii=False)
     task_id = active["task"].get(agent, "")
+    started = active["evidence_at"].get(agent, 0)
+    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
+    if not any("scratchpad" not in r.tool for r in turn):
+        # Nothing to check yet: the draft could only describe work that has not been done. Not counted.
+        out["error"] = "You have not called any of your own tools in this task yet. Do the work with them first, then ask."
+        return json.dumps(out, ensure_ascii=False)
     asked = active["asked"].get(task_id, 0)
     if asked >= ASK_MICRO_PER_TASK:
         out["error"] = f"You already asked {asked} times in this task; reply with your result now."
@@ -1933,8 +1954,6 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
     if defn is None:
         out["error"] = f"There is no micro agent definition '{micro_id}'."
         return json.dumps(out, ensure_ascii=False)
-    started = active["evidence_at"].get(agent, 0)
-    turn = [r for r in tool_results(trace_id)[started:] if r.agent in ("", agent)]
     items = micro_agents.items_for(defn, str(draft or ""), "", [(r.tool, r.content) for r in turn], micro_host.known_tools())
     if not items:
         out["error"] = f"Nothing in the draft for it to check (it checks: {defn.input})."
@@ -2194,8 +2213,9 @@ class SubAgentRunner:
                 profile.tools = [name for name in profile.tools if name != "call_subagent"]
                 profile.system_prompt += SQUAD_RUN_CONSTRAINT
             model = profile.model or "qwen2.5-coder:14b"
-            # The tools this agent lists itself: only calls to these satisfy require_tool_call.
-            listed_tools = set(profile.tools)
+            # The tools this agent lists itself: only calls to these satisfy require_tool_call. Asking a
+            # micro agent to check a draft is not doing the work, so it does not count.
+            listed_tools = set(profile.tools) - NOT_EVIDENCE_TOOLS
 
             def new_agent() -> Agent:
                 agent_instance = Agent(model=model, tools=[], profile=profile)
@@ -3295,6 +3315,9 @@ class LeadPattern(BasePattern):
             # A rewrite step's own output is the new version of the work; the Lead reads its message too.
             state.outputs[task["id"]] = state.work_texts.pop(task["id"], str(output))
             state.position = agent
+            if task.get("verified"):
+                text = f"{text}\n\nVerified by micro agents (quoted from the tool results):\n" + "\n".join(
+                    f"- {line}" for line in task["verified"])
         elif isinstance(error, AgentTurnStopped):
             # Stopped at a round boundary: out of time (timeout_s or the run deadline) or cancelled.
             task["status"], task["error"] = error.reason, str(error)
@@ -3368,6 +3391,13 @@ class LeadPattern(BasePattern):
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
         turn_results = list(tool_results(trace_id)[evidence_before:])
+        # Not results: the Lead sees the real reason, and micro agents have no success claim to check.
+        if str(output).strip() == ROUNDS_EXHAUSTED_REPLY:
+            return None, MemberOutOfRounds(
+                f"{agent} used all of its tool rounds ({len(turn_results)} tool calls) without writing a result; "
+                "whatever it did is unverified.")
+        if MEMBER_BLOCKED_RE.match(str(output)):
+            return None, MemberBlocked(_lead_cap(str(output).strip(), LEAD_CAPS["latest"]))
         return self._run_micro_agents(state, task, str(output), turn_results)
 
     # --- Micro agents (micro_agents component): a sub-agent's group and the Lead's pairs ----
@@ -3409,6 +3439,13 @@ class LeadPattern(BasePattern):
             if group.text:
                 state.work_texts[task["id"]] = group.text
                 output = group.text
+            # What a passing evidence-only checker quoted from the real tool results: the Lead sees it with the
+            # result (not in the work itself), where the sub-agent's own words may be vague ("DONE: it passed").
+            task["verified"] = [f"[{result.name}] \"{_one_line(item['quotes'][0], 240)}\""
+                                for result in group.results
+                                if result.role == "checker" and result.status == micro_agents.PASS
+                                and getattr(defs.get(result.micro_id), "quotes_from", "any") == "evidence"
+                                for item in result.items[:1] if item.get("quotes")]
             if notes:
                 output = f"{output}\n\nMicro agent notes:\n" + "\n".join(f"- {note}" for note in notes)
         for first, second in pairs:

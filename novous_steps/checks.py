@@ -30,10 +30,12 @@ def _short(value: Any) -> str:
 
 
 def normalise(text: Any) -> str:
-    """For comparing: accents and case dropped, curly quotes straightened, white space collapsed."""
+    """For comparing: accents and case dropped, curly quotes straightened, white space collapsed, and
+    backslash escapes undone, so a quote of E:\\OLD\\x matches a tool's JSON output of E:\\\\OLD\\\\x."""
     value = unicodedata.normalize("NFKD", str(text or ""))
     value = "".join(ch for ch in value if not unicodedata.combining(ch)).lower()
     value = value.translate(str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-"}))
+    value = re.sub(r"\\+([\\\"'/])", r"\1", value)  # \\ \" \' \/ (however often escaped) -> the character
     return " ".join(value.split())
 
 

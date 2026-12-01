@@ -134,6 +134,15 @@ def test_a_squad_member_that_keeps_skipping_its_tool_gets_one_fresh_turn(library
     assert seen[1][2] == ["read_file"], "only the agent's listed tools count"
 
 
+def test_asking_a_micro_agent_does_not_count_as_calling_a_required_tool(library, monkeypatch):
+    save_squad(tools={"researcher": ["read_file", "ask_micro_agent"]})
+    require_on(library)
+    squad_scratchpad.begin("tr_ask_only", "research", "q")
+    seen = scripted_turns(monkeypatch, [("from the tool", False)])
+    subagent_runner.run_agent_turn("researcher", "Find sources.", trace_id="tr_ask_only")
+    assert seen[0][2] == ["read_file"], "asking a micro agent to check a draft is not doing the work"
+
+
 def test_a_squad_member_that_misses_twice_more_is_failed_and_its_reply_discarded(library, monkeypatch):
     save_squad()
     require_on(library)
