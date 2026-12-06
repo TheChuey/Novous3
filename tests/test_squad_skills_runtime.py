@@ -17,12 +17,14 @@ import yaml
 from fastapi.testclient import TestClient
 
 import server
+from conftest import ignore_skill_runtime
 from core_engine.logic_core_engine import agent_library
 from orchestration import logic_orchestration
 from orchestration.logic_orchestration import (
     RUN_STOPPED_NO_FOLDERS, SkillsHost, record_live_tool_result, run_skill, skills_host, subagent_runner,
     telemetry_bus,
 )
+from scratchpadMemory.logic_scratchpadMemory import squad_scratchpad
 from squad_skills import interface as sk
 from squads.logic_squads import squad_architect
 from squads.schemas_squad_folders import PipelineDraft, SquadFolderSave
@@ -47,10 +49,11 @@ def skills_root(tmp_path, monkeypatch):
     """A copy of library/skills-for-agents (plus one Markdown-agent skill in agents/), and a fresh file of
     remembered paths."""
     root = tmp_path / "skills"
-    shutil.copytree(REPO_SKILLS, root, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(REPO_SKILLS, root, ignore=ignore_skill_runtime)
     shutil.copytree(root / "squad" / "documents" / "markdown-report", root / "agents" / "documents" / "chat-report")
     monkeypatch.setattr(SkillsHost, "root", root)
     monkeypatch.setattr(SkillsHost, "paths_file", tmp_path / "data" / "skill_paths.json")
+    monkeypatch.setattr(squad_scratchpad, "PATH", tmp_path / "data" / "squad_scratchpad.json")
     return root
 
 
@@ -157,8 +160,8 @@ def test_every_built_in_skill_passes_its_own_cases_in_codebuilder(skill_id, skil
     assert not problems and cases
     failed = [(case["name"], case["line"], case["problems"]) for case in cases if not case["ok"]]
     assert not failed, failed
-    left = [p.name for name in ("input", "output") for p in Path(skills_host.skill(skill_id).folder, name).rglob("*")]
-    assert sorted(left) == [".gitkeep", ".gitkeep"], "test cases leave no data in the working folders"
+    assert all(not Path(skills_host.skill(skill_id).folder, name).exists() for name in ("input", "output")), \
+        "test cases do not use the skill's working folders"
 
 
 def test_the_template_passes_its_cases_once_copied(tmp_path):

@@ -1,0 +1,13 @@
+.np-masthead {
+  margin: 0 0 var(--np-space-section);
+  padding: var(--np-space-7) 0 var(--np-space-6);
+  border-bottom: 4px double var(--np-text);
+  text-align: center;
+}
+.np-masthead h1 {
+  margin-bottom: var(--np-space-4);
+  font-size: clamp(var(--np-step-4), 8vw, calc(var(--np-step-5) * 1.35)); line-height: 1; letter-spacing: -0.02em;
+}
+.np-masthead .np-dek { max-width: 40rem; margin-inline: auto; font-style: italic; }
+.np-masthead-media { max-width: 56rem; margin: var(--np-space-6) auto 0; }
+.np-masthead-media img { width: 100%; border-radius: var(--np-radius); }

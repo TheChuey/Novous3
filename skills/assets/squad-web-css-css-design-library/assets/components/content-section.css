@@ -1,0 +1,2 @@
+.np-content-section { max-width: 54rem; }
+.np-content-section .np-subsection { padding-left: var(--np-space-4); border-left: 3px solid var(--np-border); }

@@ -1,0 +1,17 @@
+<article class="np-section np-featured-story" id="{{anchor}}"{{#heading}} aria-labelledby="{{anchor}}-title"{{/heading}}>
+{{#lead_image}}
+<figure class="np-feature-media"><img src="{{src}}" alt="{{alt}}"></figure>
+{{/lead_image}}
+<div class="np-feature-body">
+<p class="np-kicker">Featured</p>
+{{#heading}}
+<h2 class="np-feature-title" id="{{anchor}}-title">{{heading}}</h2>
+{{/heading}}
+{{#standfirst}}
+<p class="np-dek">{{standfirst}}</p>
+{{/standfirst}}
+{{> paragraphs}}
+{{> items}}
+{{> extras}}
+</div>
+</article>

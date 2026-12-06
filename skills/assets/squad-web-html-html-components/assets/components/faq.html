@@ -1,0 +1,26 @@
+{{> open}}
+{{> paragraphs}}
+<div class="np-accordion" data-np-accordion>
+{{#items}}
+<div class="np-accordion-item">
+<h3 class="np-accordion-heading"><button class="np-accordion-button" type="button" id="{{button_id}}" aria-expanded="true" aria-controls="{{panel_id}}">{{title}}<span class="np-accordion-icon" aria-hidden="true"></span></button></h3>
+<div class="np-accordion-panel" id="{{panel_id}}" role="region" aria-labelledby="{{button_id}}">
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#has_list}}
+<ul class="np-list">
+{{#list}}
+<li>{{.}}</li>
+{{/list}}
+</ul>
+{{/has_list}}
+{{#image}}
+{{> picture}}
+{{/image}}
+</div>
+</div>
+{{/items}}
+</div>
+{{> extras}}
+</section>

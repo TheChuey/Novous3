@@ -1,0 +1,15 @@
+.np-cta-band {
+  position: relative; overflow: hidden;
+  padding: clamp(2.5rem, 7vw, 4.5rem) clamp(1.25rem, 5vw, 3.5rem);
+  border-radius: calc(var(--np-radius) * 1.5);
+  background:
+    radial-gradient(60% 120% at 100% 0%, color-mix(in srgb, var(--np-primary-contrast) 10%, transparent), transparent 70%),
+    var(--np-primary);
+  color: var(--np-primary-contrast);
+  text-align: center;
+}
+.np-cta-inner { position: relative; max-width: 42rem; margin-inline: auto; }
+.np-cta-band .np-section-title { margin-bottom: var(--np-space-3); color: inherit; font-size: var(--np-step-4); }
+.np-cta-band p { margin-inline: auto; }
+.np-cta-band a:not(.np-button) { color: inherit; }
+.np-cta-band .np-actions { justify-content: center; }

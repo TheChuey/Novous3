@@ -1,0 +1,11 @@
+{
+  "about": "Where the page's files go, and the names of the design tokens every stylesheet uses.",
+  "css": ["css/base.css", "css/layout.css", "css/components.css"],
+  "js": ["js/main.js", "js/behaviours.js"],
+  "tokens": ["bg", "surface", "surface-2", "text", "muted", "border", "primary", "primary-contrast", "accent",
+             "accent-contrast", "success", "danger", "shadow"],
+  "breakpoints": ["md", "lg"],
+  "safe_fonts": ["arial", "helvetica", "helvetica neue", "verdana", "tahoma", "trebuchet ms", "segoe ui", "georgia",
+                 "times new roman", "times", "palatino", "palatino linotype", "book antiqua", "garamond",
+                 "gill sans", "calibri", "candara", "cambria", "system-ui", "roboto", "consolas", "courier new"]
+}

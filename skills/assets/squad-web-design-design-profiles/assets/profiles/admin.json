@@ -1,0 +1,25 @@
+{
+  "type": "admin",
+  "name": "Admin panel",
+  "description": "A working tool: a sidebar, filterable and sortable tables, forms and tabbed settings.",
+  "layout": "sidebar",
+  "palette": "teal-graphite",
+  "fonts": {"body": "system", "heading": "system", "mono": "mono"},
+  "type_scale": "compact",
+  "shape": {"radius": "8px"},
+  "title_component": "page-title",
+  "title_region": "main",
+  "chrome": ["site-header", "sidebar-nav", "site-footer"],
+  "rules": [
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "table"}, "component": "data-table", "options": {"filter": true}},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "form"}, "component": "form-panel"},
+    {"when": {"kind": "gallery"}, "component": "gallery"},
+    {"when": {"kind": "section", "items_min": 2}, "component": "tabs"},
+    {"when": {"kind": "section", "list_min": 3, "items_max": 0}, "component": "activity-list"}
+  ],
+  "fallback": "content-section",
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

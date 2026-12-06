@@ -1,0 +1,28 @@
+{
+  "type": "dashboard",
+  "name": "Dashboard",
+  "description": "Numbers at a glance: a sidebar of links, stat cards, bars and sortable tables.",
+  "layout": "sidebar",
+  "palette": "indigo-slate",
+  "fonts": {"body": "system", "heading": "system", "mono": "mono"},
+  "type_scale": "compact",
+  "shape": {"radius": "14px"},
+  "title_component": "page-title",
+  "title_region": "main",
+  "chrome": ["site-header", "sidebar-nav", "site-footer"],
+  "rules": [
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "table", "numeric": true}, "component": "data-table",
+     "also": [{"component": "stat-cards", "position": "before", "once": true, "unless_kind": "stats"},
+              {"component": "bar-list", "position": "after", "once": true}]},
+    {"when": {"kind": "table"}, "component": "data-table"},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "form"}, "component": "form-panel"},
+    {"when": {"kind": "gallery"}, "component": "gallery"},
+    {"when": {"kind": "section", "list_min": 3, "items_max": 0}, "component": "activity-list"},
+    {"when": {"kind": "section", "items_min": 3}, "component": "feature-grid"}
+  ],
+  "fallback": "content-section",
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

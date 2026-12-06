@@ -1,0 +1,8 @@
+{
+  "heading": "More from this issue",
+  "articles": [
+    {"title": "A Market That Opens at Midnight", "summary": "Inside the wholesale flower market where the city's bouquets begin.", "author": "Ines Duarte", "date": "5 December", "category": "Cities", "image": "images/market.svg"},
+    {"title": "The Bicycle Mechanics Who Fix Anything", "summary": "Three workshops, one rule: nothing leaves until it rides like new.", "author": "Sam Okafor", "date": "5 December", "category": "People", "image": "images/bicycle.svg"},
+    {"title": "Walking the Coast Path in Winter", "summary": "Empty beaches, cold light and the best hot chocolate on the cliffs.", "author": "Ruth Ellison", "date": "5 December", "category": "Travel", "image": "images/coast.svg"}
+  ]
+}

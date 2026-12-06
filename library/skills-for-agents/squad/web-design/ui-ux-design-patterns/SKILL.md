@@ -19,7 +19,8 @@ to the project's `content/` folder.
     - Markdown (headings, paragraphs, lists, links, pictures, quotes, pipe tables);
     - plain text (short lines become headings);
     - CSV and JSON: tables, products (a name and a price), articles (a title and a text), stats, forms,
-      testimonials and questions;
+      testimonials and questions. A JSON `content` string is read as plain text; when it matches a plain-text
+      file, the text is included only once and the match is reported;
     - pictures: those the content refers to, then those named like a product, then the hero image, then a
       gallery.
   - A section of priced items becomes products, and a list of "Label: number" lines becomes stats.

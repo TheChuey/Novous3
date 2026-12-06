@@ -277,6 +277,9 @@ with the `run_skill` tool. It never writes, copies or sees their code.
   4. What it wrote is copied back to the run's output folder.
 
   The status is PASS only for a first line `RESULT: PASS`, an exit code of 0 and no timeout.
+- If an existing skill working directory is inaccessible, the call uses a temporary isolated workspace
+  and reports a warning instead of clearing that directory. An inaccessible source or project folder
+  still reports an error; Novous does not change its permissions.
 - **`works_in: output-folder` skills** run in the run's folder itself instead. Work such as a `.venv`
   cannot be copied. The folder must be a full path outside Novous.
 - **The folders of a run:**
@@ -288,7 +291,7 @@ with the `run_skill` tool. It never writes, copies or sees their code.
   - **Scripted runs** pass `parameters.output_folder` and `parameters.assets_folder`.
   - **The last paths** are kept per squad in `orchestration/data/skill_paths.json`, which is private.
 - **Testing a skill:** each skill's `tests/cases.json` runs from Inventory → Skills for agents →
-  **Test**, and in pytest.
+  **Test**, and in pytest. Cases use isolated staging and leave previous skill working-folder data untouched.
 - **Built-in skills:**
   - `python-project` checks;
   - `project-assets`;
@@ -320,12 +323,47 @@ uses a Lead-driven pipeline to choose a project and page style, design the page,
 CSS and JavaScript. Attached micro agents build components and check the design and resulting page.
 It can use supplied content or starter content for several page types. Its members have explicit
 skill and micro-agent tools; the project, style and design members can also ask questions through
-`ask_user_window`.
+`ask_user_window`. JSON files with a `content` string are read as plain text; matching plain-text files
+are not repeated on the page.
+
+The dashboard runs, permission findings and verification limits are documented in
+[WEBPAGE_DEVELOPER_SQUAD_LEARNINGS.md](WEBPAGE_DEVELOPER_SQUAD_LEARNINGS.md).
 
 What changed and what was learned from 2026-12-01 to 2026-12-05 is in
 [CHANGES_2026-12-01_to_2026-12-05.md](CHANGES_2026-12-01_to_2026-12-05.md). Everything learned building
 the squad, and a recipe for the next skills squad, is in
 [SKILL_SOFTWARE_SQUAD_LEARNINGS.md](SKILL_SOFTWARE_SQUAD_LEARNINGS.md).
+
+## Flat skills (opt-in)
+
+[../skills/TOC_skills.md](../skills/TOC_skills.md) indexes copies of the 19 existing skills. Their
+documents are flat `skills/skills-*.md` files; scripts and data live under `skills/scripts_skills/`,
+and skill-owned assets under `skills/assets/`. The legacy IDs and role restrictions remain in force.
+The existing library, routes, pickers, squads and `run_skill` continue to use the original files.
+
+The legacy library remains the compatibility source of truth. After editing its tracked or non-ignored
+skill files, run `python scripts/migrate_flat_skills.py` to refresh the flat copies and index. This
+overwrites their generated documents, scripts and assets; it does not migrate private `input/` or
+`output/` run data. New flat calls use the copied scripts and assets, and refuse mismatched legacy
+command signatures, timeout limits or execution modes.
+
+Select the following tools explicitly in an agent or micro agent definition to opt in:
+
+- `read_skill_toc(scope, keyword)`, `read_skill_doc(skill_id)` and `list_skill_assets(skill_id)` read
+  the indexed catalog. Filters and the asset skill ID are optional.
+- `run_skill_script(script, command, args, timeout_seconds)` runs an assigned legacy skill's approved
+  flat script, with its existing role, argument, folder, timeout and RESULT checks. A timeout can only
+  shorten the skill's configured limit. Micro agents are also limited to their assigned commands.
+  A micro worker or tester can opt into the flat copy by listing `run_skill_script` in its tools.
+- `write_python_file(relative_path, code, overwrite)` writes only under the run's chosen external
+  project folder. It strips a surrounding Markdown fence, normalizes newlines, checks Python syntax in
+  the host and a supervised subprocess, and refuses traversal, links, protected folders and existing
+  files unless overwrite is explicitly enabled. It **does not execute** the supplied code.
+
+These are not a security sandbox: executing an approved skill still runs a subprocess with the app
+user's permissions. Tool results join the existing run evidence; fabricated RESULT lines are rejected.
+The flat catalog currently mirrors assigned legacy skills rather than introducing a separate way to
+assign new skills.
 
 ## Memory and context
 

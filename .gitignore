@@ -45,3 +45,7 @@ library/skills-for-agents/_template/input/*
 library/skills-for-agents/_template/output/*
 !library/skills-for-agents/**/input/.gitkeep
 !library/skills-for-agents/**/output/.gitkeep
+
+# Flat skill runtime folders contain private run data.
+skills/scripts_skills/*/input/
+skills/scripts_skills/*/output/

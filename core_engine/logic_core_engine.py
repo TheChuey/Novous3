@@ -2091,6 +2091,11 @@ class SessionNotFoundError(LookupError):
     pass
 
 
+OPT_IN_FLAT_SKILL_TOOLS = frozenset({
+    "read_skill_toc", "read_skill_doc", "list_skill_assets", "run_skill_script", "write_python_file",
+})
+
+
 def apply_model_limits(agent: Agent, profile: AgentProfile, model: str, pinned: tuple = ()) -> None:
     """Set an agent's model, context size and tool cap from its model profile.
 
@@ -2102,6 +2107,8 @@ def apply_model_limits(agent: Agent, profile: AgentProfile, model: str, pinned: 
     limits = model_profiles.effective(model)
     pinned = (*pinned, *(profile.extras.get("pinned_tools") or ()))
     available = tool_catalog.get_tools(profile.tools) if profile.mode == "agent" else []
+    if not profile.tools:
+        available = [tool for tool in available if tool.__name__ not in OPT_IN_FLAT_SKILL_TOOLS]
     total = len(available)
     registered = {getattr(f, "name", None) or f.__name__ for f in available}
     missing = [tool for tool in profile.tools if tool not in registered] if profile.mode == "agent" else []

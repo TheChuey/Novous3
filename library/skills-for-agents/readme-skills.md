@@ -318,8 +318,8 @@ Functions whose names start with `_` are helpers, never commands.
 
 ### Test cases
 
-`tests/cases.json` is a list of cases. Each case runs like a real call, in its own throwaway run folders,
-through the skill's `input/` and `output/`. When the cases finish, those working folders are emptied.
+`tests/cases.json` is a list of cases. Each case runs like a real call, with its own throwaway run and
+staging folders. The skill's existing `input/` and `output/` folders are left untouched.
 
 ```json
 [

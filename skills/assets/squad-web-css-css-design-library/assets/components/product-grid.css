@@ -1,0 +1,16 @@
+.np-product-grid .np-intro { max-width: 46rem; }
+.np-products { display: grid; gap: var(--np-space-3); grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr)); margin: 0; padding: 0; list-style: none; }
+@media (min-width: {{md}}) {
+  .np-products { gap: var(--np-space-5); grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); }
+}
+.np-product { display: flex; }
+.np-product-card { width: 100%; }
+.np-product-card .np-card-media { aspect-ratio: 1; }
+.np-product-card .np-card-body p:not(.np-kicker):not(.np-price) { color: var(--np-muted); font-size: var(--np-step--1); }
+@media (max-width: calc({{md}} - 1px)) {
+  .np-product-card .np-card-body { padding: var(--np-space-3); }
+}
+.np-placeholder { display: grid; place-items: center; font-size: var(--np-step-4); font-weight: 800; color: var(--np-muted); }
+.np-product-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--np-space-3); margin-top: auto; padding-top: var(--np-space-3); }
+.np-add { padding: 0.55em 0.95em; font-size: var(--np-step--1); }
+.np-add[data-added] { background: var(--np-text); color: var(--np-bg); }

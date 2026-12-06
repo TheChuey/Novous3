@@ -1,0 +1,8 @@
+<nav class="np-category-bar" aria-label="Product categories" data-np-category-bar="{{anchor}}" hidden>
+<ul>
+<li><button class="np-chip" type="button" aria-pressed="true" data-np-category="">All</button></li>
+{{#categories}}
+<li><button class="np-chip" type="button" aria-pressed="false" data-np-category="{{.}}">{{.}}</button></li>
+{{/categories}}
+</ul>
+</nav>

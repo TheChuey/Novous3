@@ -799,7 +799,7 @@ def read_csv(builder: ContentBuilder, text: str, name: str) -> None:
     builder.table(heading, rows[0], rows[1:])
 
 
-def read_json(builder: ContentBuilder, text: str, name: str) -> None:
+def read_json(builder: ContentBuilder, text: str, name: str, include_content: bool = True) -> None:
     data = json.loads(text)
     heading = pretty(name)
     if isinstance(data, list):
@@ -817,6 +817,8 @@ def read_json(builder: ContentBuilder, text: str, name: str) -> None:
         if isinstance(lowered.get(key), str):
             builder.paragraph(lowered[key])
             break
+    if include_content and isinstance(lowered.get("content"), str):
+        read_text(builder, lowered["content"])
     if isinstance(lowered.get("nav") or lowered.get("menu"), list) and not builder.nav:
         entries = lowered.get("nav") or lowered.get("menu")
         builder.nav = [{"text": tidy(entry.get("text") or entry.get("label") or ""),

@@ -18,6 +18,7 @@ import pytest
 
 import squad_skills
 from squad_skills import interface as sk
+from squad_skills import runner
 
 REPO = Path(__file__).resolve().parents[1]
 LIBRARY = REPO / "library" / "skills-for-agents"
@@ -264,6 +265,107 @@ def test_a_call_works_in_the_skills_input_and_output_folders_and_copies_its_work
     assert sorted(json.loads(result.for_agent())["saved"]) == ["new/made.txt", "old.txt"], "the agent sees what was saved"
 
 
+def test_inaccessible_working_directory_uses_isolated_staging(echo, run_folders, tmp_path, monkeypatch):
+    skill_dir = Path(echo.folder)
+    locked = skill_dir / "output" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "previous.txt").write_text("previous", encoding="utf-8")
+    (skill_dir / "input").mkdir()
+    (skill_dir / "input" / "previous.txt").write_text("previous", encoding="utf-8")
+    temp = tmp_path / "temporary"
+    temp.mkdir()
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(temp))
+    scandir = runner.os.scandir
+
+    def deny_locked(path):
+        if Path(path) == locked:
+            raise PermissionError(13, "Access denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(runner.os, "scandir", deny_locked)
+    call, _ = sk.check_call([echo], TOOL, "build")
+    result = sk.run_staged(call, run_folders, execute_here)
+    assert result.status == "PASS", (result.problem, result.errors)
+    assert sorted(result.saved) == ["new/made.txt", "old.txt"]
+    assert (locked / "previous.txt").read_text(encoding="utf-8") == "previous"
+    assert (skill_dir / "input" / "previous.txt").read_text(encoding="utf-8") == "previous"
+    assert "isolated temporary staging" in json.loads(result.for_agent())["warnings"][0]
+    assert list(temp.iterdir()) == []
+
+
+def test_isolated_staging_cannot_be_inside_an_assets_folder(echo, run_folders, monkeypatch):
+    temp = Path(run_folders.assets) / "temporary"
+    temp.mkdir()
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(temp))
+
+    def deny_workspace(skill):
+        raise PermissionError(13, "Access denied", str(Path(skill.folder) / "output"))
+
+    monkeypatch.setattr(runner, "_check_working_folders", deny_workspace)
+    call, _ = sk.check_call([echo], TOOL, "build")
+    ran = []
+    result = sk.run_staged(call, run_folders, lambda code, timeout: ran.append(code))
+    assert result.status == "ERROR" and "inside a run folder" in result.problem
+    assert not ran and list(temp.iterdir()) == []
+
+
+def test_temporary_workspace_failure_is_reported(echo, run_folders, monkeypatch):
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "Access denied")
+
+    monkeypatch.setattr(runner, "_check_working_folders", deny)
+    monkeypatch.setattr(runner.tempfile, "TemporaryDirectory", deny)
+    call, _ = sk.check_call([echo], TOOL, "build")
+    ran = []
+    result = sk.run_staged(call, run_folders, lambda code, timeout: ran.append(code))
+    assert result.status == "ERROR" and "isolated skill workspace" in result.problem
+    assert "Access denied" in result.problem and not ran
+
+
+def test_inaccessible_source_directory_is_reported_instead_of_skipped(echo, run_folders, monkeypatch):
+    locked = Path(run_folders.assets) / "locked"
+    locked.mkdir()
+    scandir = runner.os.scandir
+
+    def deny_locked(path):
+        if Path(path) == locked:
+            raise PermissionError(13, "Access denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(runner.os, "scandir", deny_locked)
+    call, _ = sk.check_call([echo], TOOL, "build")
+    ran = []
+    result = sk.run_staged(call, run_folders, lambda code, timeout: ran.append(code))
+    assert result.status == "ERROR" and "Access denied" in result.problem
+    assert "did not run" in result.problem and not ran
+
+
+def test_inaccessible_source_root_is_reported(echo, run_folders, monkeypatch):
+    source = Path(run_folders.assets)
+    original_stat = Path.stat
+
+    def deny_source(path, *args, **kwargs):
+        if path == source:
+            raise PermissionError(13, "Access denied", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_source)
+    call, _ = sk.check_call([echo], TOOL, "build")
+    ran = []
+    result = sk.run_staged(call, run_folders, lambda code, timeout: ran.append(code))
+    assert result.status == "ERROR" and "Access denied" in result.problem
+    assert "did not run" in result.problem and not ran
+
+
+def test_missing_source_directory_is_not_treated_as_empty(echo, run_folders, tmp_path):
+    call, _ = sk.check_call([echo], TOOL, "build")
+    ran = []
+    result = sk.run_staged(call, sk.Folders(run_folders.output, str(tmp_path / "missing")),
+                           lambda code, timeout: ran.append(code))
+    assert result.status == "ERROR" and "no longer exists" in result.problem
+    assert "did not run" in result.problem and not ran
+
+
 def test_a_run_without_assets_gives_the_command_no_input_folder(echo, run_folders):
     """So a command can tell "no assets were given" from an empty assets folder."""
     call, _ = sk.check_call([echo], TOOL, "where")
@@ -283,16 +385,20 @@ def test_a_run_folder_that_holds_the_skill_itself_is_refused(echo, tmp_path):
     assert ran == [], "the command never ran"
 
 
-def test_test_cases_leave_the_working_folders_empty(tmp_path):
+def test_test_cases_preserve_existing_working_folders(tmp_path):
     folder = make_skill(tmp_path, "cat", "echo", ECHO)
     (folder / "tests").mkdir()
     (folder / "tests" / "cases.json").write_text(json.dumps([
         {"name": "builds", "command": "build", "expect": {"status": "PASS", "files": ["new/made.txt"]}}]), encoding="utf-8")
+    for name in ("input", "output"):
+        (folder / name).mkdir()
+        (folder / name / "previous.txt").write_text("previous", encoding="utf-8")
     skill = sk.load_skill(folder, "cat", "subagents")
     cases, problems = sk.run_cases(skill, execute_here)
     assert [case["ok"] for case in cases] == [True] and not problems, cases
-    left = [p.name for name in ("input", "output") for p in (folder / name).rglob("*")]
-    assert left == [".gitkeep", ".gitkeep"]
+    for name in ("input", "output"):
+        assert sorted(p.name for p in (folder / name).iterdir()) == ["previous.txt"]
+        assert (folder / name / "previous.txt").read_text(encoding="utf-8") == "previous"
 
 
 IN_PLACE = '''import json, os

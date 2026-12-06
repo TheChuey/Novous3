@@ -1,0 +1,7 @@
+.np-feature-grid .np-cards { counter-reset: np-feature; }
+.np-feature-grid .np-card { counter-increment: np-feature; }
+.np-feature-grid .np-card-body::before {
+  content: counter(np-feature, decimal-leading-zero);
+  font-size: var(--np-step--1); font-weight: 800; letter-spacing: 0.12em; color: var(--np-primary);
+}
+.np-feature-grid .np-card-body p { color: var(--np-muted); }

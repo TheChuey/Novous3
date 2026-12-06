@@ -131,10 +131,48 @@ def test_the_skills_load_without_problems():
 @pytest.fixture
 def skills(tmp_path) -> list[sk.Skill]:
     root = tmp_path / "skills"
-    shutil.copytree(REPO_SKILLS, root, ignore=shutil.ignore_patterns("__pycache__"))
+    from conftest import ignore_skill_runtime
+    shutil.copytree(REPO_SKILLS, root, ignore=ignore_skill_runtime)
     found, missing, problems = sk.find(root, SKILL_IDS)
     assert not missing and not problems
     return found
+
+
+@pytest.mark.parametrize("plain_text", ["none", "matching", "different"])
+def test_json_content_text_is_read_without_repeating_a_matching_text_file(skills, tmp_path, plain_text):
+    source, project = tmp_path / "source", tmp_path / "project"
+    source.mkdir()
+    text = ("Lesson notes\n\nA complete introductory passage.\n\nA second complete passage."
+            "\n\n<script>alert(1)</script>")
+    (source / "1.json").write_text(json.dumps({"metadata": {}, "content": text}), encoding="utf-8")
+    if plain_text != "none":
+        extra = text if plain_text == "matching" else "Other notes\n\nA separate passage."
+        (source / "2.txt").write_text(extra, encoding="utf-8")
+    selected = [STEPS[index] for index in (0, 1, 2, 4, 5, 7, 8)]
+    analysis_line = ""
+    for script, command, values in selected:
+        args = {key: ("dashboard" if value is None else value) for key, value in values.items()}
+        call, problems = sk.check_call(skills, script, command, args)
+        assert call and not problems, problems
+        result = sk.run_staged(call, sk.Folders(str(project), str(source)), SkillsHost.execute)
+        assert result.status == sk.PASS, (command, result.line, result.problem)
+        if command == "analyze_content":
+            analysis_line = result.line
+    content = _json(project / "design" / "content.json")
+    assert content["title"] == "Lesson notes"
+    assert json.dumps(content).count("A complete introductory passage.") == 1
+    assert json.dumps(content).count("A second complete passage.") == 1
+    assert (project / "content" / "1.json").is_file()
+    page = (project / "site" / "index.html").read_text(encoding="utf-8").partition("<body")[2]
+    assert page.count("A complete introductory passage.") == 1
+    assert page.count("A second complete passage.") == 1
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert(1)</script>" not in page
+    if plain_text != "none":
+        assert (project / "content" / "2.txt").is_file()
+    if plain_text == "matching":
+        assert "matched plain text and was not repeated" in analysis_line
+    elif plain_text == "different":
+        assert "A separate passage." in page and "was not repeated" not in analysis_line
 
 
 CHAINS = [(page_type, "") for page_type in TYPES] + [

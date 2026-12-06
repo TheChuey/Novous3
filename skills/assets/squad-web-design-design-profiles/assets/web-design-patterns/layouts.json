@@ -1,0 +1,13 @@
+{
+  "about": "Page layouts and the regions each one has. Components are placed in regions; aside holds drawers.",
+  "stacked": {"description": "a header, full-width sections one under another, and a footer",
+              "regions": ["header", "main", "footer", "aside"]},
+  "sidebar": {"description": "a header across the top, a sidebar of links beside the main area, and a footer",
+              "regions": ["header", "sidebar", "main", "footer", "aside"]},
+  "magazine": {"description": "a masthead, a featured story over a grid of articles, and a footer",
+               "regions": ["header", "main", "footer", "aside"]},
+  "book": {"description": "a book of pages shown one at a time, with extras after the story",
+           "regions": ["header", "pages", "main", "footer", "aside"]},
+  "shop": {"description": "a header with a cart button, a category bar over a product grid, and a cart drawer",
+           "regions": ["header", "main", "footer", "aside"]}
+}

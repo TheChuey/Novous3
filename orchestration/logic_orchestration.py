@@ -1770,6 +1770,9 @@ class MicroAgentsHost:
         """A host bound to one sub-agent's turn: its micro tools see that turn and the whole run."""
         return _RunMicroHost(self, trace_id, agent, list(turn))
 
+    def for_micro(self, definition: micro_agents.MicroAgentDef) -> "_FlatMicroHost":
+        return _FlatMicroHost(self, definition, "", [])
+
     @staticmethod
     def known_tools() -> list[str]:
         return [tool["name"] for tool in tool_catalog.list_tools()]
@@ -1939,6 +1942,9 @@ class _RunMicroHost:
             return micro_agents.call_micro_tool(name, args, self.base.context(self.turn, tool_results(self.trace_id)))
         return self.base.call_tool(name, args)
 
+    def for_micro(self, definition: micro_agents.MicroAgentDef) -> "_FlatMicroHost":
+        return _FlatMicroHost(self, definition, self.trace_id, self.turn)
+
     def skill_prompt(self, skills: list[str], commands: list[str]) -> str:
         return self.base.skill_prompt(skills, commands)
 
@@ -1953,6 +1959,57 @@ class _RunMicroHost:
             args_text = str(args)
         self.turn.append(novous_steps.ToolResult("run_skill", content, args_text, f"micro:{micro_id}"))
         return content
+
+
+class _FlatMicroHost:
+    """Bind opt-in flat tools to the actual micro agent, including its command permissions."""
+
+    def __init__(self, base: Any, definition: micro_agents.MicroAgentDef, trace_id: str, turn: list):
+        self.base, self.definition, self.trace_id, self.turn = base, definition, trace_id, turn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.base, name)
+
+    def _record(self, name: str, args: dict[str, Any], content: str) -> str:
+        agent = f"micro:{self.definition.id}"
+        record_live_tool_result(self.trace_id, agent, name, args, content)
+        if self.trace_id:
+            self.turn.append(novous_steps.ToolResult(name, content, json.dumps(args, ensure_ascii=False), agent))
+        return content
+
+    def call_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name in ("read_skill_toc", "read_skill_doc", "list_skill_assets", "run_skill_script", "write_python_file"):
+            if name not in self.definition.tools:
+                return self._record(name, args, json.dumps({"status": "ERROR", "problem": "Tool is not assigned."}))
+        if name == "run_skill_script":
+            skills, problems = skills_host.micro_skills(self.definition.skills)
+            if problems:
+                content = json.dumps({"status": "ERROR", "problem": " ".join(problems)})
+            else:
+                content = skills_host.run_flat(str(args.get("script") or ""), str(args.get("command") or ""),
+                                               args.get("args", ""), args.get("timeout_seconds", 0), self.trace_id,
+                                               f"micro:{self.definition.id}", skills, self.definition.commands)
+            return self._record(name, args, content)
+        if name == "write_python_file":
+            content = skills_host.write_flat_python(str(args.get("relative_path") or ""), args.get("code", ""),
+                                                    args.get("overwrite", False), self.trace_id,
+                                                    f"micro:{self.definition.id}")
+            return self._record(name, args, content)
+        if name in ("read_skill_toc", "read_skill_doc", "list_skill_assets"):
+            return self._record(name, args, self.base.call_tool(name, args))
+        return self.base.call_tool(name, args)
+
+    def run_skill(self, micro_id: str, skills: list[str], commands: list[str], script: str, command: str,
+                  args: Any) -> str:
+        if "run_skill_script" not in self.definition.tools:
+            return self.base.run_skill(micro_id, skills, commands, script, command, args)
+        known, problems = skills_host.micro_skills(skills)
+        normal = squad_skills.normalise_script(script)
+        selected = next((skill for skill in known if normal.startswith(f"{skill.id}/")), None)
+        if problems or selected is None:
+            return json.dumps({"status": "ERROR", "problem": " ".join(problems) or "Skill is not assigned."})
+        flat_script = f"skills/scripts_skills/{selected.id.replace('/', '-')}/{normal[len(selected.id) + 1:]}"
+        return self.call_tool("run_skill_script", {"script": flat_script, "command": command, "args": args})
 
 
 micro_host = MicroAgentsHost()
@@ -2022,6 +2079,7 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
 # --- Squad skills (squad_skills component): fixed scripts an agent runs with run_skill ----------------
 
 SQUAD_SKILLS_ROOT = COMPONENT_ROOT.parent / "library" / "skills-for-agents"
+FLAT_SKILLS_ROOT = COMPONENT_ROOT.parent / "skills"
 # The output folder and assets path each squad (or chat agent) used last, offered again next run (private data).
 SKILL_PATHS_FILE = COMPONENT_ROOT / "data" / "skill_paths.json"
 PICK_FOLDER_TIMEOUT_S = 300
@@ -2041,6 +2099,7 @@ class SkillsHost:
     command in its own process."""
 
     root = SQUAD_SKILLS_ROOT
+    flat_root = FLAT_SKILLS_ROOT
     paths_file = SKILL_PATHS_FILE
 
     def __init__(self) -> None:
@@ -2369,6 +2428,79 @@ class SkillsHost:
                 return refused.for_agent()
         return self.run(call, folders).for_agent()
 
+    def run_flat(self, script: str, command: str, args: Any, timeout_seconds: int, trace_id: str, agent: str,
+                 skills: list[squad_skills.Skill], allowed_commands: list[str] | None = None,
+                 requires_assets: bool = False) -> str:
+        """Run an assigned skill's approved flat copy through the existing skill runner."""
+        refused = squad_skills.SkillResult(squad_skills.ERROR, script=str(script), command=str(command))
+        try:
+            path = str(script).replace("\\", "/").removeprefix("./")
+            entry = next((item for item in squad_skills.flat_entries(self.flat_root)
+                          if path in item["allowed_scripts"]), None)
+            if entry is None:
+                raise ValueError(f"{path!r} is not an approved flat skill script.")
+            legacy = next((item for item in skills if item.id == entry["id"]), None)
+            if legacy is None or legacy.problems:
+                raise ValueError(f"Skill {entry['id']} is not assigned to this agent or has problems.")
+            name = str(command).strip().removesuffix("()")
+            if allowed_commands is not None:
+                permitted = [squad_skills.find_command(skills, item) for item in allowed_commands]
+                if not any(found and found[0].id == legacy.id and found[1].name == name for found in permitted):
+                    raise ValueError(f"{name!r} is not one of this micro agent's assigned commands.")
+            flat = squad_skills.flat_build_skill(self.flat_root, entry, legacy)
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 0:
+                raise ValueError("timeout_seconds must be zero or a positive integer.")
+            if timeout_seconds:
+                if timeout_seconds > legacy.timeout_s:
+                    raise ValueError(f"Timeout cannot exceed the skill's {legacy.timeout_s} second limit.")
+                flat.timeout_s = timeout_seconds
+            relative = path.removeprefix(f"skills/scripts_skills/{legacy.id.replace('/', '-')}/")
+            call, problems = squad_skills.check_call([flat], flat.script_path(relative), name, args)
+            if call is None:
+                raise ValueError(" ".join(problems))
+            folders, message = self._folders_for_call(trace_id, agent)
+            if folders is None:
+                raise ValueError(f"{message} The command did not run.")
+            if requires_assets:
+                with self._lock:
+                    asked = (trace_id or f"agent:{agent}") in self._assets_asked
+                if not asked:
+                    raise ValueError("Call choose_assets_folder before running this skill.")
+            problem = self.unsafe_folder(folders.output)
+            if problem:
+                raise ValueError(problem)
+            result = self.run(call, folders)
+            result.script = path
+            if result.status == squad_skills.PASS and result.exit_code != 0:
+                result.status = squad_skills.ERROR
+                result.problem = "The command did not report a successful exit code."
+            first = next((line.strip() for line in result.output.splitlines() if line.strip()), "")
+            if result.status == squad_skills.ERROR and re.match(r"^RESULT:\s*ERROR\b", first):
+                result.line = first
+                if "no RESULT line" in result.problem:
+                    result.problem = "The command reported RESULT: ERROR."
+            return result.for_agent()
+        except (OSError, ValueError) as exc:
+            refused.problem = str(exc)
+            return refused.for_agent()
+
+    def write_flat_python(self, relative_path: str, code: str, overwrite: bool, trace_id: str, agent: str) -> str:
+        try:
+            if not agent:
+                raise ValueError("A calling agent is required.")
+            if not isinstance(overwrite, bool):
+                raise ValueError("overwrite must be true or false.")
+            folders, message = self._folders_for_call(trace_id, agent)
+            if folders is None:
+                raise ValueError(message)
+            problem = self.unsafe_folder(folders.output)
+            if problem:
+                raise ValueError(problem)
+            result = squad_skills.flat_write_python(Path(folders.output), relative_path, code, overwrite, self.execute)
+        except (OSError, ValueError) as exc:
+            result = {"status": "ERROR", "problem": str(exc)}
+        return json.dumps(result, ensure_ascii=False)
+
     def choose_project_folder(self) -> str:
         """choose_project_folder: the folder window opens during the calling agent's turn, and the chosen folder
         becomes the run's project folder for every skill command. In a squad run Novous writes the exact path
@@ -2628,6 +2760,128 @@ def run_skill(script: str, command: str, args: str = "") -> str:
 
 
 @tool_catalog.builtin(provider="squad_skills")
+def read_skill_toc(scope: str = "", keyword: str = "") -> str:
+    """Read the flat skills index, optionally filtering its entries by role and keyword.
+
+    scope is squad, agent, subagent, microagent or empty. keyword matches the ID, title or description.
+    Returns JSON: {status, skills: [{id, title, description, doc, scripts, assets, roles, works_in, timeout_s}]}.
+    """
+    scope = str(scope).strip().lower()
+    if scope and scope not in {"squad", "agent", "subagent", "microagent"}:
+        raise ValueError("scope must be squad, agent, subagent, microagent or empty.")
+    entries = squad_skills.flat_entries(skills_host.flat_root)
+    if scope:
+        entries = [item for item in entries if scope in item["roles"]]
+    if keyword:
+        query = str(keyword).casefold()
+        entries = [item for item in entries if query in (item["id"] + " " + item["title"]
+                                                          + " " + item["description"]).casefold()]
+    return json.dumps({"status": "PASS", "skills": entries}, ensure_ascii=False)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def read_skill_doc(skill_id: str) -> str:
+    """Read the indexed flat skill document by its legacy ID or its skills/skills-*.md path.
+
+    Returns JSON: {status, id, document}.
+    """
+    entry = next((item for item in squad_skills.flat_entries(skills_host.flat_root)
+                  if skill_id in (item["id"], item["doc"])), None)
+    if entry is None:
+        raise ValueError(f"Unknown flat skill: {skill_id!r}.")
+    return json.dumps({"status": "PASS", "id": entry["id"],
+                       "document": squad_skills.flat_document(skills_host.flat_root, entry)}, ensure_ascii=False)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def list_skill_assets(skill_id: str = "") -> str:
+    """List flat skill assets and script/data files, optionally for one legacy skill ID.
+
+    With no ID this also lists shared drop-in files in skills/assets/. Returns JSON: {status, files: [{skill, path, kind}]}.
+    """
+    entries = squad_skills.flat_entries(skills_host.flat_root)
+    if skill_id:
+        entries = [item for item in entries if item["id"] == skill_id]
+        if not entries:
+            raise ValueError(f"Unknown flat skill: {skill_id!r}.")
+    result = []
+    for entry in entries:
+        for field, folder in (("assets", "assets"), ("scripts", "scripts_skills")):
+            for name in entry[field]:
+                path = squad_skills.flat_path_inside(skills_host.flat_root, name, folder)
+                if not path.is_file():
+                    raise FileNotFoundError(f"Indexed skill file is missing: {name}.")
+                result.append({"skill": entry["id"], "path": name, "kind": field})
+    if not skill_id:
+        known = {item["path"] for item in result}
+        assets = skills_host.flat_root / "assets"
+        if not assets.is_dir():
+            raise FileNotFoundError(f"The flat assets folder is missing: {assets}.")
+        def fail(exc: OSError) -> None:
+            raise exc
+        for top, dirs, names in os.walk(assets, followlinks=False, onerror=fail):
+            for name in dirs + names:
+                path = Path(top) / name
+                if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                    raise ValueError(f"Linked asset paths are not allowed: {path}.")
+            for name in names:
+                path = Path(top) / name
+                label = "skills/" + path.relative_to(skills_host.flat_root).as_posix()
+                if label not in known:
+                    result.append({"skill": "", "path": label, "kind": "assets"})
+    return json.dumps({"status": "PASS", "files": result}, ensure_ascii=False)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def run_skill_script(script: str, command: str, args: str = "", timeout_seconds: int = 0) -> str:
+    """Run an assigned skill's approved flat script and command; timeout_seconds may only shorten its limit.
+
+    script is its exact skills/scripts_skills/... path from the index. args is a JSON object or a JSON
+    object string. A user-selected project folder is required. Returns JSON: {status, result?, problem?,
+    skill?, command?, script?, output?, saved?, errors?, exit_code?, seconds?}.
+    """
+    context = telemetry_bus.current_context()
+    trace_id, agent = context if context else ("", "")
+    agent = agent or current_agent_id()
+    if not agent:
+        return json.dumps({"status": "ERROR", "problem": "A calling agent is required."})
+    try:
+        meta, _ = subagent_runner.load_agent(agent)
+    except (OSError, ValueError, KeyError) as exc:
+        return json.dumps({"status": "ERROR", "problem": f"Cannot load the calling agent: {exc}"})
+    skills, _, _ = skills_host.find(meta.get("skills"), skills_host.agent_kind(meta))
+    tools = meta.get("tools") if isinstance(meta.get("tools"), list) else []
+    return skills_host.run_flat(script, command, args, timeout_seconds, trace_id, agent, skills,
+                                requires_assets="choose_assets_folder" in tools)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def write_python_file(relative_path: str, code: str, overwrite: bool = False) -> str:
+    """Write syntax-verified Python inside the chosen external project; it is not executed.
+
+    relative_path is a .py file relative to the selected project, not the Novous workspace. code is
+    Python source, optionally enclosed in a Markdown fence. Existing files require overwrite=true.
+    Returns JSON: {status, result?, command?, path?, executed?, problem?}.
+    """
+    context = telemetry_bus.current_context()
+    trace_id, agent = context if context else ("", "")
+    return skills_host.write_flat_python(relative_path, code, overwrite, trace_id, agent or current_agent_id())
+
+
+write_python_file.parameter_descriptions = {
+    "relative_path": "A .py path relative to the user-selected external project folder.",
+    "code": "Complete Python source as text, optionally in a Markdown code fence.",
+    "overwrite": "Set true only when the existing project file should be replaced.",
+}
+run_skill_script.parameter_descriptions = {
+    "script": "Exact approved skills/scripts_skills/... path from read_skill_toc.",
+    "command": "The skill's assigned command name.",
+    "args": "A JSON object or JSON object string containing the command arguments.",
+    "timeout_seconds": "Optional positive timeout no greater than the skill's configured limit; zero uses that limit.",
+}
+
+
+@tool_catalog.builtin(provider="squad_skills")
 def choose_project_folder() -> str:
     """Ask the user, in a folder window on their PC, where to save this project; Novous then uses that folder for every skill command in this run.
 
@@ -2670,7 +2924,7 @@ def missing_commands(required: list[str], results: list | tuple, agent: str) -> 
     Novous refused (wrong arguments, no folder yet) does not count."""
     ran = []
     for result in results:
-        if result.tool != "run_skill" or getattr(result, "agent", "") not in ("", agent):
+        if result.tool not in ("run_skill", "run_skill_script") or getattr(result, "agent", "") not in ("", agent):
             continue
         try:
             data = json.loads(result.content)
@@ -2700,7 +2954,7 @@ def skill_calls(turn: list) -> list[dict[str, Any]]:
     """The run_skill results of one turn, as the tool returned them (status, result line, command...)."""
     calls = []
     for result in turn:
-        if result.tool != "run_skill":
+        if result.tool not in ("run_skill", "run_skill_script", "write_python_file"):
             continue
         try:
             data = json.loads(result.content)
@@ -4240,7 +4494,7 @@ class LeadPattern(BasePattern):
             return None, MemberOutOfRounds(
                 f"{agent} used all of its tool rounds ({len(turn_results)} tool calls) without writing a result; "
                 "whatever it did is unverified.")
-        if state.skills.get(agent):
+        if state.skills.get(agent) or calls:
             # A member with skills may quote only RESULT lines its commands printed in this task. Checked
             # before BLOCKED, so a BLOCKED reply quoting a line no command printed fails with that reason
             # instead of the invented words.

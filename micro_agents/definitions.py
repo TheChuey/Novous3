@@ -113,7 +113,8 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None,
         problems.append(f"skills/commands: only a worker or a checker (a tester) runs skill commands, not a {role}.")
     elif bool(skills) != bool(commands):
         problems.append("skills and commands go together: list the skills and the commands to run from them.")
-    if role == "worker" and (tools or always_run):
+    flat_tools = {"read_skill_toc", "read_skill_doc", "list_skill_assets", "run_skill_script", "write_python_file"}
+    if role == "worker" and (set(tools) - flat_tools or always_run):
         warnings.append("A worker only runs its skill commands; its tools are not used.")
     if skills and commands and skill_check is not None and not problems:
         problems.extend(skill_check(skills, commands))

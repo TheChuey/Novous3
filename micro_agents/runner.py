@@ -35,6 +35,7 @@ REFERENCES_RE = re.compile(r"(?im)^[ \t#*]*(references|reference list|works cite
 # A sentence ends at . ! or ? and a space, but not after "et al." or an initial ("J. Smith").
 SENTENCE_RE = re.compile(r"(?<!\bal\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+")
 FENCE_RE = re.compile(r"```[\w+-]*\n(.*?)```", re.DOTALL)
+WORKER_FLAT_TOOLS = frozenset({"read_skill_toc", "read_skill_doc", "list_skill_assets", "write_python_file"})
 
 
 def _cap(text: str, limit: int) -> str:
@@ -353,8 +354,61 @@ def _run_commands(defn: MicroAgentDef, host: MicroHost, task: str, work: str, po
     return record, "\n\n".join(evidence)
 
 
+def _run_worker_flat_tool(defn: MicroAgentDef, host: MicroHost, task: str, work: str, policy: dict[str, Any],
+                          result: MicroResult) -> dict[str, Any]:
+    tools = [name for name in defn.tools if name in WORKER_FLAT_TOOLS]
+    record: dict[str, Any] = {"label": "its flat tool", "status": FAIL, "reason": "", "problems": [],
+                              "attempts": 0, "decided_by": "python", "tools_used": []}
+    specs = {name: host.tool_spec(name) for name in tools}
+    messages = [{"role": "system", "content": build_prompt(defn, specs)},
+                {"role": "user", "content": f"Task: {task}\nWork: {_cap(work, WORK_CHARS)}\n"
+                 'Choose one of your flat tools and reply with {"tool": "<name>", "args": {...}}.'}]
+    ask = host.ask_for(defn.model or host.default_model)
+    for attempt in range(1, max(1, int(policy["attempts"])) + 1):
+        record["attempts"] = attempt
+        try:
+            answer = ask(messages, _tool_schema(tools))
+        except ValueError as exc:
+            problems = [f"Your reply was not valid JSON: {exc}"]
+        else:
+            name, args = str(answer.get("tool") or ""), answer.get("args")
+            if name not in tools:
+                problems = [f"{name!r} is not one of your assigned flat tools."]
+            else:
+                verdict = steps.check_input(specs.get(name), args, name)
+                problems = verdict.problems
+                if verdict.ok:
+                    try:
+                        output = str(host.call_tool(name, args))
+                        data = json.loads(output)
+                    except (ValueError, TypeError, OSError) as exc:
+                        problems = [f"{name} failed: {exc}"]
+                    else:
+                        result.tool_results.append((name, output))
+                        result.trace.append({"item": record["label"], "step": "call_tool",
+                                             "attempt": attempt, "tool": name, "args": args,
+                                             "output": _cap(output, ITEM_CHARS)})
+                        if isinstance(data, dict) and data.get("status") == "PASS":
+                            verdict = _micro_output_check(name, specs.get(name), output)
+                            problems = verdict.problems
+                            if verdict.ok:
+                                record.update(status=PASS, reason=f"{name} passed.",
+                                              tools_used=[{"tool": name, "by": "model", "ok": True}])
+                                return record
+                        else:
+                            problems = [str(data.get("problem") or f"{name} did not pass.")
+                                        if isinstance(data, dict) else f"{name} returned no result object."]
+        record["problems"] = problems
+        messages.append({"role": "user", "content": _reply(FAIL, problems, "Fix the tool call.")})
+    record["reason"] = "; ".join(record["problems"])
+    return record
+
+
 def run_micro(defn: MicroAgentDef, items: list[MicroItem], host: MicroHost, task: str = "",
               policy: dict[str, Any] | None = None) -> MicroResult:
+    bind = getattr(host, "for_micro", None)
+    if bind is not None:
+        host = bind(defn)
     policy = {**steps.POLICY, **defn.policy, **(policy or {})}
     started = time.perf_counter()
     specs = {tool: host.tool_spec(tool) for tool in defn.tools}
@@ -364,6 +418,9 @@ def run_micro(defn: MicroAgentDef, items: list[MicroItem], host: MicroHost, task
         record, ran = _run_commands(defn, host, task, items[0].text if items else "", policy, result)
         result.items.append(record)
         if defn.role == "worker" or record["status"] != PASS:
+            if defn.role == "worker" and record["status"] == PASS and WORKER_FLAT_TOOLS.intersection(defn.tools):
+                record = _run_worker_flat_tool(defn, host, task, items[0].text if items else "", policy, result)
+                result.items.append(record)
             result.status = record["status"]
             result.seconds = round(time.perf_counter() - started, 1)
             return result

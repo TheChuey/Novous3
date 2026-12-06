@@ -5,10 +5,11 @@ import json
 import re
 from typing import Any, Iterable
 
-from .contract import RESULT_RE, Skill, SkillCall
+from .contract import Skill, SkillCall
 
 ROOT_PREFIXES = ("library/skills-for-agents/", "skills-for-agents/", "library/squad-skills/")
 PLACEHOLDER_RE = re.compile(r"^\s*<[^<>]*>\s*$")
+ANY_RESULT_RE = re.compile(r"RESULT:\s*(PASS|BLOCKED|ERROR)\b[ \t]*([A-Za-z_][A-Za-z0-9_]*)?[^\r\n]*")
 
 
 def normalise_script(script: str) -> str:
@@ -85,7 +86,8 @@ def check_call(skills: list[Skill], script: str, command: str, args: Any = None)
 
 def result_lines(text: str) -> list[tuple[str, str, str]]:
     """Every RESULT line in a text: (status, command or "", the whole line)."""
-    return [(match.group(1), match.group(2) or "", match.group(0).strip()) for match in RESULT_RE.finditer(str(text or ""))]
+    return [(match.group(1), match.group(2) or "", match.group(0).strip())
+            for match in ANY_RESULT_RE.finditer(str(text or ""))]
 
 
 def reply_problems(reply: str, printed: Iterable[str]) -> list[str]:

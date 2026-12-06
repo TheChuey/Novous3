@@ -8,6 +8,7 @@ content folder itself is only read. Commands run in the skill's output/ working 
 every command prints "RESULT: PASS <command>: ..." or "RESULT: BLOCKED <command>: ..." first and never raises.
 Standard library only.
 """
+import hashlib
 import json
 import os
 import re
@@ -73,6 +74,11 @@ def _read_text(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("utf-8", errors="replace")
+
+
+def _text_digest(text: str) -> bytes:
+    normalized = text.replace("\r\n", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).digest()
 
 
 def _project() -> tuple[dict, str]:
@@ -180,6 +186,13 @@ def analyze_content(overwrite="no"):
         builder = readers.ContentBuilder()
         order = sorted(kinds, key=lambda rel: (kinds[rel] == "image", kinds[rel] != "html", _natural(rel)))
         used = []
+        duplicates = []
+        plain_text = {}
+        if "json" in kinds.values():
+            for rel in order:
+                path = source / rel
+                if kinds[rel] == "text" and path.stat().st_size <= MAX_TEXT_BYTES:
+                    plain_text.setdefault(_text_digest(_read_text(path)), rel)
 
         def read_css(href: str, base: str) -> str:
             target = (source / base / href.split("?")[0]).resolve()
@@ -209,7 +222,13 @@ def analyze_content(overwrite="no"):
                 elif kind == "csv":
                     readers.read_csv(builder, text, Path(rel).name)
                 elif kind == "json":
-                    readers.read_json(builder, text, Path(rel).name)
+                    data = json.loads(text)
+                    fields = {str(key).lower(): value for key, value in data.items()} if isinstance(data, dict) else {}
+                    embedded = fields.get("content")
+                    duplicate = plain_text.get(_text_digest(embedded)) if isinstance(embedded, str) else None
+                    readers.read_json(builder, text, Path(rel).name, include_content=duplicate is None)
+                    if duplicate:
+                        duplicates.append((rel, duplicate))
             except (ValueError, UnicodeError) as exc:
                 ignored.append({"path": rel, "reason": f"could not be read: {exc}"[:200]})
                 continue
@@ -277,11 +296,15 @@ def analyze_content(overwrite="no"):
         where = (f"the content folder ({len(used)} file{'s' if len(used) != 1 else ''}: {read})" if origin == "user"
                  else f"the {page_type} starter content, since no content folder was given (sample text to replace)")
         summary = f"read {where}; title {content['title']!r}; {len(content['blocks'])} block{'' if len(content['blocks']) == 1 else 's'}: {blocks or 'none'}"
+        if duplicates:
+            summary += (f"; {len(duplicates)} JSON text source{'s' if len(duplicates) != 1 else ''} "
+                        f"matched plain text and {'were' if len(duplicates) != 1 else 'was'} not repeated")
         lines = [f"{CONTENT}: {state}", f"content/: {len(copies)} file{'s' if len(copies) != 1 else ''} copied, "
                  f"{len(used) - len(copies)} unchanged"]
         lines += [f"block {block['id']}: {block['kind']} {block.get('heading')!r} (from {block.get('source') or 'images'})"
                   for block in content["blocks"]]
         lines += [f"ignored: {item['path']} ({item['reason']})" for item in ignored[:12]]
+        lines += [f"duplicate text: {rel} matches {plain}" for rel, plain in duplicates[:12]]
         return True, summary, lines
 
     return _report("analyze_content", work)

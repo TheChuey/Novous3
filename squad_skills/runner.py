@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -111,18 +112,36 @@ def skill_lock(skill: Skill) -> threading.Lock:
 
 def working_folders(skill: Skill) -> Folders:
     folder = Path(skill.folder)
-    return Folders(output=str(folder / "output"), assets=str(folder / "input"), skill=str(folder))
+    return Folders(output=str(folder / "output"), assets=str(folder / "input"),
+                   skill=skill.resource_folder or str(folder))
+
+
+def _walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _check_working_folders(skill: Skill) -> None:
+    """Detect inaccessible existing working directories before clearing either one."""
+    for name in WORK_FOLDERS:
+        folder = Path(skill.folder) / name
+        try:
+            folder.lstat()
+        except FileNotFoundError:
+            continue
+        for _root, _dirs, _names in os.walk(folder, onerror=_walk_error):
+            pass
 
 
 def _files(folder: Path) -> list[Path]:
     """Every file under a folder, without tool folders, links or .gitkeep."""
     found = []
-    for path in sorted(folder.rglob("*")):
-        rel = path.relative_to(folder)
-        if SKIP_DIRS.intersection(rel.parts) or path.is_symlink() or not path.is_file() or path.name in KEEP_FILES:
-            continue
-        found.append(path)
-    return found
+    for root, dirs, names in os.walk(folder, onerror=_walk_error):
+        dirs[:] = [name for name in dirs if name not in SKIP_DIRS and not (Path(root) / name).is_symlink()]
+        for name in names:
+            path = Path(root) / name
+            if name not in KEEP_FILES and stat.S_ISREG(path.lstat().st_mode):
+                found.append(path)
+    return sorted(found)
 
 
 def _clear(folder: Path) -> None:
@@ -159,24 +178,23 @@ def _check_source(source: Path, skill: Skill, label: str) -> list[Path]:
     return files
 
 
-def reset(skill: Skill) -> None:
-    """Empty the skill's working folders (keeping .gitkeep): after test cases, whose data is throwaway."""
-    with skill_lock(skill):
-        for name in WORK_FOLDERS:
-            folder = Path(skill.folder) / name
-            if folder.is_dir():
-                _clear(folder)
-        _keep(skill)
-
-
-def stage(skill: Skill, run: Folders) -> Folders:
+def stage(skill: Skill, run: Folders, work: Folders | None = None) -> Folders:
     """Fill the skill's working folders from the run's: input/ <- assets, output/ <- the run's work so far.
     The folders the command gets; their assets is "" when the run has no assets, so a command can tell
     "no assets were given" from an empty assets folder."""
-    work = working_folders(skill)
+    work = work or working_folders(skill)
     copies = []
     for target, source, label in ((work.assets, run.assets, "assets folder"), (work.output, run.output, "output folder")):
-        files = _check_source(Path(source), skill, label) if source and Path(source).is_dir() else []
+        files = []
+        if source:
+            path = Path(source)
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError as exc:
+                raise StageError(f"The {label} {source} no longer exists.") from exc
+            if not stat.S_ISDIR(mode):
+                raise StageError(f"The {label} {source} is not a directory.")
+            files = _check_source(path, skill, label)
         copies.append((Path(target), Path(source) if source else None, files))
     for target, source, files in copies:
         _clear(target)
@@ -187,10 +205,10 @@ def stage(skill: Skill, run: Folders) -> Folders:
     return Folders(work.output, work.assets if run.assets else "", work.skill)
 
 
-def collect(skill: Skill, run: Folders) -> list[str]:
+def collect(skill: Skill, run: Folders, work: Folders | None = None) -> list[str]:
     """Copy what the command added or changed in output/ back to the run's output folder; nothing is ever
     deleted there. Returns the paths copied, relative to the output folder."""
-    work, target = Path(working_folders(skill).output), Path(run.output)
+    work, target = Path((work or working_folders(skill)).output), Path(run.output)
     saved = []
     for path in _files(work):
         rel = path.relative_to(work)
@@ -216,7 +234,8 @@ def _check_place(folder: Path, skill: Skill) -> None:
     if not folder.is_absolute():
         raise StageError(f"The output folder {folder} is not a full path.")
     folder = folder.resolve()
-    library = Path(skill.folder).resolve().parents[2]  # <library>/<kind>/<category>/<skill>
+    home = Path(skill.folder).resolve()
+    library = home.parents[1] if skill.resource_folder else home.parents[2]
     if folder == library or folder.is_relative_to(library) or library.is_relative_to(folder):
         raise StageError(f"The output folder {folder} holds the skills library (or is inside it); choose a folder "
                          "of its own for the run.")
@@ -268,7 +287,7 @@ def run_in_place(call: SkillCall, run: Folders, execute: Execute) -> SkillResult
         return result
     with folder_lock(folder):
         before = snapshot(folder)
-        work = Folders(str(folder.resolve()), str(run.assets or ""), call.skill.folder)
+        work = Folders(str(folder.resolve()), str(run.assets or ""), call.skill.resource_folder or call.skill.folder)
         stdout, stderr, code, timed_out, seconds = execute(build_call(call, work), float(call.skill.timeout_s))
         result = read_result(stdout, stderr, code, timed_out, seconds, call)
         try:
@@ -278,33 +297,70 @@ def run_in_place(call: SkillCall, run: Folders, execute: Execute) -> SkillResult
         return result
 
 
+def _run_staged(call: SkillCall, run: Folders, execute: Execute, work: Folders | None = None) -> SkillResult:
+    try:
+        Path(run.output).mkdir(parents=True, exist_ok=True)
+        work = stage(call.skill, run, work)
+    except (StageError, OSError) as exc:
+        result = read_result("", "", None, False, None, call)
+        result.problem = f"{exc} The command did not run."
+        return result
+    stdout, stderr, code, timed_out, seconds = execute(build_call(call, work), float(call.skill.timeout_s))
+    result = read_result(stdout, stderr, code, timed_out, seconds, call)
+    try:
+        result.saved = collect(call.skill, run, work)
+    except OSError as exc:
+        result.status = ERROR
+        result.problem = f"The command ran, but its output could not be copied to {run.output}: {exc}"
+    return result
+
+
 def run_staged(call: SkillCall, run: Folders, execute: Execute) -> SkillResult:
-    """One call, start to finish: fill the working folders, run the command in output/, copy the results back.
-    A works_in: output-folder skill runs in the run's output folder itself (run_in_place)."""
+    """Run a checked call in its usual workspace, or an isolated one if that workspace is inaccessible."""
     if call.skill.in_place:
         return run_in_place(call, run, execute)
     with skill_lock(call.skill):
         try:
+            _check_working_folders(call.skill)
+        except PermissionError as exc:
+            warning = (f"The skill's working folders could not be accessed ({exc}); Novous attempted isolated "
+                       "temporary staging and left the existing working folders unchanged.")
+            result = None
             try:
-                Path(run.output).mkdir(parents=True, exist_ok=True)
-                work = stage(call.skill, run)
+                with tempfile.TemporaryDirectory(prefix="novous-skill-stage-") as directory:
+                    workspace = Path(directory).resolve()
+                    for source in (run.output, run.assets):
+                        if source and workspace.is_relative_to(Path(source).resolve()):
+                            raise StageError("The temporary workspace is inside a run folder; choose a different "
+                                             "project or assets folder.")
+                    work = Folders(str(Path(directory) / "output"), str(Path(directory) / "input"),
+                                   call.skill.resource_folder or call.skill.folder)
+                    result = _run_staged(call, run, execute, work)
             except (StageError, OSError) as exc:
-                result = read_result("", "", None, False, None, call)
-                result.problem = f"{exc} The command did not run."
-                return result
-            stdout, stderr, code, timed_out, seconds = execute(build_call(call, work), float(call.skill.timeout_s))
-            result = read_result(stdout, stderr, code, timed_out, seconds, call)
-            try:
-                result.saved = collect(call.skill, run)
-            except OSError as exc:
+                if result is None:
+                    result = read_result("", "", None, False, None, call)
                 result.status = ERROR
-                result.problem = f"The command ran, but its output could not be copied to {run.output}: {exc}"
+                result.problem = f"The isolated skill workspace could not be used or cleaned up: {exc}"
+            result.warnings.append(warning)
             return result
+        except OSError as exc:
+            result = read_result("", "", None, False, None, call)
+            result.problem = f"The skill's working folders could not be checked: {exc} The command did not run."
+            return result
+        result = None
+        try:
+            result = _run_staged(call, run, execute)
         finally:
-            _keep(call.skill)
+            try:
+                _keep(call.skill)
+            except OSError as exc:
+                if result is None:
+                    raise
+                result.warnings.append(f"Could not restore a working-folder .gitkeep: {exc}")
+        return result
 
 
-# --- Test cases: tests/cases.json, run through the same working folders --------------------------------
+# --- Test cases: tests/cases.json, run in isolated working folders ---------------------------------------
 
 @dataclass
 class CaseResult:
@@ -339,8 +395,7 @@ def _copy_tree(source: Path, target: Path) -> None:
 
 
 def run_case(skill: Skill, case: dict[str, Any], execute: Execute, check: Callable[..., Any]) -> CaseResult:
-    """One case, run like a real call: a throwaway run (assets and output folders), the call through the
-    skill's working folders, then the expectations on what came back to the run's output folder.
+    """One case, run like a real call with throwaway run and staging folders, then check its output.
 
     A case is {"name", "command", "script"?, "args"?, "input"?, "output"?, "no_assets"?, "expect":
     {"status", "output_contains"?, "files"?}}; "input" (old name "assets") and "output" are folders in the
@@ -364,7 +419,12 @@ def run_case(skill: Skill, case: dict[str, Any], execute: Execute, check: Callab
             _copy_tree(tests / str(given), Path(run.assets))
         if case.get("output"):
             _copy_tree(tests / str(case["output"]), Path(run.output))
-        result = run_staged(call, run, execute)
+        if skill.in_place:
+            result = run_in_place(call, run, execute)
+        else:
+            staging = Folders(str(work / "staging" / "output"), str(work / "staging" / "input"),
+                              skill.resource_folder or skill.folder)
+            result = _run_staged(call, run, execute, staging)
         expect = case.get("expect") or {}
         problems = []
         if expect.get("status") and result.status != str(expect["status"]).upper():
@@ -384,13 +444,8 @@ def run_case(skill: Skill, case: dict[str, Any], execute: Execute, check: Callab
 
 
 def run_cases(skill: Skill, execute: Execute, check: Callable[..., Any]) -> tuple[list[CaseResult], list[str]]:
-    """Every case of a skill, each with its own throwaway run folders (deleted afterwards); the skill's
-    working folders are emptied at the end, since what the cases left there is test data."""
+    """Every case uses throwaway folders and leaves the skill's existing working folders untouched."""
     if skill.problems:
         return [], [f"The skill has problems: {'; '.join(skill.problems)}"]
     cases, problems = load_cases(skill)
-    try:
-        return [run_case(skill, case, execute, check) for case in cases], problems
-    finally:
-        if cases:
-            reset(skill)
+    return [run_case(skill, case, execute, check) for case in cases], problems

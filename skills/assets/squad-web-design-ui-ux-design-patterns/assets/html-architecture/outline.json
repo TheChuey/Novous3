@@ -1,0 +1,12 @@
+{
+  "about": "The page outline every design spec follows.",
+  "title_level": 1,
+  "section_level": 2,
+  "item_level": 3,
+  "nav_max": 7,
+  "header_nav_max": 5,
+  "needs_nav": ["nav-toggle"],
+  "not_in_nav": ["cta-band"],
+  "landmarks": {"header": "header", "sidebar": "aside (with a nav)", "main": "main", "pages": "inside main",
+                "footer": "footer", "aside": "aside (drawers)"}
+}

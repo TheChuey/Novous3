@@ -76,6 +76,7 @@ class Skill:
     commands: list[Command] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # a skill with problems cannot run
     markdown: str = ""           # the whole SKILL.md
+    resource_folder: str = ""    # optional separate root containing assets/
 
     @property
     def ok(self) -> bool:
@@ -159,6 +160,7 @@ class SkillResult:
     command: str = ""
     script: str = ""             # as the prompt shows it
     saved: list[str] = field(default_factory=list)  # files copied back to the run's output folder
+    warnings: list[str] = field(default_factory=list)
 
     def for_agent(self) -> str:
         """The tool result the agent sees: JSON with the status first."""
@@ -171,6 +173,7 @@ class SkillResult:
             "script": self.script,
             "output": _start(self.output, OUTPUT_CHARS),
             "saved": self.saved[:30] + ([f"… and {len(self.saved) - 30} more"] if len(self.saved) > 30 else []),
+            "warnings": self.warnings,
             "errors": _end(self.errors, ERROR_CHARS),
             "exit_code": self.exit_code,
             "seconds": self.seconds,

@@ -1,0 +1,37 @@
+{{> open}}
+{{#intro}}
+<p class="np-intro">{{intro}}</p>
+{{/intro}}
+<form class="np-form" action="#{{anchor}}" method="post" novalidate data-np-validate>
+{{#fields}}
+<div class="np-field{{#is_check}} np-field-check{{/is_check}}">
+{{#is_check}}
+<input class="np-check" id="{{id}}" name="{{name}}" type="checkbox"{{#required}} required{{/required}} aria-describedby="{{id}}-error">
+<label class="np-label" for="{{id}}">{{label}}{{#required}} <span class="np-required" aria-hidden="true">*</span>{{/required}}</label>
+{{/is_check}}
+{{^is_check}}
+<label class="np-label" for="{{id}}">{{label}}{{#required}} <span class="np-required" aria-hidden="true">*</span>{{/required}}</label>
+{{#is_select}}
+<select class="np-input" id="{{id}}" name="{{name}}"{{#required}} required{{/required}} aria-describedby="{{id}}-error">
+<option value="">Choose one</option>
+{{#choices}}
+<option>{{.}}</option>
+{{/choices}}
+</select>
+{{/is_select}}
+{{#is_textarea}}
+<textarea class="np-input" id="{{id}}" name="{{name}}" rows="5"{{#required}} required{{/required}} aria-describedby="{{id}}-error"></textarea>
+{{/is_textarea}}
+{{#is_input}}
+<input class="np-input" id="{{id}}" name="{{name}}" type="{{type}}"{{#autocomplete}} autocomplete="{{autocomplete}}"{{/autocomplete}}{{#required}} required{{/required}} aria-describedby="{{id}}-error">
+{{/is_input}}
+{{/is_check}}
+<p class="np-error" id="{{id}}-error" data-np-error-for="{{id}}"></p>
+</div>
+{{/fields}}
+<div class="np-form-actions">
+<button class="np-button" type="submit">{{submit}}</button>
+</div>
+<p class="np-form-status" role="status" data-np-form-status></p>
+</form>
+</section>

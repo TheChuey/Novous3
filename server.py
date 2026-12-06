@@ -139,9 +139,9 @@ if __name__ == "__main__":
     host = os.getenv("PROJECT_MANAGER_HOST", "127.0.0.1")
     port = int(os.getenv("PROJECT_MANAGER_PORT", "8000"))
     # Open streams (terminal, squad runs) are cut after 5 s on Ctrl+C instead of blocking shutdown.
-    # Skill scripts (library/skills-for-agents) are data for runs, not server code, and every skill call
-    # copies files into a skill's input/ and output/ folders: neither may restart the server and kill a
-    # running squad. uvicorn matches excluded folders as absolute paths.
-    skills_folder = Path(__file__).resolve().parent / "library" / "skills-for-agents"
+    # Both skill catalogs contain run data; changes there must not restart an active squad.
+    # uvicorn matches excluded folders as absolute paths.
+    root = Path(__file__).resolve().parent
+    skill_folders = [root / "library" / "skills-for-agents", root / "skills"]
     uvicorn.run("server:app", host=host, port=port, reload=True, timeout_graceful_shutdown=5,
-                reload_excludes=[str(skills_folder)] if skills_folder.is_dir() else None)
+                reload_excludes=[str(folder) for folder in skill_folders if folder.is_dir()] or None)

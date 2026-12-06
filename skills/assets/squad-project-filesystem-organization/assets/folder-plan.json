@@ -1,0 +1,16 @@
+{
+  "about": "The folders a webpage project holds. The commands of the web skills read and write only these.",
+  "project_file": "project.json",
+  "folders": {
+    "content": "a snapshot copy of the content the page is built from (or the starter content)",
+    "design": "the design files: the chosen profile, the content model, the design specification and previews",
+    "site": "the finished webpage: open site/index.html in a browser",
+    "site/css": "the stylesheets: base.css, layout.css and components.css",
+    "site/js": "the scripts: main.js and behaviours.js",
+    "site/images": "the images the page shows"
+  },
+  "never_copied": [".git", "__pycache__", ".venv", "venv", "env", "node_modules", ".ruff_cache", ".pytest_cache",
+                   ".mypy_cache"],
+  "max_files": 2000,
+  "max_bytes": 209715200
+}

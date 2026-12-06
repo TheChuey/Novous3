@@ -1,0 +1,15 @@
+.np-testimonial-list > p { color: var(--np-muted); }
+.np-testimonials { display: grid; gap: var(--np-space-5); grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+.np-testimonial {
+  position: relative; display: flex; flex-direction: column; gap: var(--np-space-4);
+  margin: 0; padding: var(--np-space-7) var(--np-space-5) var(--np-space-5);
+  background: var(--np-surface); border: 1px solid var(--np-border); border-radius: var(--np-radius);
+  box-shadow: var(--np-shadow);
+}
+.np-testimonial::before {
+  content: "\201C"; position: absolute; top: 0.4rem; left: 1.1rem;
+  font-family: Georgia, serif; font-size: 4rem; line-height: 1; color: color-mix(in srgb, var(--np-primary) 40%, transparent);
+}
+.np-testimonial blockquote { margin: 0; }
+.np-testimonial p { margin: 0; font-size: var(--np-step-1); line-height: 1.5; }
+.np-testimonial figcaption { margin-top: auto; font-size: var(--np-step--1); font-weight: 650; color: var(--np-muted); }

@@ -1,0 +1,25 @@
+{
+  "type": "storybook",
+  "name": "Storybook",
+  "description": "A story told page by page: a cover, then chapters turned with buttons or the arrow keys.",
+  "layout": "book",
+  "palette": "storybook-cream",
+  "fonts": {"body": "book", "heading": "book", "mono": "mono"},
+  "type_scale": "editorial",
+  "shape": {"radius": "18px"},
+  "title_component": "cover",
+  "title_region": "pages",
+  "chrome": ["site-header", "site-footer"],
+  "rules": [
+    {"when": {"kind": "section"}, "component": "chapter", "region": "pages"},
+    {"when": {"kind": "gallery"}, "component": "gallery"},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "table"}, "component": "data-table"},
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "form"}, "component": "form-panel"}
+  ],
+  "fallback": "content-section",
+  "content": {"split_untitled": 2},
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

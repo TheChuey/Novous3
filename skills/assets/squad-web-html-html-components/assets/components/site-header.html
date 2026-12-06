@@ -1,0 +1,21 @@
+<div class="np-header-inner">
+{{#menu}}
+<button class="np-icon-button np-menu-button" type="button" aria-controls="{{menu_target}}" aria-expanded="false" data-np-nav-toggle hidden><span class="np-burger" aria-hidden="true"></span><span class="np-visually-hidden">Menu</span></button>
+{{/menu}}
+<a class="np-brand" href="#np-top">{{brand}}</a>
+{{#header_nav}}
+<nav class="np-nav{{#wide}} np-nav-wide{{/wide}}" id="np-nav" aria-label="Main">
+<ul>
+{{#links}}
+<li><a href="{{href}}">{{text}}</a></li>
+{{/links}}
+</ul>
+</nav>
+{{/header_nav}}
+<div class="np-header-actions">
+{{#cart}}
+<button class="np-cart-button" type="button" aria-controls="np-cart" aria-expanded="false" data-np-cart-open hidden>Cart <span class="np-badge" data-np-cart-count>0</span></button>
+{{/cart}}
+<button class="np-icon-button np-theme-button" type="button" aria-pressed="false" data-np-theme-toggle hidden><span class="np-theme-icon" aria-hidden="true"></span><span class="np-visually-hidden">Dark theme</span></button>
+</div>
+</div>

@@ -1,0 +1,24 @@
+/* ---- book: a story shown one page at a time ---- */
+.np-layout-book { --np-frame: 52rem; }
+.np-book { margin: var(--np-space-4) 0 var(--np-space-section); }
+.np-pages { display: grid; gap: var(--np-space-6); }
+.np-book-page {
+  position: relative; margin: 0;
+  padding: clamp(1.75rem, 6vw, 4rem);
+  background: var(--np-surface);
+  border: 1px solid var(--np-border); border-radius: var(--np-radius);
+  box-shadow: var(--np-shadow), 6px 6px 0 -1px var(--np-surface-2), 6px 6px 0 0 var(--np-border);
+}
+.np-book-page > :last-child { margin-bottom: 0; }
+.np-story-nav {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--np-space-3);
+  margin-top: var(--np-space-6); padding: var(--np-space-2);
+  background: var(--np-surface);
+  border: 1px solid var(--np-border); border-radius: 999px; box-shadow: var(--np-shadow);
+}
+.np-story-nav .np-button { border-radius: 999px; white-space: nowrap; }
+.np-story-progress { margin: 0; font-size: var(--np-step--1); font-variant-numeric: tabular-nums; color: var(--np-muted); text-align: center; }
+@media (prefers-reduced-motion: no-preference) {
+  .np-book-page[data-current] { animation: np-turn 0.45s var(--np-ease); }
+  @keyframes np-turn { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+}

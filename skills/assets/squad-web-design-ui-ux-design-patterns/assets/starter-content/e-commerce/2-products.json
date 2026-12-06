@@ -1,0 +1,13 @@
+{
+  "heading": "The collection",
+  "products": [
+    {"name": "Morning Mug", "price": "$28.00", "category": "Mugs", "description": "A wide, heavy mug in speckled oat glaze that holds heat for the whole cup.", "image": "images/morning-mug.svg"},
+    {"name": "Espresso Cup Pair", "price": "$34.00", "category": "Mugs", "description": "Two small cups with a thumb rest, glazed deep moss green.", "image": "images/espresso-cups.svg"},
+    {"name": "Breakfast Bowl", "price": "$32.00", "category": "Bowls", "description": "Deep enough for porridge, wide enough for ramen.", "image": "images/breakfast-bowl.svg"},
+    {"name": "Serving Bowl", "price": "$68.00", "category": "Bowls", "description": "A generous bowl for salads and shared plates, with a rolled rim.", "image": "images/serving-bowl.svg"},
+    {"name": "Dinner Plate", "price": "$36.00", "category": "Plates", "description": "A matte-rimmed plate with a glossy centre that does not scratch.", "image": "images/dinner-plate.svg"},
+    {"name": "Side Plate Set", "price": "$58.00", "category": "Plates", "description": "Four side plates in four glazes, made to be mixed.", "image": "images/side-plates.svg"},
+    {"name": "Pour-over Dripper", "price": "$42.00", "category": "Coffee", "description": "A stoneware dripper that fits most mugs and standard paper filters.", "image": "images/dripper.svg"},
+    {"name": "Stoneware Carafe", "price": "$54.00", "category": "Coffee", "description": "Holds a litre of coffee or water, with a pinched spout that never drips.", "image": "images/carafe.svg"}
+  ]
+}

@@ -882,12 +882,16 @@ class TestToolCatalog(unittest.TestCase):
             "choose_project_folder",
             "choose_assets_folder",
             "ask_user_choice",
+            "read_skill_toc",
+            "read_skill_doc",
+            "list_skill_assets",
+            "run_skill_script",
+            "write_python_file",
         }
         for exp in expected:
             self.assertIn(exp, names)
-        # core built-ins, promoted custom tools, the 3 web tools, ask_micro_agent, run_skill and the three
-        # ask-the-user windows
-        self.assertEqual(len(tools), 40)
+        # Core, promoted, web, micro-agent, legacy skill and opt-in flat skill tools.
+        self.assertEqual(len(tools), 45)
 
     def test_tools_directory_contains_only_the_soc_modules_and_promoted_module(self):
         # allowed_paths.json is private local configuration and may be absent.

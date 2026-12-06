@@ -77,6 +77,10 @@ Both window scripts run in their own process, never in a server thread, and prin
    - one call at a time runs per folder;
    - `saved` comes from a snapshot before and after the command; a new folder that is never copied, such as
      `.venv`, is listed once as `.venv/`.
+   If existing skill working directories cannot be accessed, Novous leaves them untouched and uses an
+   isolated temporary workspace for that call instead. The tool result includes a warning and the temporary
+   workspace is removed after the call. Inaccessible source folders are reported as errors rather than
+   silently omitted; an inaccessible project folder still needs its permissions fixed.
 7. **Python reads the status** (`read_result`):
    - **PASS** only when the first line is `RESULT: PASS`, the exit code is 0 and the command did not time out;
    - **BLOCKED** when the first line is `RESULT: BLOCKED`;
@@ -140,6 +144,7 @@ Both window scripts run in their own process, never in a server thread, and prin
 - `GET /api/skills-for-agents/{kind}/{category}/{skill}/code`: `SKILL.md`, the test cases and the scripts,
   for **View skill**.
 - `POST /api/skills-for-agents/{kind}/{category}/{skill}/test`: runs `tests/cases.json` in throwaway folders.
+  The cases use isolated staging and do not clear a skill's previous run data.
 - `GET /api/skill-paths/{squad_id}`: the output folder and assets path the squad's last run used.
 
 The Inventory's **Skills for agents** section lists the skills by kind and has **View skill** and **Test**.

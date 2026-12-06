@@ -1,0 +1,20 @@
+.np-faq > p { max-width: 52rem; color: var(--np-muted); }
+.np-accordion { max-width: 52rem; border-top: 1px solid var(--np-border); }
+.np-accordion-item { border-bottom: 1px solid var(--np-border); }
+.np-accordion-heading { margin: 0; font-size: var(--np-step-1); }
+.np-accordion-button {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--np-space-4); width: 100%;
+  padding: var(--np-space-4) var(--np-space-1);
+  border: 0; background: none; color: var(--np-text);
+  font: inherit; font-weight: 650; text-align: left;
+}
+.np-accordion-button:hover { color: var(--np-primary); }
+.np-accordion-icon { position: relative; flex: none; width: 1.75rem; height: 1.75rem; border-radius: 50%; background: var(--np-surface-2); }
+.np-accordion-icon::before, .np-accordion-icon::after {
+  content: ""; position: absolute; top: 50%; left: 50%; width: 0.7rem; height: 2px;
+  background: currentColor; transform: translate(-50%, -50%); transition: transform 0.2s var(--np-ease);
+}
+.np-accordion-icon::after { transform: translate(-50%, -50%) rotate(90deg); }
+.np-accordion-button[aria-expanded="true"] .np-accordion-icon::after { transform: translate(-50%, -50%) rotate(0deg); }
+.np-accordion-panel { padding: 0 var(--np-space-1) var(--np-space-4); color: var(--np-muted); }
+.np-accordion-panel > :last-child { margin-bottom: 0; }

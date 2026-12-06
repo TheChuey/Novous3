@@ -35,7 +35,7 @@ import json
 from pathlib import Path
 from typing import Iterable
 
-from . import checks, destination, library, prompt, runner
+from . import checks, destination, flat, library, prompt, runner
 from .contract import (ALLOWED_KINDS, BLOCKED, DEFAULT_TIMEOUT_S, ERROR, KINDS, MAX_TIMEOUT_S, PASS, RUNNABLE_KINDS,
                        WORK_FOLDERS, WORKS_IN, Category, Command, Folders, Kind, Param, Skill, SkillCall, SkillResult)
 
@@ -69,6 +69,11 @@ reply_problems = checks.reply_problems
 result_lines = checks.result_lines
 build_call = runner.build_call
 read_result = runner.read_result
+flat_entries = flat.entries
+flat_document = flat.document
+flat_path_inside = flat.path_inside
+flat_build_skill = flat.build_skill
+flat_write_python = flat.write_python
 prompt_section = prompt.prompt_section
 call_text = prompt.call_text                # call_text(skill, command) -> 'run_skill {"script": ..., "command": ...}'
 
