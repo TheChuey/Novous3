@@ -8,6 +8,8 @@ environment: workspace
 version: 1
 tools:
   - choose_project_folder
+  - run_skill
+  - ask_user_window
 remind_every_turn: true
 tool_reminder: Call choose_project_folder, then run create_structure with run_skill,
   before you reply.
@@ -43,3 +45,17 @@ prompt: |
 
   ### choose_project_folder
   Ask the user, in a folder window on their PC, where to save this project; Novous then uses that folder for every skill command in this run.  Call it once, before your skill commands; it takes no arguments. Novous writes the chosen path to the squad notepad as your note "Project folder", so later agents can read it. A second call returns the folder already chosen without asking again. Returns JSON: {status, project_folder, note?, problem?}; status is "chosen" or "error" (problem says why, for example the window was closed).
+
+  ### run_skill
+  Run one command of a squad skill attached to you, exactly as your prompt's "## Skills" section shows it.  script is the skill script's path as that section shows it, for example subagents/code-checks/python-project/scripts/python_checks.py; command is one of its commands; args is a JSON object with the command's arguments (leave it out when it takes none). Novous gives the command a copy of this run's assets and of the work so far, and copies what it writes to this run's output folder, so never pass a folder. Returns JSON: {status, result, problem?, skill, command, script, output, saved?, errors?, exit_code, seconds}; status is PASS, BLOCKED or ERROR and result is the command's own RESULT line; saved lists the files it wrote to the output folder.
+
+  Parameters:
+  - script (required)
+  - command (required)
+  - args
+
+  ### ask_user_window
+  Ask the user questions in a questionnaire window when you need their background, goals or constraints before you can give advice; returns their answers.
+
+  Parameters:
+  - questions (required): JSON object where each key is a short id and each value is the question text, for example: {"q1": "What error do you see?", "q2": "When did it start?"}

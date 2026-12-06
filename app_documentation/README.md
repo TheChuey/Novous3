@@ -318,7 +318,9 @@ global interpreter, which has no pywebview, by design.
 **The Webpage Developer Squad** ([../library/squads/webpage-developer-squad/](../library/squads/webpage-developer-squad/))
 uses a Lead-driven pipeline to choose a project and page style, design the page, and build its HTML,
 CSS and JavaScript. Attached micro agents build components and check the design and resulting page.
-It can use supplied content or starter content for several page types.
+It can use supplied content or starter content for several page types. Its members have explicit
+skill and micro-agent tools; the project, style and design members can also ask questions through
+`ask_user_window`.
 
 What changed and what was learned from 2026-12-01 to 2026-12-05 is in
 [CHANGES_2026-12-01_to_2026-12-05.md](CHANGES_2026-12-01_to_2026-12-05.md). Everything learned building

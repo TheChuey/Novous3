@@ -8,6 +8,7 @@ environment: workspace
 version: 1
 tools:
   - ask_micro_agent
+  - run_skill
 remind_every_turn: true
 tool_reminder: Run build_base_css with run_skill before you reply.
 require_tool_call: true
@@ -51,3 +52,11 @@ prompt: |
   Parameters:
   - micro_id (required)
   - draft (required)
+
+  ### run_skill
+  Run one command of a squad skill attached to you, exactly as your prompt's "## Skills" section shows it.  script is the skill script's path as that section shows it, for example subagents/code-checks/python-project/scripts/python_checks.py; command is one of its commands; args is a JSON object with the command's arguments (leave it out when it takes none). Novous gives the command a copy of this run's assets and of the work so far, and copies what it writes to this run's output folder, so never pass a folder. Returns JSON: {status, result, problem?, skill, command, script, output, saved?, errors?, exit_code, seconds}; status is PASS, BLOCKED or ERROR and result is the command's own RESULT line; saved lists the files it wrote to the output folder.
+
+  Parameters:
+  - script (required)
+  - command (required)
+  - args
