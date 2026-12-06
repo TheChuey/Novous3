@@ -2,7 +2,7 @@
 
 Complete source copy of the Novous repository — 1241 files.
 Date: 2026-12-05
-Commit: 3b2a9ae
+Commit: a818d53
 
 ## `README.md`
 ````markdown

@@ -1,7 +1,7 @@
 Date: 2026-12-05
 Name: Novous Application Snapshot
 Filename: novousnapshot.md
-Commit: 3b2a9ae
+Commit: a818d53
 Description: Self-contained reference for an AI agent. Captures Novous app purpose, architecture, file structure, and complete source code. Designed for grounding/understanding without repo access.
 
 # NOVOUS APPLICATION SNAPSHOT
