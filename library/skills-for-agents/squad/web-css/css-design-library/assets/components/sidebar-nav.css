@@ -1,0 +1,14 @@
+.np-sidebar-nav { padding: var(--np-space-5) var(--np-space-4); }
+.np-sidebar-title {
+  margin: 0 0 var(--np-space-3); padding-inline: 0.75rem;
+  font-size: var(--np-step--1); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--np-muted);
+}
+.np-sidebar-nav ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.np-sidebar-nav a {
+  display: block; padding: 0.55rem 0.75rem;
+  border-radius: var(--np-button-radius);
+  color: var(--np-text); font-weight: 550; text-decoration: none;
+}
+.np-sidebar-nav a:hover { background: var(--np-surface-2); }
+.np-sidebar-nav a[aria-current="true"] { background: color-mix(in srgb, var(--np-primary) 12%, transparent); color: var(--np-primary); }

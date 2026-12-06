@@ -1,0 +1,9 @@
+[
+  {"name": "a project whose requirements.txt does not list pywebview is refused", "command": "verify_pywebview",
+   "output": "projects/not-listed",
+   "expect": {"status": "BLOCKED", "output_contains": "does not list pywebview"}},
+  {"name": "no requirements.txt is refused", "command": "verify_pywebview",
+   "expect": {"status": "BLOCKED", "output_contains": "does not list pywebview"}},
+  {"name": "no .venv is refused", "command": "verify_pywebview", "output": "projects/listed",
+   "expect": {"status": "BLOCKED", "output_contains": "run create_venv first"}}
+]

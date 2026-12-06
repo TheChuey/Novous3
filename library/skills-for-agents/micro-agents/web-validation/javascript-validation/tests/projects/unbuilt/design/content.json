@@ -1,0 +1,212 @@
+{
+  "source": "starter",
+  "page_type": "landing",
+  "title": "Fieldnote",
+  "subtitle": "Plan your week in ten calm minutes: one page for your goals, your tasks and the time to do them.",
+  "cta": {
+    "text": "Start free for 14 days",
+    "href": "#pricing"
+  },
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "Why teams choose Fieldnote",
+      "paragraphs": [],
+      "list": [],
+      "items": [
+        {
+          "title": "One weekly page",
+          "text": "Goals, tasks and meetings live together, so planning takes minutes, not whole mornings.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Time you can see",
+          "text": "Drag a task onto your week and Fieldnote shows the hours it really leaves you.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Calm by design",
+          "text": "No badges, no streaks, no noise: just a clear view of what matters this week.",
+          "list": [],
+          "image": null
+        }
+      ],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-landing.md",
+      "id": "b1",
+      "anchor": "why-teams-choose-fieldnote"
+    },
+    {
+      "kind": "section",
+      "heading": "What people say",
+      "paragraphs": [],
+      "list": [],
+      "items": [],
+      "quotes": [
+        {
+          "text": "Fieldnote gave our team its Mondays back.",
+          "cite": "Ana Ruiz, design lead"
+        },
+        {
+          "text": "The first planner I have kept using past February.",
+          "cite": "Tom Becker, freelance writer"
+        },
+        {
+          "text": "Simple enough for everyone, and deep enough for our project leads.",
+          "cite": "Grace Obi, operations manager"
+        }
+      ],
+      "images": [],
+      "link": null,
+      "source": "1-landing.md",
+      "id": "b2",
+      "anchor": "what-people-say"
+    },
+    {
+      "kind": "records",
+      "heading": "Pricing",
+      "intro": "",
+      "subtype": "products",
+      "records": [
+        {
+          "title": "Personal",
+          "text": "For one planner and up to three projects.",
+          "price": "$0",
+          "price_value": 0.0,
+          "image": null,
+          "category": "Pricing",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Team",
+          "text": "Shared weeks, comments and calendar sync for teams of up to 20.",
+          "price": "$8 per month",
+          "price_value": 8.0,
+          "image": null,
+          "category": "Pricing",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Business",
+          "text": "Single sign-on, admin controls and priority support.",
+          "price": "$16 per month",
+          "price_value": 16.0,
+          "image": null,
+          "category": "Pricing",
+          "meta": "",
+          "link": ""
+        }
+      ],
+      "categories": [
+        "Pricing"
+      ],
+      "source": "1-landing.md",
+      "id": "b3",
+      "anchor": "pricing"
+    },
+    {
+      "kind": "section",
+      "heading": "Questions",
+      "paragraphs": [],
+      "list": [],
+      "items": [
+        {
+          "title": "Can I try it before paying?",
+          "text": "Yes. Every plan starts with 14 days free, and no card is needed.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Does it work with my calendar?",
+          "text": "Fieldnote syncs both ways with Google Calendar and Outlook.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Can I export my data?",
+          "text": "Yes, at any time, as CSV or Markdown.",
+          "list": [],
+          "image": null
+        }
+      ],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-landing.md",
+      "id": "b4",
+      "anchor": "questions"
+    },
+    {
+      "kind": "section",
+      "heading": "Ready for a calmer week?",
+      "paragraphs": [
+        "Join twelve thousand people who plan their week with Fieldnote."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": {
+        "text": "Start free",
+        "href": "#talk-to-us"
+      },
+      "source": "1-landing.md",
+      "id": "b5",
+      "anchor": "ready-for-a-calmer-week"
+    },
+    {
+      "kind": "form",
+      "heading": "Talk to us",
+      "intro": "Questions about a team plan? We answer within one working day.",
+      "fields": [
+        {
+          "label": "Your name",
+          "name": "your-name",
+          "type": "text",
+          "required": true
+        },
+        {
+          "label": "Work email",
+          "name": "work-email",
+          "type": "email",
+          "required": true
+        },
+        {
+          "label": "Message",
+          "name": "message",
+          "type": "textarea",
+          "required": true
+        }
+      ],
+      "submit": "Send message",
+      "source": "2-contact.json",
+      "id": "b6",
+      "anchor": "talk-to-us"
+    }
+  ],
+  "files": [
+    {
+      "path": "1-landing.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "2-contact.json",
+      "kind": "json",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

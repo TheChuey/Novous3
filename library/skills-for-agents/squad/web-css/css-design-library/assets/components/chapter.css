@@ -1,0 +1,8 @@
+.np-chapter-title { margin-bottom: var(--np-space-5); font-size: var(--np-step-3); text-align: center; }
+.np-chapter-art { width: min(100%, 26rem); margin: 0 auto var(--np-space-6); }
+.np-chapter-art img { width: 100%; border-radius: var(--np-radius); }
+.np-chapter > p { max-width: none; line-height: 1.85; }
+.np-chapter > p:first-of-type::first-letter {
+  float: left; padding: 0.05em 0.12em 0 0;
+  font-family: var(--np-font-heading); font-size: 3.4em; font-weight: 700; line-height: 0.85; color: var(--np-primary);
+}

@@ -1,0 +1,179 @@
+{
+  "page_type": "dashboard",
+  "name": "Dashboard",
+  "title": "Sales Overview",
+  "lang": "en",
+  "content_source": "starter",
+  "layout": {
+    "name": "sidebar",
+    "description": "a header across the top, a sidebar of links beside the main area, and a footer",
+    "regions": [
+      "header",
+      "sidebar",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "placements": [
+    {
+      "id": "p1",
+      "component": "site-header",
+      "region": "header",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p2",
+      "component": "sidebar-nav",
+      "region": "sidebar",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p3",
+      "component": "site-footer",
+      "region": "footer",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p4",
+      "component": "page-title",
+      "region": "main",
+      "block": "intro",
+      "role": "title"
+    },
+    {
+      "id": "p5",
+      "component": "stat-cards",
+      "region": "main",
+      "block": "b1",
+      "role": "content"
+    },
+    {
+      "id": "p6",
+      "component": "data-table",
+      "region": "main",
+      "block": "b2",
+      "role": "content"
+    },
+    {
+      "id": "p7",
+      "component": "data-table",
+      "region": "main",
+      "block": "b3",
+      "role": "content"
+    },
+    {
+      "id": "p8",
+      "component": "bar-list",
+      "region": "main",
+      "block": "b3",
+      "role": "derived"
+    },
+    {
+      "id": "p9",
+      "component": "data-table",
+      "region": "main",
+      "block": "b4",
+      "role": "content"
+    }
+  ],
+  "nav": [
+    {
+      "text": "Key figures",
+      "href": "#key-figures"
+    },
+    {
+      "text": "Recent activity",
+      "href": "#recent-activity"
+    },
+    {
+      "text": "Monthly sales",
+      "href": "#monthly-sales"
+    },
+    {
+      "text": "Sales by region",
+      "href": "#sales-by-region"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "bg": "#f3f5fa",
+      "surface": "#ffffff",
+      "surface-2": "#eef1f7",
+      "text": "#1b2232",
+      "muted": "#556072",
+      "border": "#dde2ec",
+      "primary": "#4338ca",
+      "primary-contrast": "#ffffff",
+      "accent": "#0369a1",
+      "accent-contrast": "#ffffff",
+      "success": "#15803d",
+      "danger": "#b91c1c",
+      "shadow": "0 1px 2px rgba(16, 24, 40, 0.06), 0 6px 20px rgba(16, 24, 40, 0.06)"
+    },
+    "dark": {
+      "bg": "#0d1220",
+      "surface": "#151c2e",
+      "surface-2": "#1c2539",
+      "text": "#e7eaf3",
+      "muted": "#a3acc0",
+      "border": "#2a3550",
+      "primary": "#a5b4fc",
+      "primary-contrast": "#10162a",
+      "accent": "#7dd3fc",
+      "accent-contrast": "#0d1220",
+      "success": "#4ade80",
+      "danger": "#f87171",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.35)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "compact",
+    "base_px": 15,
+    "ratio": 1.2,
+    "line_height": 1.55,
+    "steps": {
+      "-1": "0.781rem",
+      "0": "0.938rem",
+      "1": "1.125rem",
+      "2": "1.350rem",
+      "3": "1.620rem",
+      "4": "1.944rem",
+      "5": "2.333rem"
+    }
+  },
+  "shape": {
+    "radius": "14px"
+  },
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle",
+    "table-sort"
+  ],
+  "files": {
+    "css": [
+      "css/base.css",
+      "css/layout.css",
+      "css/components.css"
+    ],
+    "js": [
+      "js/main.js",
+      "js/behaviours.js"
+    ]
+  },
+  "notes": [
+    "the page shows the starter content: replace it by running the squad with your own content folder"
+  ]
+}

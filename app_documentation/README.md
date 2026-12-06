@@ -12,8 +12,9 @@ interfaces, schemas, and service logic.
 | `orchestration/` | Squad runs (ordered and Lead-driven), the CodeBuilder pipeline, and telemetry |
 | `squads/` | Squad definitions, squad folders (`library/squads/<id>/squad.json`) and the builder's save |
 | `novous_steps/` | Python checks on what models produce: tool specs read from docstrings, input/output/claims checks, the micro agent ↔ Python bridge, and the built-in pipeline steps (Check citations, Build references). Standard library only; Novous imports `novous_steps.interface` |
-| `micro_agents/` | Micro agents: small one-job LLM helpers (YAML definitions in `library/micro_agents/`) attached to sub-agents and the Lead, and the micro tools in `micro_agents/micro_tools/`. Novous imports `micro_agents.interface` |
-| `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders |
+| `micro_agents/` | Micro agents: small one-job LLM helpers (YAML definitions in `library/micro_agents/`) attached to sub-agents and the Lead, and the micro tools in `micro_agents/micro_tools/`. Workers and testers among them run skill commands. Novous imports `micro_agents.interface` |
+| `squad_skills/` | Skills for agents: fixed Python scripts in `library/skills-for-agents/` that agents and micro agents run with `run_skill` instead of writing code; the call checks, the working folders, the RESULT-line status and the folder windows. Standard library and PyYAML only; Novous imports `squad_skills.interface` |
+| `library/` | The agent library: agents (`.md`) and sub-agents (`.yaml`) in subfolders, plus extra source folders. `library/skills-for-agents/` holds the skills, which are not agents |
 | `ragMemory/` | Doorway to the standalone RAG-Memory app (`C:\Rag-memory`): knowledge functions and `/api/rag/*` forwarded to its daemon |
 | `mcpServers/` | MCP client: tools found on MCP servers (such as RAG-Memory's) join the tool catalog |
 | `scratchpadMemory/` | General, coding, and run-scoped scratchpad data |
@@ -58,12 +59,20 @@ A squad runs in one of two patterns.
   - A checker's fail fails the task with the exact reasons. The Lead can send the sub-agent back, and
     the sub-agent is shown the reasons.
   - An editor's checked edit becomes the work.
+  - Workers (micro agents that do a job with skill commands) run first, one at a time; a worker that did
+    not pass fails the task.
   - The Lead's micro pairs run on every result, and both answers go into the Lead's notes.
   - Every result is posted to the squad scratchpad as kind `check`, with the tools that ran.
   - See [Micro agents](#micro-agents) below.
+- **Skills:** a sub-agent with skills runs fixed commands with `run_skill`. See
+  [Skills for agents](#skills-for-agents) below.
+  - **What the Lead sees:** each command's own RESULT line, under "Skill results (run by Novous)". A
+    reply that quotes a RESULT line no command printed fails the task.
+  - **`required_commands`:** a member whose reply came before its listed commands ran gets one retry that
+    names the exact call. A second miss fails the task.
 - **Live evidence:** every tool call's result is kept as it happens, with its arguments and the agent,
   in `TOOL_EVIDENCE`. The Novous steps and micro agents check against it, never against what a model
-  says it found.
+  says it found. A micro agent's skill calls are kept as the agent `micro:<id>`.
 - **The spec:** [../orchestration/LEAD_ORCHESTRATION.md](../orchestration/LEAD_ORCHESTRATION.md)
   covers the decision format, the controls and the builder.
 
@@ -100,6 +109,11 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
   - The save renames its file and keeps every setting in it. The old file moves to `library/.trash`.
   - Agents whose files live outside the folder, built-in squads, and agents another squad also uses
     keep their id.
+  - **Skills:** a sub-agent's **Skills** picker ticks skills from `squad/` and `subagents/`. The canvas
+    shows "· n skills" under it. An unknown skill, or a skill on the Lead, is flagged and refused on
+    save. `required_commands` is kept on save but is set in the agent's YAML; the builder cannot edit it
+    yet.
+  - **Run folders** (squad inspector): the output folder and assets path the squad's last run used.
 - **Squad Prompt Starter:** clicking an agent (or the toolbar's **Squad Starter**) opens a pop-up for
   designing the Lead and its sub-agents, with the prompt in the Monaco editor.
   - **Roster:** the Lead, then the sub-agents that report to it. Clicking one switches to it.
@@ -145,6 +159,10 @@ definition and the registration, next to the Lead (`.md`) and its sub-agents (`.
   - Until then, unsaved work is kept as a draft (`.builder-draft.json`, gitignored).
   - The draft is restored when the squad is reopened, even while the squad is still incomplete.
 - **Test run:** saves if needed, starts the run and opens the live squad scratchpad.
+  - **A squad whose members have skills** asks in two windows for the output folder and the assets path
+    before any agent works.
+  - **A squad where a member has `choose_project_folder`** asks no question at the start: that member
+    opens the folder window during its own turn.
 - **Scratchpad** (under the squad list): the Chat Console's **View scratchpad**, **Save scratchpad**
   and **Clear scratchpad** buttons for the agent scratchpad, built from the same shared module
   (`agent_scratchpad.js`).
@@ -174,8 +192,15 @@ The code is the `micro_agents/` component; its README covers the details.
 
 - **Definitions** are YAML files: shared ones in `library/micro_agents/<id>.yaml`, a squad's own in
   `library/squads/<id>/micro/`. New ones start from `_template.yaml`, the generic micro agent prompt.
-  - **Roles:** `checker` (pass, fail or unclear, with exact quotes), `editor` (a rewrite that may not
-    add facts) and `finder` (finds something with a tool).
+  - **Roles:**
+    - `checker`: pass, fail or unclear, with exact quotes;
+    - `editor`: a rewrite that may not add facts;
+    - `finder`: finds something with a tool;
+    - `worker`: does one job by running 1 or 2 skill commands.
+  - **Testers:** a checker with `skills` and `commands` is a tester. It runs its commands, then judges
+    their output.
+  - **Status from the skill:** for a worker or a tester, Python takes the status from each command's
+    own RESULT line, never from the model.
   - **Built-ins:** tool-call tester, fact checker, citation checker, code reviewer, editor.
   - A failed check is sent back once; after two tries the item ends in error.
 - **In a squad:**
@@ -209,13 +234,96 @@ The code is the `micro_agents/` component; its README covers the details.
     references in the reason to come from evidence rather than the member's own result. Passing
     evidence quotes are shown to the Lead but are not added to the work saved by Save to file.
   - Novous gives each micro tool the run's evidence (`ctx`); the model passes only the other arguments.
-- **Maker:** **New micro agent…** (canvas menu or Inventory) opens a YAML editor with **Validate**, the
-  prompt it gets, its tools with **View Python code**, **Test** on pasted text, and **Save** to the
-  shared library or to the squad.
+- **Maker:** **New micro agent…** (canvas menu or Inventory) opens a YAML editor with:
+  - **Validate**;
+  - the prompt it gets. A worker's preview is its command prompt, with the exact `run_skill` calls;
+  - its tools, with **View Python code**;
+  - **Test** on pasted text;
+  - **Save**, to the shared library or to the squad.
 
-The Python Flask squad in `library/squads/python-flask-squad/` uses an external local Flask skills
-script and a shared interpreter with Flask and Ruff. Its definitions therefore need that local
-script and environment to be available before the squad can run on another machine.
+  **Skill commands: make it a worker or a tester** picks a role, a skill (from `squad/` and
+  `micro-agents/`) and up to 2 of its commands, and puts them in the YAML.
+
+The Python Flask squad that first proved the fixed-command approach was moved to
+`library/.trash/python-flask-squad-20261204-074510` on 2026-12-04. Its lessons are in
+[FLASK_SQUAD_LEARNINGS.md](FLASK_SQUAD_LEARNINGS.md). Skills for agents turned the approach into a
+Novous feature.
+
+## Skills for agents
+
+A **skill** is a folder of fixed Python scripts plus a `SKILL.md`. An agent runs the scripts' commands
+with the `run_skill` tool. It never writes, copies or sees their code.
+- **The user's guide:** [../library/skills-for-agents/readme-skills.md](../library/skills-for-agents/readme-skills.md),
+  which covers how to use skills and how to write one.
+- **The component:** [../squad_skills/README.md](../squad_skills/README.md).
+
+- **Where skills live:** `library/skills-for-agents/<kind>/<category>/<skill>/`. The kind folder says who
+  may use the skill:
+
+  | Kind folder | Who may use it |
+  | --- | --- |
+  | `squad/` | sub-agents, Markdown agents and micro agents |
+  | `subagents/` | sub-agents |
+  | `agents/` | Markdown agents |
+  | `micro-agents/` | micro agents |
+
+  The Lead never has skills.
+- **What the agent gets:** listing skills under `skills:` gives the agent the `run_skill` tool and a
+  "## Skills" prompt section, with the exact call of every command.
+- **Every call:**
+  1. Python checks the call.
+  2. Novous copies the run's assets into the skill's `input/` and the work so far into its `output/`.
+  3. The command runs in CodeBuilder's process.
+  4. What it wrote is copied back to the run's output folder.
+
+  The status is PASS only for a first line `RESULT: PASS`, an exit code of 0 and no timeout.
+- **`works_in: output-folder` skills** run in the run's folder itself instead. Work such as a `.venv`
+  cannot be copied. The folder must be a full path outside Novous.
+- **The folders of a run:**
+  - **Two windows at the start:** the output folder, then the assets path ("No assets" is allowed).
+  - **The `choose_project_folder` tool:** a member opens the folder window in its own turn instead.
+    Novous writes the chosen path to the squad notepad as that member's note "Project folder".
+  - **The `choose_assets_folder` and `ask_user_choice` tools:** members can ask for content and a
+    choice during their turns; scripted runs can supply choices through `parameters.choices`.
+  - **Scripted runs** pass `parameters.output_folder` and `parameters.assets_folder`.
+  - **The last paths** are kept per squad in `orchestration/data/skill_paths.json`, which is private.
+- **Testing a skill:** each skill's `tests/cases.json` runs from Inventory → Skills for agents →
+  **Test**, and in pytest.
+- **Built-in skills:**
+  - `python-project` checks;
+  - `project-assets`;
+  - `markdown-report`;
+  - `project-setup`;
+  - `python-venv`;
+  - `requirements`: installs whatever the project's `requirements.txt` lists;
+  - `pywebview-install`;
+  - `pywebview-webpage`.
+  The library also includes web design, HTML, CSS and JavaScript skills and matching validation skills.
+- **Routes:**
+  - `/api/skills-for-agents`;
+  - `/api/skills-for-agents/{kind}/{category}/{skill}`, with `/code` and `/test`;
+  - `/api/skill-paths/{squad_id}`.
+
+**The Skill Software Squad** ([../library/squads/skill-software-squad/](../library/squads/skill-software-squad/))
+is the first squad built only from skills:
+1. **Project Agent:** chooses the folder and starts the project.
+2. **Environment Agent:** creates the `.venv`. Its worker micro agent installs `requirements.txt`, and
+   its tester verifies it.
+3. **Webpage Builder:** builds a pywebview page from the skill's example. A tester opens the page in a
+   hidden window.
+
+Open the result with `.venv\Scripts\python app.py` in the project folder. Plain `python` is the
+global interpreter, which has no pywebview, by design.
+
+**The Webpage Developer Squad** ([../library/squads/webpage-developer-squad/](../library/squads/webpage-developer-squad/))
+uses a Lead-driven pipeline to choose a project and page style, design the page, and build its HTML,
+CSS and JavaScript. Attached micro agents build components and check the design and resulting page.
+It can use supplied content or starter content for several page types.
+
+What changed and what was learned from 2026-12-01 to 2026-12-05 is in
+[CHANGES_2026-12-01_to_2026-12-05.md](CHANGES_2026-12-01_to_2026-12-05.md). Everything learned building
+the squad, and a recipe for the next skills squad, is in
+[SKILL_SOFTWARE_SQUAD_LEARNINGS.md](SKILL_SOFTWARE_SQUAD_LEARNINGS.md).
 
 ## Memory and context
 
@@ -329,6 +437,7 @@ by purpose:
 | `library/squads/<squad>/` | A squad's `squad.json`, its lead agent and its member sub-agents |
 | `library/agents/<name>/` | A standalone agent plus the sub-agents it calls |
 | `library/uncategorized/` | New prompts that are not filed yet (the default save location) |
+| `library/skills-for-agents/` | Skills (not agents): the library scanner skips it, like `micro_agents/` and `micro/` folders |
 
 Agent and sub-agent ids are global, so a file can be moved between folders
 without breaking any squad or `call_subagent` reference. A sub-agent used in
@@ -351,7 +460,7 @@ drive the "new since last sync" markers.
 ## Inventory
 
 The Inventory (the **Inventory** tab, or the standalone `/inventory` page;
-`?section=tools|toollib|library|subagent|micro|sources` opens a section) brings
+`?section=tools|toollib|library|subagent|micro|skills|sources` opens a section) brings
 together:
 
 - **Tools**: the tool catalog with who uses each tool (including micro agents), an **Attach to…**
@@ -367,6 +476,9 @@ together:
   - **Micro agents:** each with its role, job, tools (*runs every time* marks `always_run`), and the
     squads and agents it is attached to. **View / edit YAML**, **Test…** and **New micro agent…** open
     the maker.
+- **Skills for agents**: every skill by kind and category, with its commands and any problems.
+  **View skill** shows `SKILL.md`, the test cases and the scripts. **Test** runs the skill's
+  `tests/cases.json` in throwaway folders.
 - **Sources**: the built-in library, shown folder by folder, and the extra
   library sources, which can be added or removed.
 
@@ -419,6 +531,15 @@ node --test tests/*.mjs
 
 The second command runs the browser-side logic tests (pipeline model, context-window model,
 Prompt Starter helpers, tool categories).
+
+pytest also runs every built-in skill's `tests/cases.json` through real CodeBuilder
+(`tests/test_squad_skills_runtime.py`). `conftest.py` keeps pytest from collecting files under
+`library/`.
+
+A focused run on 2026-12-05 passed 97 Python tests, with 57 setup errors because an existing
+`css-design-library/output/site` folder was inaccessible to the skills-library copy fixture.
+The pipeline-model Node tests passed (23 tests). The focused run excluded the built-in skill
+case runner, webpage browser chains and real virtual-environment creation.
 
 See [the orchestration guide](../orchestration/README_orchestration.md) for
 workflow details and API behavior. The dated files in this directory are

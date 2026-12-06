@@ -32,12 +32,14 @@ import yaml
 from core_engine import logic_library_sources as library_sources
 from core_engine import logic_context_window as context_window
 from core_engine.logic_core_engine import (
+    PROFILE_HOOKS,
     ROUNDS_EXHAUSTED_REPLY,
     TOOL_RESULT_HOOKS,
     Agent,
     AgentTurnStopped,
     agent_library,
     apply_model_limits,
+    current_agent_id,
     reset_current_session_id,
     serialized_ollama_chat,
     set_current_session_id,
@@ -45,6 +47,7 @@ from core_engine.logic_core_engine import (
 )
 from novous_steps import interface as novous_steps
 from micro_agents import interface as micro_agents
+from squad_skills import interface as squad_skills
 from modelProfiles.logic_modelProfiles import model_profiles
 from core_engine.schemas_core_engine import AgentProfile
 from orchestration.schemas_orchestration import (
@@ -93,6 +96,11 @@ class AgentOutputValidationError(RuntimeError):
 class RequiredToolNotCalled(RuntimeError):
     """Raised when a squad member with ``require_tool_call`` kept replying without calling its tools,
     after its in-turn correction and one fresh retry; the reply is discarded and the task fails."""
+
+
+class RequiredCommandNotRun(RuntimeError):
+    """Raised when a squad member with ``required_commands`` replied without running one of them, after
+    one fresh retry that named the exact call; the reply is discarded and the task fails."""
 
 
 class MemberBlocked(RuntimeError):
@@ -1743,6 +1751,21 @@ class MicroAgentsHost:
     def tool_exists(self, name: str) -> bool:
         return name in micro_agents.MICRO_TOOLS or steps_host.tool_function(name) is not None
 
+    # --- Skills (a worker's or a tester's commands, through skills_host) ---
+
+    @staticmethod
+    def skill_check(skills: list[str], commands: list[str]) -> list[str]:
+        return skills_host.micro_skill_problems(skills, commands)
+
+    @staticmethod
+    def skill_prompt(skills: list[str], commands: list[str]) -> str:
+        return skills_host.micro_skill_prompt(skills, commands)
+
+    @staticmethod
+    def run_skill(micro_id: str, skills: list[str], commands: list[str], script: str, command: str, args: Any) -> str:
+        """Outside a run (the Test panel): the folders are asked for once, as for an agent in a chat."""
+        return skills_host.run_for_micro("", micro_id, skills, commands, script, command, args)
+
     def for_run(self, trace_id: str, agent: str, turn: list) -> "_RunMicroHost":
         """A host bound to one sub-agent's turn: its micro tools see that turn and the whole run."""
         return _RunMicroHost(self, trace_id, agent, list(turn))
@@ -1762,7 +1785,7 @@ class MicroAgentsHost:
         return [self.LIBRARY] + ([self.root(squad_id)] if squad_id else [])
 
     def definitions(self, squad_id: str | None = None) -> dict[str, Any]:
-        return micro_agents.load(self.roots(squad_id), self.tool_exists)
+        return micro_agents.load(self.roots(squad_id), self.tool_exists, self.skill_check)
 
     def detail(self, defn: Any) -> dict[str, Any]:
         path = Path(defn.path) if defn.path else None
@@ -1770,6 +1793,7 @@ class MicroAgentsHost:
                 "model": defn.model or self.default_model, "tools": defn.tools, "input": defn.input,
                 "max_items": defn.max_items, "policy": {**novous_steps.POLICY, **defn.policy},
                 "always_run": list(defn.always_run), "fail_when": list(defn.fail_when), "quotes_from": defn.quotes_from,
+                "skills": list(defn.skills), "commands": list(defn.commands),
                 "scope": "library" if path and path.parent == self.LIBRARY else "squad",
                 "yaml": path.read_text(encoding="utf-8") if path and path.is_file() else micro_agents.to_yaml(defn)}
 
@@ -1777,10 +1801,18 @@ class MicroAgentsHost:
         return [self.detail(defn) for defn in self.definitions(squad_id).values()]
 
     def prompt_of(self, defn: Any) -> str:
-        return micro_agents.build_prompt(defn, {tool: self.tool_spec(tool) for tool in defn.tools})
+        """The prompt the micro agent's model gets. A worker gets only its command prompt (with the exact
+        run_skill calls); a tester gets that first, then its checker prompt to judge the commands' output."""
+        prompt = micro_agents.build_prompt(defn, {tool: self.tool_spec(tool) for tool in defn.tools})
+        if not getattr(defn, "commands", None):
+            return prompt
+        commands = micro_agents.command_prompt(defn, self.skill_prompt(defn.skills, defn.commands))
+        if defn.role == "worker":
+            return commands
+        return f"{commands}\n\n--- When every command passed, it judges their output with this prompt ---\n\n{prompt}"
 
     def validate(self, text: str) -> dict[str, Any]:
-        result = micro_agents.validate_text(text, self.tool_exists)
+        result = micro_agents.validate_text(text, self.tool_exists, self.skill_check)
         defn = result.pop("definition")
         result["prompt"] = self.prompt_of(defn) if defn else ""
         result["tools"] = [{"name": tool, "micro": tool in micro_agents.MICRO_TOOLS,
@@ -1789,10 +1821,10 @@ class MicroAgentsHost:
         return result
 
     def save(self, micro_id: str, text: str, squad_id: str | None = None) -> dict[str, Any]:
-        result = micro_agents.validate_text(text, self.tool_exists)
+        result = micro_agents.validate_text(text, self.tool_exists, self.skill_check)
         if result["ok"] and result["definition"].id != micro_id:
             raise ValueError(f"The YAML's id is '{result['definition'].id}', not '{micro_id}'.")
-        defn, warnings = micro_agents.save_text(text, self.root(squad_id), self.tool_exists)
+        defn, warnings = micro_agents.save_text(text, self.root(squad_id), self.tool_exists, self.skill_check)
         return {**self.detail(defn), "warnings": warnings}
 
     def delete(self, micro_id: str, squad_id: str | None = None) -> bool:
@@ -1861,7 +1893,7 @@ class MicroAgentsHost:
         from dataclasses import asdict
 
         if text:
-            result = micro_agents.validate_text(text, self.tool_exists)
+            result = micro_agents.validate_text(text, self.tool_exists, self.skill_check)
             if not result["ok"]:
                 raise ValueError("\n".join(result["problems"]))
             defn = result["definition"]
@@ -1906,6 +1938,21 @@ class _RunMicroHost:
         if name in micro_agents.MICRO_TOOLS:
             return micro_agents.call_micro_tool(name, args, self.base.context(self.turn, tool_results(self.trace_id)))
         return self.base.call_tool(name, args)
+
+    def skill_prompt(self, skills: list[str], commands: list[str]) -> str:
+        return self.base.skill_prompt(skills, commands)
+
+    def run_skill(self, micro_id: str, skills: list[str], commands: list[str], script: str, command: str,
+                  args: Any) -> str:
+        """In this run's folders; the result joins this turn's tool results, so the micro agents that run
+        after it (a tester's audit_tool_calls) see the command too."""
+        content = skills_host.run_for_micro(self.trace_id, micro_id, skills, commands, script, command, args)
+        try:
+            args_text = json.dumps({"script": script, "command": command, "args": args}, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            args_text = str(args)
+        self.turn.append(novous_steps.ToolResult("run_skill", content, args_text, f"micro:{micro_id}"))
+        return content
 
 
 micro_host = MicroAgentsHost()
@@ -1954,6 +2001,10 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
     if defn is None:
         out["error"] = f"There is no micro agent definition '{micro_id}'."
         return json.dumps(out, ensure_ascii=False)
+    if defn.commands:
+        out["error"] = (f"'{micro_id}' runs skill commands by itself after your turn; it does not check drafts. "
+                        "Reply with your result.")
+        return json.dumps(out, ensure_ascii=False)
     items = micro_agents.items_for(defn, str(draft or ""), "", [(r.tool, r.content) for r in turn], micro_host.known_tools())
     if not items:
         out["error"] = f"Nothing in the draft for it to check (it checks: {defn.input})."
@@ -1966,6 +2017,698 @@ def ask_micro_agent(micro_id: str, draft: str) -> str:
                           "\n".join(f"{f['item']}: {f['status']} — {f['reason']}" for f in out["findings"]) or "(no findings)")
     out["tools_used"] = sorted({use for item in result.items for use in tools_text(item)})
     return json.dumps(out, ensure_ascii=False)
+
+
+# --- Squad skills (squad_skills component): fixed scripts an agent runs with run_skill ----------------
+
+SQUAD_SKILLS_ROOT = COMPONENT_ROOT.parent / "library" / "skills-for-agents"
+# The output folder and assets path each squad (or chat agent) used last, offered again next run (private data).
+SKILL_PATHS_FILE = COMPONENT_ROOT / "data" / "skill_paths.json"
+PICK_FOLDER_TIMEOUT_S = 300
+MAX_ASSETS_LISTED = 40
+# The final answer of a run whose agents have skills when the user gave no folders; the reason follows.
+RUN_STOPPED_NO_FOLDERS = "The run was stopped before any agent worked: its agents run skills, and"
+
+
+class MemberMisreportedSkill(RuntimeError):
+    """A Lead squad member with skills quoted a RESULT line that none of its skill commands printed in the
+    task; the reply is discarded and the task fails with the lines that were really printed."""
+
+
+class SkillsHost:
+    """What Novous gives the squad_skills component: where the skills are, each run's folders (the output
+    folder and the assets path the user gives in two windows when a run starts), and CodeBuilder to run a
+    command in its own process."""
+
+    root = SQUAD_SKILLS_ROOT
+    paths_file = SKILL_PATHS_FILE
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # The run folders skill commands work from: by trace id (a run) or "agent:<id>" (an agent in a chat).
+        self._folders: dict[str, squad_skills.Folders] = {}
+        # Lead runs whose project folder an agent chooses with choose_project_folder, by trace id:
+        # {"key": the squad's last-paths key, "label", "given": the run's parameters, "by": [agent ids]}.
+        self._deferred: dict[str, dict[str, Any]] = {}
+        # Each Lead run's parameters (scripted answers to the windows: output_folder, assets_folder, choices),
+        # and the runs (or chat agents) whose content folder was asked for with choose_assets_folder.
+        self._parameters: dict[str, dict[str, Any]] = {}
+        self._assets_asked: set[str] = set()
+
+    # --- The library ------------------------------------------------------------------------------
+
+    def library(self) -> list[squad_skills.Kind]:
+        return squad_skills.scan(self.root)
+
+    def find(self, ids: Any, agent_kind: str = "") -> tuple[list[squad_skills.Skill], list[str], list[str]]:
+        """(usable skills, unknown ids, ids in a kind folder this kind of agent may not use)."""
+        return squad_skills.find(self.root, squad_skills.skill_ids(ids), agent_kind)
+
+    def skill(self, skill_id: str) -> squad_skills.Skill | None:
+        return squad_skills.all_skills(self.root).get(str(skill_id or "").strip("/"))
+
+    # --- Agents -----------------------------------------------------------------------------------
+
+    @staticmethod
+    def agent_kind(meta: dict[str, Any]) -> str:
+        """"subagent" for a YAML sub-agent, "agent" for a Markdown agent (their skill folders differ)."""
+        return "subagent" if str((meta or {}).get("type") or "") == "subagent" else "agent"
+
+    def apply_to_profile(self, profile: AgentProfile, meta: dict[str, Any]) -> None:
+        """An agent file's skills: the run_skill tool (kept under the model's tool cap) and the
+        "## Skills" section with the exact call of every command. Safe to apply twice."""
+        ids = squad_skills.skill_ids(meta.get("skills") if isinstance(meta, dict) else None)
+        if not ids:
+            return
+        skills, unknown, refused = self.find(ids, self.agent_kind(meta))
+        profile.extras["skills"] = [skill.id for skill in skills]
+        if unknown:
+            profile.extras["skills_unknown"] = unknown
+        if refused:
+            profile.extras["skills_refused"] = refused
+        section = squad_skills.prompt_section(skills)
+        if not section or profile.mode != "agent":
+            return
+        if "run_skill" not in profile.tools:
+            profile.tools = [*profile.tools, "run_skill"]
+        pinned = [str(tool) for tool in profile.extras.get("pinned_tools") or []]
+        if "run_skill" not in pinned:
+            profile.extras["pinned_tools"] = [*pinned, "run_skill"]
+        if "\n## Skills\n" not in f"\n{profile.system_prompt}":
+            # An agent with no tools of its own was told it has none; it has run_skill now.
+            parts = [part for part in profile.system_prompt.split("\n\n") if not part.startswith("NO TOOLS:")]
+            profile.system_prompt = "\n\n".join([*parts, section]).strip()
+
+    # --- Folders ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def squad_key(squad_id: str) -> str:
+        """The key a squad's last-used paths are kept under ("agent:<id>" is a chat agent's)."""
+        return f"squad:{squad_id}"
+
+    def last_paths(self, key: str) -> dict[str, str]:
+        """{"output", "assets"} the squad (or "agent:<id>") used last; empty strings when never asked."""
+        try:
+            data = json.loads(self.paths_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        entry = data.get(key) if isinstance(data, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
+        return {"output": str(entry.get("output") or ""), "assets": str(entry.get("assets") or "")}
+
+    def remember(self, key: str, output: str, assets: str) -> None:
+        if not key:
+            return
+        with self._lock:
+            try:
+                data = json.loads(self.paths_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            data[key] = {"output": output, "assets": assets, "at": _now()}
+            try:
+                _write_json_atomic(self.paths_file, data)
+            except OSError:
+                pass  # only a convenience: the next run simply asks without a suggestion
+
+    @staticmethod
+    def asset_files(folder: str) -> list[dict[str, Any]]:
+        """The files of an assets folder, as the skills will get them in input/ (tool folders left out)."""
+        root = Path(folder) if folder else None
+        if root is None or not root.is_dir():
+            return []
+        skip = {".git", "__pycache__", ".venv", "venv", "env", "node_modules"}
+        files = []
+        for path in sorted(root.rglob("*")):
+            if len(files) > 2000:
+                break
+            rel = path.relative_to(root)
+            if path.is_file() and not path.is_symlink() and not skip.intersection(rel.parts):
+                files.append({"path": rel.as_posix(), "bytes": path.stat().st_size})
+        return files
+
+    def start_run(self, key: str, folders: squad_skills.Folders) -> None:
+        with self._lock:
+            self._folders[key] = folders
+
+    def end_run(self, key: str) -> None:
+        with self._lock:
+            self._folders.pop(key, None)
+            self._deferred.pop(key, None)
+            self._parameters.pop(key, None)
+            self._assets_asked.discard(key)
+
+    def set_parameters(self, trace_id: str, parameters: dict[str, Any] | None) -> None:
+        """A Lead run's parameters, for the windows its members open (a scripted run answers them there)."""
+        with self._lock:
+            self._parameters[trace_id] = dict(parameters or {})
+
+    def _turn(self) -> dict[str, Any]:
+        """Who is asking, in which run: trace id, agent, the run-folders key, the squad's last-paths key, the
+        label the windows use, and the run's parameters."""
+        context = telemetry_bus.current_context()
+        trace_id, agent = context if context else ("", "")
+        agent = agent or current_agent_id() or ""
+        waiting = self.deferred(trace_id) if trace_id else None
+        with self._lock:
+            given = dict(self._parameters.get(trace_id) or {}) if trace_id else {}
+        if waiting:
+            given = {**given, **waiting["given"]}
+        squad = (squad_scratchpad.get(trace_id) or {}) if trace_id else {}
+        squad_id = str(squad.get("squad_id") or "")
+        paths_key = waiting["key"] if waiting else (SkillsHost.squad_key(squad_id) if squad_id else f"agent:{agent}")
+        label = waiting["label"] if waiting else (f"the squad {squad_id}" if squad_id else (agent or "this agent"))
+        return {"trace_id": trace_id, "agent": agent, "key": trace_id or f"agent:{agent}", "waiting": waiting,
+                "paths_key": paths_key, "label": label, "given": given}
+
+    def defer_folders(self, trace_id: str, key: str, label: str, given: dict[str, Any] | None,
+                      by: list[str]) -> None:
+        """A Lead run whose project folder is chosen by one of its agents (with choose_project_folder),
+        not in the windows at the start of the run."""
+        with self._lock:
+            self._deferred[trace_id] = {"key": key, "label": label, "given": dict(given or {}), "by": list(by)}
+
+    def deferred(self, trace_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._deferred.get(trace_id)
+
+    def folders_for(self, key: str) -> squad_skills.Folders | None:
+        with self._lock:
+            return self._folders.get(key)
+
+    @staticmethod
+    def _window(args: list[str], what: str) -> tuple[str, str]:
+        """Run a window script in its own process (never in a server thread): (stdout, problem)."""
+        import subprocess
+        import sys
+
+        try:
+            done = subprocess.run([sys.executable, *args], capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=PICK_FOLDER_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return "", f"No {what} was given within {PICK_FOLDER_TIMEOUT_S // 60} minutes."
+        except OSError as exc:
+            return "", f"The {what} window could not start: {exc}"
+        return done.stdout, ""
+
+    @staticmethod
+    def pick_folder(title: str, initial: str = "") -> tuple[str | None, str]:
+        """The output-folder window: (folder or None, why none). The user has PICK_FOLDER_TIMEOUT_S to answer."""
+        stdout, problem = SkillsHost._window(squad_skills.pick_folder_args(title, initial), "output folder")
+        return (None, problem) if problem else squad_skills.read_picked(stdout)
+
+    @staticmethod
+    def ask_assets(title: str, initial: str = "") -> tuple[bool, str, str]:
+        """The assets window, where the user types (or browses to) the folder of assets the agents can use:
+        (answered, path or "" for no assets, message)."""
+        stdout, problem = SkillsHost._window(squad_skills.ask_path_args(
+            title, "Folder with the assets the agents can use to build with. It is copied into each skill's "
+                   "input/ folder before every command. Leave it empty, or choose No assets, to run without.",
+            initial), "assets path")
+        return (False, "", problem) if problem else squad_skills.read_path(stdout)
+
+    @staticmethod
+    def confirm_destination(title: str, initial: str = "") -> tuple[str | None, str]:
+        """The project folder window: the user types (or browses to) a folder, Check runs check_destination in
+        the window, and "Create here" / "Use this folder" confirms it. The window makes nothing.
+        (folder or None, why none)."""
+        stdout, problem = SkillsHost._window(squad_skills.choose_destination_args(
+            title, "The folder for this project. Choose Check: Novous tests the path, the drive, that it can write "
+                   "there and the free space, and says what the folder holds. A new folder is made only when you "
+                   "choose Create here.", initial, [str(COMPONENT_ROOT.parent)]), "project folder")
+        return (None, problem) if problem else squad_skills.read_destination(stdout)
+
+    @staticmethod
+    def ask_folder(title: str, prompt: str, initial: str = "", none_label: str = "") -> tuple[bool, str, str]:
+        """A folder-path window for a member's question: (answered, path or "" for none, message)."""
+        stdout, problem = SkillsHost._window(squad_skills.ask_path_args(title, prompt, initial, none_label), "folder")
+        return (False, "", problem) if problem else squad_skills.read_path(stdout)
+
+    @staticmethod
+    def ask_choice(title: str, question: str, options: list[str], initial: str = "") -> tuple[str | None, str]:
+        """The question window, one radio button per option: (answer or None, why none)."""
+        stdout, problem = SkillsHost._window(squad_skills.ask_choice_args(title, question, options, initial),
+                                             "question")
+        return (None, problem) if problem else squad_skills.read_choice(stdout)
+
+    def choose_folders(self, key: str, label: str, given: dict[str, Any] | None = None
+                       ) -> tuple[squad_skills.Folders | None, str]:
+        """The run's folders: the output folder (window, or "output_folder" given with the run), then the
+        assets path (window prefilled with the last one used, or "assets_folder" given with the run; empty
+        means none). Remembered for next time. (None, why) when the user gave no answer."""
+        given = given or {}
+        last = self.last_paths(key)
+        output = str(given.get("output_folder") or "").strip()
+        if output:
+            if not Path(output).is_absolute():
+                return None, f"The output_folder given with the run must be a full path, not {output!r}."
+        else:
+            start = str(Path(last["output"]).parent) if last["output"] else ""
+            picked, message = self.pick_folder(f"Where should {label} save this run's output?", start)
+            if not picked:
+                return None, message or "No output folder was chosen."
+            output = picked
+        if "assets_folder" in given:
+            assets = str(given.get("assets_folder") or "").strip()
+            if assets and not (Path(assets).is_absolute() and Path(assets).is_dir()):
+                return None, f"The assets_folder given with the run must be an existing folder (full path), not {assets!r}."
+        else:
+            answered, assets, message = self.ask_assets(f"Assets for {label}", last["assets"])
+            if not answered:
+                return None, (message or "The assets window was closed without an answer.") + \
+                    " Choose No assets to run without them."
+        self.remember(key, output, assets)
+        return squad_skills.Folders(output, assets), ""
+
+    def _folders_for_call(self, trace_id: str, agent: str) -> tuple[squad_skills.Folders | None, str]:
+        """The run's folders; outside a Lead run that chose them at its start (a chat, another kind of run)
+        the user is asked once, and the choice is kept for that run or agent."""
+        key = trace_id or f"agent:{agent}"
+        folders = self.folders_for(key)
+        if folders is not None:
+            return folders, ""
+        waiting = self.deferred(trace_id) if trace_id else None
+        if waiting is not None:
+            return None, (f"No project folder has been chosen in this run yet: {' or '.join(waiting['by'])} "
+                          "chooses it with choose_project_folder before any skill command runs.")
+        folders, message = self.choose_folders(f"agent:{agent}", agent or "this agent")
+        if folders is None:
+            return None, message
+        self.start_run(key, folders)
+        return folders, ""
+
+    # --- Running ----------------------------------------------------------------------------------
+
+    @staticmethod
+    def execute(code: str, timeout: float) -> tuple[str, str, int | None, bool, float | None]:
+        """Run code in CodeBuilder's separate process: (stdout, stderr, exit code, timed out, seconds)."""
+        from codebuilder.execution import execute_python_code
+        from codebuilder.schemas_codebuilder import CodeExecutionRequest
+
+        result = execute_python_code(CodeExecutionRequest(
+            code=code, timeout_seconds=float(min(timeout, squad_skills.MAX_TIMEOUT_S))))
+        stuck = result.stuck
+        timed_out = bool(result.timed_out or (stuck is not None and stuck.reason == "timeout"))
+        errors = result.stderr or (stuck.message if stuck is not None else "")
+        return result.stdout, errors, result.return_code, timed_out, result.duration_seconds
+
+    @staticmethod
+    def unsafe_folder(folder: str) -> str:
+        """Why a folder may not be a run's project folder (works_in: output-folder skills write there
+        directly), or "": it must be a full path outside Novous's own folder."""
+        path = Path(str(folder or ""))
+        if not path.is_absolute():
+            return f"The project folder must be a full path, not {str(folder)!r}."
+        home = COMPONENT_ROOT.parent.resolve()
+        target = path.resolve()
+        if target == home or target.is_relative_to(home) or home.is_relative_to(target):
+            return f"The project folder {target} holds Novous itself (or is inside it); choose a folder of its own."
+        return ""
+
+    def run(self, call: squad_skills.SkillCall, folders: squad_skills.Folders) -> squad_skills.SkillResult:
+        """One call through the skill's input/ and output/ working folders; results go to folders.output.
+        A works_in: output-folder skill runs in folders.output itself, which may never be Novous's folder."""
+        if call.skill.in_place:
+            problem = self.unsafe_folder(folders.output)
+            if problem:
+                refused = squad_skills.read_result("", "", None, False, None, call)
+                refused.problem = f"{problem} The command did not run."
+                return refused
+        return squad_skills.run_staged(call, folders, self.execute)
+
+    def run_tool(self, script: str, command: str, args: Any = "") -> str:
+        """run_skill: only the calling agent's own skills, only their listed scripts and commands."""
+        context = telemetry_bus.current_context()
+        trace_id, agent = context if context else ("", "")
+        agent = agent or current_agent_id()
+        refused = squad_skills.SkillResult(squad_skills.ERROR, script=squad_skills.normalise_script(script),
+                                           command=str(command or ""))
+        try:
+            meta, _ = subagent_runner.load_agent(agent) if agent else ({}, "")
+        except Exception:
+            meta = {}
+        skills, _, _ = self.find(meta.get("skills"), self.agent_kind(meta))
+        if not skills:
+            refused.problem = f"run_skill works only for an agent with skills; {agent or 'this agent'} has none."
+            return refused.for_agent()
+        call, problems = squad_skills.check_call(skills, script, command, args)
+        if call is None:
+            refused.problem = " ".join(problems)
+            return refused.for_agent()
+        folders, message = self._folders_for_call(trace_id, agent)
+        if folders is None:
+            refused.problem = f"{message} The command did not run."
+            return refused.for_agent()
+        tools = meta.get("tools") if isinstance(meta.get("tools"), list) else []
+        if "choose_assets_folder" in tools:
+            with self._lock:
+                asked = (trace_id or f"agent:{agent}") in self._assets_asked
+            if not asked:
+                refused.problem = ("Call choose_assets_folder first: it asks the user which folder this command "
+                                   "reads (or none). The command did not run.")
+                return refused.for_agent()
+        return self.run(call, folders).for_agent()
+
+    def choose_project_folder(self) -> str:
+        """choose_project_folder: the folder window opens during the calling agent's turn, and the chosen folder
+        becomes the run's project folder for every skill command. In a squad run Novous writes the exact path
+        to the squad notepad as the agent's note "Project folder". A second call returns the folder chosen."""
+        turn = self._turn()
+        trace_id, agent, key, given = turn["trace_id"], turn["agent"], turn["key"], turn["given"]
+        out: dict[str, Any] = {"status": "error"}
+        chosen = self.folders_for(key)
+        if chosen is not None:
+            return json.dumps({"status": "chosen", "project_folder": Path(chosen.output).as_posix(),
+                               "note": "This run's project folder was already chosen; no window opened."},
+                              ensure_ascii=False)
+        last = self.last_paths(turn["paths_key"])
+        output = str(given.get("output_folder") or "").strip()
+        if not output:
+            picked, message = self.confirm_destination(f"Where should {turn['label']} save this project?",
+                                                       last["output"])
+            if not picked:
+                out["problem"] = (message or "No project folder was chosen.") + " Reply BLOCKED with this reason."
+                return json.dumps(out, ensure_ascii=False)
+            output = picked
+        # The window ran the same checks; they run again here, on what is there now, before anything is made.
+        problem = self.unsafe_folder(output)
+        check: dict[str, Any] = {}
+        if not problem:
+            check = squad_skills.check_destination(output, [COMPONENT_ROOT.parent])
+            problem = "" if check["ok"] else check["problem"]
+        assets = str(given.get("assets_folder") or "").strip()
+        if not problem and assets and not (Path(assets).is_absolute() and Path(assets).is_dir()):
+            problem = f"The assets_folder given with the run must be an existing folder (full path), not {assets!r}."
+        created = False
+        if not problem:
+            try:
+                created = not Path(output).exists()
+                Path(output).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                problem = f"The project folder {output} could not be made: {exc}"
+        if problem:
+            out["problem"] = problem + " Reply BLOCKED with this reason."
+            return json.dumps(out, ensure_ascii=False)
+        folders = squad_skills.Folders(str(Path(output).resolve()), assets)
+        self.remember(turn["paths_key"], folders.output, assets)
+        self.start_run(key, folders)
+        shown = Path(folders.output).as_posix()  # forward slashes: a model copying it has no escapes to get wrong
+        if trace_id and squad_scratchpad.get(trace_id):
+            squad_scratchpad.post(trace_id, agent or "orchestrator", "note", "Project folder", shown)
+        return json.dumps({"status": "chosen", "project_folder": shown, "created": created,
+                           "holds": "new folder" if created else check.get("holds", ""),
+                           "checks": [line for line in check.get("lines", []) if not line.startswith("•")],
+                           "note": ('Saved in the squad notepad as the note "Project folder". Every skill command in '
+                                    "this run works in this folder.")}, ensure_ascii=False)
+
+    @staticmethod
+    def _asker(agent: str) -> str:
+        """The member's name for a window title ("Web Style Selector"), else its id."""
+        try:
+            meta, _ = subagent_runner.load_agent(agent) if agent else ({}, "")
+        except Exception:
+            meta = {}
+        return str((meta or {}).get("name") or agent or "A squad member")
+
+    def choose_assets_folder(self, question: str = "") -> str:
+        """choose_assets_folder: the calling member asks the user, in a window during its own turn, for the folder
+        its skill commands read (NOVOUS_INPUT_DIR), or none. It is asked after the project folder is chosen; the
+        answer becomes the run's assets folder, is remembered for the squad and is written to the squad notepad as
+        the member's note "Assets folder". A scripted run gives "assets_folder" ("" for none) instead."""
+        turn = self._turn()
+        trace_id, agent, key, given = turn["trace_id"], turn["agent"], turn["key"], turn["given"]
+        out: dict[str, Any] = {"status": "error"}
+        folders = self.folders_for(key)
+        if folders is None:
+            waiting = turn["waiting"]
+            who = " or ".join(waiting["by"]) if waiting else "the member that chooses it"
+            out["problem"] = (f"No project folder has been chosen in this run yet: {who} chooses it with "
+                              "choose_project_folder first. No window opened.")
+            return json.dumps(out, ensure_ascii=False)
+        if "assets_folder" in given:
+            answered, assets, message = True, str(given.get("assets_folder") or "").strip(), ""
+        else:
+            prompt = " ".join(str(question or "").split()) or "Which folder holds what this squad should use?"
+            last = self.last_paths(turn["paths_key"])["assets"]
+            answered, assets, message = self.ask_folder(
+                f"{self._asker(agent)} asks", f"{prompt}\n\nType the folder or Browse… to it. Novous only "
+                "reads it: a copy is given to each skill command. Choose No content to go without.",
+                last, "No content")
+        if not answered:
+            out["problem"] = (message or "The window was closed without an answer.") + " Reply BLOCKED with this reason."
+            return json.dumps(out, ensure_ascii=False)
+        if assets:
+            path = Path(assets)
+            if not (path.is_absolute() and path.is_dir()):
+                out["problem"] = f"The content folder must be an existing folder (full path), not {assets!r}. Reply BLOCKED with this reason."
+                return json.dumps(out, ensure_ascii=False)
+            files = self.asset_files(str(path))
+            size = sum(item["bytes"] for item in files)
+            if len(files) > squad_skills.runner.MAX_STAGE_FILES or size > squad_skills.runner.MAX_STAGE_BYTES:
+                out["problem"] = (f"The folder {path} is too big to give to the skill commands ({len(files)} files, "
+                                  f"{size // (1024 * 1024)} MB; at most {squad_skills.runner.MAX_STAGE_FILES} files and "
+                                  f"{squad_skills.runner.MAX_STAGE_BYTES // (1024 * 1024)} MB). Reply BLOCKED with this reason.")
+                return json.dumps(out, ensure_ascii=False)
+            assets = str(path.resolve())
+        else:
+            files = []
+        self.start_run(key, squad_skills.Folders(folders.output, assets))
+        with self._lock:
+            self._assets_asked.add(key)
+        self.remember(turn["paths_key"], folders.output, assets)
+        shown = Path(assets).as_posix() if assets else "none"
+        if trace_id and squad_scratchpad.get(trace_id):
+            squad_scratchpad.post(trace_id, agent or "orchestrator", "note", "Assets folder", shown)
+        return json.dumps({"status": "chosen", "assets_folder": shown if assets else "", "files": len(files),
+                           "note": ('Saved in the squad notepad as the note "Assets folder". Every later skill command '
+                                    "in this run reads it." if assets else
+                                    'The user chose no folder; saved in the squad notepad as the note "Assets folder": '
+                                    "none.")}, ensure_ascii=False)
+
+    def ask_user_choice(self, question: str, options: Any) -> str:
+        """ask_user_choice: the calling member asks the user one question with fixed answers, in a window during
+        its own turn. Novous checks the answer is one of the options and writes "<question>: <answer>" to the
+        squad notepad as the member's note. A scripted run gives parameters.choices[<agent id>] instead."""
+        turn = self._turn()
+        trace_id, agent, given = turn["trace_id"], turn["agent"], turn["given"]
+        out: dict[str, Any] = {"status": "error"}
+        text = " ".join(str(question or "").split())
+        choices = squad_skills.parse_options(options)
+        if not text or len(choices) < 2:
+            out["problem"] = ("ask_user_choice needs a question and at least two options, as one comma-separated "
+                              'text, for example options: "dashboard, landing".')
+            return json.dumps(out, ensure_ascii=False)
+        scripted = given.get("choices") if isinstance(given.get("choices"), dict) else {}
+        if agent in scripted:
+            answer, message = str(scripted[agent]), ""
+        else:
+            answer, message = self.ask_choice(f"{self._asker(agent)} asks", text, choices)
+        if answer is None:
+            out["problem"] = (message or "No answer was given.") + " Reply BLOCKED with this reason."
+            return json.dumps(out, ensure_ascii=False)
+        option = squad_skills.match_option(answer, choices)
+        if option is None:
+            out["problem"] = (f"The answer {answer!r} is not one of the options: {', '.join(choices)}. "
+                              "Reply BLOCKED with this reason.")
+            return json.dumps(out, ensure_ascii=False)
+        if trace_id and squad_scratchpad.get(trace_id):
+            squad_scratchpad.post(trace_id, agent or "orchestrator", "note", text[:200], option)
+        return json.dumps({"status": "chosen", "answer": option,
+                           "note": f'Saved in the squad notepad as your note "{text[:80]}".'}, ensure_ascii=False)
+
+    # --- Micro agents that run skills (micro_agents component) -------------------------------------------
+
+    def micro_skills(self, ids: list[str]) -> tuple[list[squad_skills.Skill], list[str]]:
+        """(the skills a micro agent lists, the problems with them): each must exist, be in a kind folder
+        micro agents may use (squad/ or micro-agents/) and be able to run."""
+        skills, unknown, refused = self.find(ids, "micro")
+        problems = []
+        if unknown:
+            problems.append(f"skills: there is no skill {', '.join(unknown)} in library/skills-for-agents.")
+        if refused:
+            kinds = " or ".join(f"{item}/" for item in squad_skills.allowed_kinds("micro"))
+            problems.append(f"skills: {', '.join(refused)} {'is' if len(refused) == 1 else 'are'} not for micro "
+                            f"agents; a micro agent takes skills from {kinds}.")
+        problems += [f"skills: {skill.id} cannot run until its problems are fixed: {'; '.join(skill.problems)}"
+                     for skill in skills if skill.problems]
+        return skills, problems
+
+    def micro_skill_problems(self, ids: list[str], commands: list[str]) -> list[str]:
+        skills, problems = self.micro_skills(ids)
+        if problems:
+            return problems
+        return [f"commands: {problem}" for problem in squad_skills.command_problems(skills, commands)]
+
+    def micro_skill_prompt(self, ids: list[str], commands: list[str]) -> str:
+        """The "## Skills" text a micro agent is shown: only its own commands, with their exact calls."""
+        skills, problems = self.micro_skills(ids)
+        return "" if problems else squad_skills.prompt_section(skills, [str(c).rpartition(":")[2] for c in commands])
+
+    def run_for_micro(self, trace_id: str, micro_id: str, ids: list[str], commands: list[str], script: str,
+                      command: str, args: Any = "") -> str:
+        """run_skill for a micro agent: only one of its own commands, in the run's folders (the trace is
+        given, since micro agents run outside the member's context). Kept as tool evidence of the run."""
+        refused = squad_skills.SkillResult(squad_skills.ERROR, script=squad_skills.normalise_script(script),
+                                           command=str(command or ""))
+        skills, problems = self.micro_skills(ids)
+        name = str(command or "").strip().removesuffix("()")
+        if not problems and name not in {str(c).rpartition(":")[2] for c in commands}:
+            problems = [f"{name!r} is not one of your commands: {', '.join(commands)}."]
+        call = None
+        if not problems:
+            call, problems = squad_skills.check_call(skills, script, name, args)
+        if call is None:
+            refused.problem = " ".join(problems)
+            return refused.for_agent()
+        folders, message = self._folders_for_call(trace_id, f"micro:{micro_id}")
+        if folders is None:
+            refused.problem = f"{message} The command did not run."
+            return refused.for_agent()
+        content = self.run(call, folders).for_agent()
+        record_live_tool_result(trace_id, f"micro:{micro_id}", "run_skill",
+                                {"script": script, "command": name, "args": args}, content)
+        return content
+
+    def run_cases(self, skill: squad_skills.Skill) -> tuple[list[dict[str, Any]], list[str]]:
+        return squad_skills.run_cases(skill, self.execute)
+
+    # --- For the Skills for agents page and the builder -------------------------------------------------
+
+    @staticmethod
+    def summary(skill: squad_skills.Skill) -> dict[str, Any]:
+        return {
+            "id": skill.id, "name": skill.name, "kind": skill.kind, "category": skill.category,
+            "description": skill.description, "ok": skill.ok, "problems": list(skill.problems),
+            "timeout_s": skill.timeout_s, "runnable": skill.kind in squad_skills.RUNNABLE_KINDS,
+            "commands": [{"name": cmd.name, "script": skill.script_path(cmd.script), "summary": cmd.summary,
+                          "params": [{"name": p.name, "required": p.required, "default": p.default} for p in cmd.params]}
+                         for cmd in skill.commands],
+        }
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return [{"id": kind.id, "name": kind.name, "description": kind.description, "runnable": kind.runnable,
+                 "categories": [{"id": category.id, "name": category.name, "description": category.description,
+                                 "skills": [self.summary(skill) for skill in category.skills]}
+                                for category in kind.categories]} for kind in self.library()]
+
+    def detail(self, skill_id: str) -> dict[str, Any]:
+        skill = self.skill(skill_id)
+        if skill is None:
+            raise FileNotFoundError(f"There is no skill '{skill_id}' in library/skills-for-agents.")
+        has_cases = Path(skill.folder, "tests", "cases.json").is_file()
+        return {**self.summary(skill), "how": skill.how, "for_agent": skill.for_agent, "markdown": skill.markdown,
+                "prompt_section": squad_skills.prompt_section([skill]), "has_cases": has_cases}
+
+    def code(self, skill_id: str) -> dict[str, Any]:
+        skill = self.skill(skill_id)
+        if skill is None:
+            raise FileNotFoundError(f"There is no skill '{skill_id}' in library/skills-for-agents.")
+        files = [{"path": label, "code": path.read_text(encoding="utf-8")} for label, path in squad_skills.source_files(skill)]
+        return {"id": skill.id, "name": skill.name, "files": files,
+                "note": f"library/skills-for-agents/{skill.id}: the agent runs these commands with run_skill; it never sees this code."}
+
+
+skills_host = SkillsHost()
+PROFILE_HOOKS.append(skills_host.apply_to_profile)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def run_skill(script: str, command: str, args: str = "") -> str:
+    """Run one command of a squad skill attached to you, exactly as your prompt's "## Skills" section shows it.
+
+    script is the skill script's path as that section shows it, for example
+    subagents/code-checks/python-project/scripts/python_checks.py; command is one of its commands; args is
+    a JSON object with the command's arguments (leave it out when it takes none). Novous gives the command
+    a copy of this run's assets and of the work so far, and copies what it writes to this run's output
+    folder, so never pass a folder. Returns JSON: {status, result, problem?, skill, command, script, output,
+    saved?, errors?, exit_code, seconds}; status is PASS, BLOCKED or ERROR and result is the command's own
+    RESULT line; saved lists the files it wrote to the output folder.
+    """
+    return skills_host.run_tool(script, command, args)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def choose_project_folder() -> str:
+    """Ask the user, in a folder window on their PC, where to save this project; Novous then uses that folder for every skill command in this run.
+
+    Call it once, before your skill commands; it takes no arguments. Novous writes the chosen path to the
+    squad notepad as your note "Project folder", so later agents can read it. A second call returns the
+    folder already chosen without asking again. Returns JSON: {status, project_folder, note?, problem?};
+    status is "chosen" or "error" (problem says why, for example the window was closed).
+    """
+    return skills_host.choose_project_folder()
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def choose_assets_folder(question: str = "") -> str:
+    """Ask the user, in a window on their PC, which folder your skill commands should read (for example the content for a page), or none.
+
+    Call it once, after the project folder is chosen and before your skill commands; question is what the
+    window asks, for example "Where is the content for the web page?". Novous gives that folder to every later
+    skill command in this run (read only) and writes it to the squad notepad as your note "Assets folder"
+    ("none" when the user chose to go without). Returns JSON: {status, assets_folder, files, note?, problem?};
+    status is "chosen" or "error" (problem says why, for example the window was closed).
+    """
+    return skills_host.choose_assets_folder(question)
+
+
+@tool_catalog.builtin(provider="squad_skills")
+def ask_user_choice(question: str, options: str) -> str:
+    """Ask the user one question with fixed answers, in a window on their PC, and get the answer they chose.
+
+    question is what to ask; options is one comma-separated text of the possible answers, for example
+    "dashboard, storybook, landing". Novous checks the answer is one of the options and writes it to the squad
+    notepad as your note named after the question. Returns JSON: {status, answer, note?, problem?}; status is
+    "chosen" or "error" (problem says why, for example the window was closed). Use the answer exactly as given.
+    """
+    return skills_host.ask_user_choice(question, options)
+
+
+def missing_commands(required: list[str], results: list | tuple, agent: str) -> list[str]:
+    """The required skill commands ("name" or "<skill-id>:name") this agent did not run in these tool
+    results. A command ran when its result is PASS or BLOCKED, or it started and then failed; a call
+    Novous refused (wrong arguments, no folder yet) does not count."""
+    ran = []
+    for result in results:
+        if result.tool != "run_skill" or getattr(result, "agent", "") not in ("", agent):
+            continue
+        try:
+            data = json.loads(result.content)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and (data.get("status") in ("PASS", "BLOCKED") or data.get("seconds") is not None):
+            ran.append((str(data.get("skill") or ""), str(data.get("command") or "")))
+    missing = []
+    for name in required:
+        skill_id, _, command = str(name).strip().removesuffix("()").rpartition(":")
+        if not any(cmd == command and (not skill_id or skill == skill_id.strip("/")) for skill, cmd in ran):
+            missing.append(name)
+    return missing
+
+
+def required_calls(meta: dict[str, Any], names: list[str]) -> list[str]:
+    """The exact run_skill call of each required command, as the agent's prompt shows it."""
+    skills, _, _ = skills_host.find(meta.get("skills"), SkillsHost.agent_kind(meta))
+    calls = []
+    for name in names:
+        found = squad_skills.find_command(skills, name)
+        calls.append(squad_skills.call_text(*found) if found else f"(the command {name})")
+    return calls
+
+
+def skill_calls(turn: list) -> list[dict[str, Any]]:
+    """The run_skill results of one turn, as the tool returned them (status, result line, command...)."""
+    calls = []
+    for result in turn:
+        if result.tool != "run_skill":
+            continue
+        try:
+            data = json.loads(result.content)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            calls.append(data)
+    return calls
 
 
 class SubAgentRunner:
@@ -1993,6 +2736,8 @@ class SubAgentRunner:
                 "remind_every_turn": profile.extras.get("remind_every_turn", False),
                 "tool_reminder": profile.extras.get("tool_reminder", ""),
                 "require_tool_call": profile.extras.get("require_tool_call", False),
+                "pinned_tools": profile.extras.get("pinned_tools") or [],
+                "skills": profile.extras.get("skills") or [],
             }
             return meta, profile.system_prompt
 
@@ -2025,7 +2770,12 @@ class SubAgentRunner:
         reminder = str(meta.get("tool_reminder") or "").strip()
         reminded = bool(meta.get("remind_every_turn")) and bool(reminder)
         required = bool(meta.get("require_tool_call"))
-        return AgentProfile(
+        # Skill commands the agent must run before its reply counts (enforced in a squad run).
+        commands = meta.get("required_commands") or []
+        commands = [str(name).strip() for name in (commands if isinstance(commands, list) else [commands])
+                    if str(name).strip()]
+        pinned = meta.get("pinned_tools") or []
+        profile = AgentProfile(
             id=str(meta.get("id") or agent_id),
             name=str(meta.get("name") or agent_id),
             description=str(meta.get("description") or ""),
@@ -2043,8 +2793,13 @@ class SubAgentRunner:
                 # The reminder text also ends the correction a require_tool_call agent gets.
                 **({"tool_reminder": reminder} if reminder and (reminded or required) else {}),
                 **({"require_tool_call": True} if required else {}),
+                **({"required_commands": commands} if commands else {}),
+                **({"pinned_tools": [str(tool) for tool in pinned]} if isinstance(pinned, list) and pinned else {}),
             },
         )
+        # The agent file's skills: the run_skill tool and the "## Skills" section (squad_skills component).
+        skills_host.apply_to_profile(profile, meta)
+        return profile
 
     def run_agent_turn_stream(
         self,
@@ -2235,8 +2990,13 @@ class SubAgentRunner:
             # require_tool_call in a squad: a turn that still skipped the tools after its in-turn
             # correction is retried once in a fresh conversation; if that misses too, the reply is
             # discarded and the task fails, so nothing made up reaches the next step.
-            attempts = 2 if squad_run and profile.extras.get("require_tool_call") else 1
+            # required_commands in a squad: a reply that did not run every listed skill command is retried
+            # once in a fresh conversation whose message names the exact calls; a second miss fails the task.
+            required_commands = list(profile.extras.get("required_commands") or []) if squad_run else []
+            attempts = 2 if squad_run and (profile.extras.get("require_tool_call") or required_commands) else 1
             misses = 0
+            first_prompt = prompt_input
+            turn_start = len(tool_results(trace_id)) if trace_id else 0
             for attempt in range(1, attempts + 1):
                 agent_instance = new_agent()
                 evidence_before = len(tool_results(trace_id)) if trace_id else 0
@@ -2260,18 +3020,35 @@ class SubAgentRunner:
                     record_tool_evidence(trace_id, [(m.get("name"), m.get("content"))
                                                     for m in getattr(agent_instance, "messages", [])
                                                     if isinstance(m, dict) and m.get("role") == "tool"])
-                if not (squad_run and getattr(agent_instance, "missed_required_tool", False)):
+                missed_tools = bool(squad_run and getattr(agent_instance, "missed_required_tool", False))
+                # A member that honestly replies BLOCKED is not made to run the rest (its reply fails the task).
+                not_run = ([] if missed_tools or not required_commands or MEMBER_BLOCKED_RE.match(reply)
+                           else missing_commands(required_commands, tool_results(trace_id)[turn_start:], agent_id))
+                if not missed_tools and not not_run:
                     break
                 misses += agent_instance.failures.get("no_tool_call", 0)
                 if attempt == attempts:
                     if auto_started and trace_id:
                         squad_scratchpad.finish(trace_id, "error")
+                    if not missed_tools:
+                        raise RequiredCommandNotRun(
+                            f"{agent_id} replied without running its required skill command"
+                            f"{'s' if len(not_run) != 1 else ''} {', '.join(not_run)}, even after a retry that named "
+                            "the exact call; its reply was discarded so nothing unchecked reaches the next step.")
                     tools = ", ".join(sorted(agent_instance._active_required_tools())) or "none"
                     raise RequiredToolNotCalled(
                         f"{agent_id} replied {misses} times without calling its tools ({tools}); its reply "
                         "was discarded so nothing made up reaches the next step."
                     )
-                _print_trace(f"[SQUAD RUN] {agent_id} skipped its tools twice; retrying in a fresh turn")
+                if not_run:
+                    calls = required_calls(meta, not_run)
+                    prompt_input = (f"{first_prompt}\n\n[Required] Your last reply came before you ran "
+                                    f"{', '.join(not_run)}. Run {'it' if len(not_run) == 1 else 'them'} now with "
+                                    f"run_skill, exactly like this:\n" + "\n".join(calls)
+                                    + "\nThen reply with the RESULT line it printed.")
+                    _print_trace(f"[SQUAD RUN] {agent_id} did not run {', '.join(not_run)}; retrying in a fresh turn")
+                else:
+                    _print_trace(f"[SQUAD RUN] {agent_id} skipped its tools twice; retrying in a fresh turn")
             try:
                 reply = self._validate_agent_output(agent_id, trace_id, reply)
             except AgentOutputValidationError:
@@ -2863,6 +3640,11 @@ class _LeadState:
         self.member_models: dict[str, str] = {}
         # The reminder run_agent_turn appends to each member's message, shown in its context snapshot.
         self.reminders: dict[str, str] = {}
+        # Members with skills: {agent: [skill ids]} (squad_skills component). When the run starts the user
+        # picks its output folder and types the path of the assets the agents build with, in two windows.
+        self.skills: dict[str, list[str]] = {}
+        self.output_folder = ""
+        self.assets_folder = ""
         for agent in self.members:
             if agent in LEAD_NOVOUS_STEPS:
                 self.roles[agent], self.tools[agent] = LEAD_NOVOUS_STEPS[agent], []
@@ -2878,6 +3660,11 @@ class _LeadState:
             self.member_models[agent] = member.model or LEAD_DEFAULT_MODEL
             if member.extras.get("remind_every_turn") and member.extras.get("tool_reminder"):
                 self.reminders[agent] = str(member.extras["tool_reminder"])
+            if member.extras.get("skills") and "run_skill" in member.tools:
+                self.skills[agent] = list(member.extras["skills"])
+        # Members that choose the run's project folder themselves (choose_project_folder): the windows at the
+        # start of the run are skipped, and skill commands wait until that folder is chosen.
+        self.folder_choosers = [agent for agent in self.members if "choose_project_folder" in self.tools.get(agent, [])]
 
     def max_calls(self, agent: str) -> int:
         return int(self.nodes.get(agent, {}).get("max_calls") or LEAD_NODE_DEFAULTS["max_calls"])
@@ -2948,7 +3735,19 @@ class LeadPattern(BasePattern):
             if any(isinstance(entry, str) for entries in state.micro.values() for entry in entries):
                 ACTIVE_MICRO[run.trace_id] = {"squad_id": state.squad_id, "micro": state.micro, "asked": {},
                                               "task": {}, "evidence_at": {}}
-            status, final_answer = self._run_cycles(state)
+            stopped = ""
+            skills_host.set_parameters(run.trace_id, run.request.parameters or {})
+            if state.skills or self._micro_agents_run_skills(state):
+                if state.folder_choosers:
+                    skills_host.defer_folders(run.trace_id, SkillsHost.squad_key(state.squad_id),
+                                              f"the squad {state.squad_id}", run.request.parameters or {},
+                                              state.folder_choosers)
+                else:
+                    stopped = self._choose_folders(state)
+            if stopped:
+                status, final_answer = "cancelled", stopped
+            else:
+                status, final_answer = self._run_cycles(state)
         except LeadDecisionsExhausted as exc:
             status, final_answer = "error", f"Workflow stopped (lead_invalid_decisions): {exc}"
             self._record_failure(run, final_answer)
@@ -2961,8 +3760,44 @@ class LeadPattern(BasePattern):
             "outcome": state.outcome if state else "",
             "cycles": state.cycle if state else 0,
         }
+        chosen = skills_host.folders_for(run.trace_id)
+        if chosen is not None:
+            payload["output_folder"] = chosen.output
+            payload["assets_folder"] = chosen.assets
         ACTIVE_MICRO.pop(run.trace_id, None)
+        skills_host.end_run(run.trace_id)
         return self._finish(run, status, final_answer, payload, {})
+
+    @staticmethod
+    def _micro_agents_run_skills(state: _LeadState) -> bool:
+        """Whether any micro agent attached to a member runs skill commands (a worker or a tester)."""
+        attached = {entry for entries in state.micro.values() for entry in entries if isinstance(entry, str)}
+        if not attached:
+            return False
+        defs = micro_host.definitions(state.squad_id or None)
+        return any(getattr(defs.get(micro_id), "skills", None) for micro_id in attached)
+
+    @staticmethod
+    def _choose_folders(state: _LeadState) -> str:
+        """Before any agent works, in two windows on the user's PC: where this run's output goes, then the
+        path of the assets the agents build with (prefilled with the squad's last one; none is allowed).
+        A scripted run (a test, a repeated validation run) can give "output_folder" and "assets_folder"
+        with the run instead. Returns the run's final answer when the user gave no answer, else ""."""
+        run = state.run
+        folders, message = skills_host.choose_folders(SkillsHost.squad_key(state.squad_id),
+                                                      f"the squad {state.squad_id}", run.request.parameters or {})
+        if folders is None:
+            squad_scratchpad.post(run.trace_id, "orchestrator", "note", "No run folders", message)
+            run.add_step("orchestrator", "RUN_FOLDERS", "ERROR", "The run's folders were not given.", error_reason=message)
+            return f"{RUN_STOPPED_NO_FOLDERS} its folders were not given: {message}"
+        state.output_folder, state.assets_folder = folders.output, folders.assets
+        skills_host.start_run(run.trace_id, folders)
+        squad_scratchpad.post(run.trace_id, "orchestrator", "note", "Run folders",
+                              f"The skill commands write this run's output to:\n{folders.output}\n\n"
+                              f"Assets the agents build with: {folders.assets or 'none'}")
+        run.add_step("orchestrator", "RUN_FOLDERS", "SUCCESS",
+                     f"Output folder: {folders.output}; assets: {folders.assets or 'none'}")
+        return ""
 
     @staticmethod
     def _record_failure(run: _PatternRun, message: str) -> None:
@@ -3330,6 +4165,9 @@ class LeadPattern(BasePattern):
             if novous_steps.get(agent):
                 # The step ran and found problems: from here the Lead can send the writer back.
                 state.position = agent
+        if task.get("skill_results"):
+            text = (f"{text}\n\nSkill results (run by Novous; each command's own RESULT line):\n"
+                    + "\n".join(f"- {line}" for line in task["skill_results"]))
         if notes:
             # What the member put in notes is part of its work: the Lead and the final answer see it too.
             text = f"{text}\n\nNotes saved during this task:\n{notes}"
@@ -3391,11 +4229,25 @@ class LeadPattern(BasePattern):
         if not str(output or "").strip():
             return None, RuntimeError(f"Sub-agent '{agent}' returned an empty result.")
         turn_results = list(tool_results(trace_id)[evidence_before:])
+        # What the member's skill commands really printed: the Lead sees it under the result, failed or not.
+        calls = skill_calls(turn_results)
+        if calls:
+            task["skill_results"] = [
+                f"{call.get('command') or '?'} -> {call.get('status') or '?'}: "
+                f"{call.get('result') or call.get('problem') or '(no RESULT line)'}" for call in calls]
         # Not results: the Lead sees the real reason, and micro agents have no success claim to check.
         if str(output).strip() == ROUNDS_EXHAUSTED_REPLY:
             return None, MemberOutOfRounds(
                 f"{agent} used all of its tool rounds ({len(turn_results)} tool calls) without writing a result; "
                 "whatever it did is unverified.")
+        if state.skills.get(agent):
+            # A member with skills may quote only RESULT lines its commands printed in this task. Checked
+            # before BLOCKED, so a BLOCKED reply quoting a line no command printed fails with that reason
+            # instead of the invented words.
+            problems = squad_skills.reply_problems(str(output), [str(call.get("result") or "") for call in calls])
+            if problems:
+                return None, MemberMisreportedSkill(" ".join(problems) + " The reply was discarded; the lines its "
+                                                    "skill commands really printed are listed below.")
         if MEMBER_BLOCKED_RE.match(str(output)):
             return None, MemberBlocked(_lead_cap(str(output).strip(), LEAD_CAPS["latest"]))
         return self._run_micro_agents(state, task, str(output), turn_results)
@@ -3431,6 +4283,12 @@ class LeadPattern(BasePattern):
                 squad_scratchpad.post(run.trace_id, result.micro_id, "check",
                                       f"{task['id']} {result.name}: {result.status} ({result.seconds}s)", "\n".join(lines))
             notes = group.notes + [f"[{m}] skipped: no micro agent with this id." for m in missing]
+            ran = [f"[micro {result.name}] {call.get('command') or '?'} -> {call.get('status') or '?'}: "
+                   f"{call.get('result') or call.get('problem') or '(no RESULT line)'}"
+                   for result in group.results for call in skill_calls(
+                       [novous_steps.ToolResult(tool, content) for tool, content in result.tool_results])]
+            if ran:
+                task["skill_results"] = [*(task.get("skill_results") or []), *ran]
             if group.status == micro_agents.FAIL:
                 task["micro_problems"] = "\n".join(f"- {line}" for line in group.problems)
                 return None, RuntimeError(f"The micro agents found {len(group.problems)} problem"
@@ -3692,6 +4550,9 @@ class LeadPattern(BasePattern):
                 brief = step.brief(tool_results(state.run.trace_id))
                 if brief:
                     sections.append((step.BRIEF_TITLE, brief))
+        folders = LeadPattern.skill_folders_section(state, task)
+        if folders:
+            sections.append(("Skill folders:", folders))
         notepad = LeadPattern.notepad_section(state, task)
         if notepad:
             sections.append(("Squad notepad:", notepad))
@@ -3701,6 +4562,34 @@ class LeadPattern(BasePattern):
         sections.append(("Instructions:", "Work only on this task. Reply with your result itself, the full content, "
                                           "not a function call; Novous saves it for the Lead."))
         return sections
+
+    @staticmethod
+    def skill_folders_section(state: _LeadState, task: dict[str, Any]) -> str:
+        """For a member with skills: the run's output folder and the assets the user pointed the run to,
+        which its skill commands get without being told (it never passes a folder)."""
+        if not state.skills.get(task["agent"]):
+            return ""
+        folders = skills_host.folders_for(state.run.trace_id)
+        if folders is None:
+            waiting = skills_host.deferred(state.run.trace_id)
+            if waiting is None:
+                return ""
+            if task["agent"] in waiting["by"]:
+                return ("Project folder: not chosen yet. Call choose_project_folder first; your skill commands "
+                        "work in the folder the user picks.")
+            return f"Project folder: not chosen yet ({' or '.join(waiting['by'])} chooses it)."
+        output, assets = folders.output, folders.assets
+        files = SkillsHost.asset_files(assets)
+        lines = [f"Output folder (chosen for this run; what your skill commands write is copied here): {output}"]
+        if files:
+            lines.append(f"Assets for this run ({len(files)} file{'s' if len(files) != 1 else ''}, from "
+                         f"{assets}; every skill command gets a copy in its input/ folder):")
+            lines += [f"- {item['path']} ({item['bytes']} bytes)" for item in files[:MAX_ASSETS_LISTED]]
+            if len(files) > MAX_ASSETS_LISTED:
+                lines.append(f"- … and {len(files) - MAX_ASSETS_LISTED} more")
+        else:
+            lines.append("Assets for this run: none.")
+        return "\n".join(lines)
 
     @staticmethod
     def knowledge_section(state: _LeadState, task: dict[str, Any]) -> str:

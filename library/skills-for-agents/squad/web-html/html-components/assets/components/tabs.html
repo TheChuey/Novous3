@@ -1,0 +1,29 @@
+{{> open}}
+{{> paragraphs}}
+<div class="np-tabset" data-np-tabs>
+<div class="np-tablist" role="tablist" aria-label="{{label}}" hidden>
+{{#items}}
+<button class="np-tab" type="button" role="tab" id="{{tab_id}}" aria-controls="{{panel_id}}" aria-selected="{{selected}}" tabindex="{{tabindex}}">{{title}}</button>
+{{/items}}
+</div>
+{{#items}}
+<div class="np-tabpanel" id="{{panel_id}}" data-np-tab-for="{{tab_id}}">
+<h3 class="np-tabpanel-title">{{title}}</h3>
+{{#image}}
+{{> picture}}
+{{/image}}
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#has_list}}
+<ul class="np-list">
+{{#list}}
+<li>{{.}}</li>
+{{/list}}
+</ul>
+{{/has_list}}
+</div>
+{{/items}}
+</div>
+{{> extras}}
+</section>

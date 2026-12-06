@@ -1,0 +1,15 @@
+{
+  "name": "my-web-app",
+  "folder": "E:/Projects/MyWebApp",
+  "created": "2026-12-05T10:00:00+00:00",
+  "folders": {
+    "content": "a snapshot copy of the content the page is built from (or the starter content)",
+    "design": "the design files: the chosen profile, the content model, the design specification and previews",
+    "site": "the finished webpage: open site/index.html in a browser",
+    "site/css": "the stylesheets: base.css, layout.css and components.css",
+    "site/js": "the scripts: main.js and behaviours.js",
+    "site/images": "the images the page shows"
+  },
+  "page_type": "dashboard",
+  "content_source": "starter"
+}

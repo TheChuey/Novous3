@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Harbour Rowing Club</title>
+<link rel="stylesheet" href="style.css">
+<script>document.title = "changed";</script>
+</head>
+<body>
+<header>
+  <a href="/">Harbour Rowing Club</a>
+  <nav><a href="#sessions">Sessions</a> <a href="#results">Results</a> <a href="#join">Join</a></nav>
+</header>
+<h1>Harbour Rowing Club</h1>
+<p>Early mornings on calm water, since 1962.</p>
+<h2 id="sessions">Weekly sessions</h2>
+<ul>
+  <li>Monday: beginners, 6:30</li>
+  <li>Wednesday: squad training, 6:00</li>
+  <li>Saturday: open water, 8:00</li>
+</ul>
+<h2 id="results">Season results</h2>
+<table>
+  <tr><th>Regatta</th><th>Crews</th><th>Medals</th></tr>
+  <tr><td>Spring Head</td><td>4</td><td>2</td></tr>
+  <tr><td>River Sprints</td><td>6</td><td>5</td></tr>
+  <tr><td>Autumn Fours</td><td>3</td><td>1</td></tr>
+</table>
+<h2 id="join">Join the club</h2>
+<form>
+  <label for="name">Your name</label> <input id="name" name="name" required>
+  <label for="email">Email</label> <input id="email" name="email" type="email" required>
+  <button type="submit" onclick="alert('hi')">Send</button>
+</form>
+<p><a href="javascript:alert(1)">A link that runs code</a></p>
+<footer><p>Harbour Rowing Club, Quay Street</p></footer>
+</body>
+</html>

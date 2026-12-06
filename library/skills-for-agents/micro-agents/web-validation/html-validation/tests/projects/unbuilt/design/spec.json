@@ -1,0 +1,183 @@
+{
+  "page_type": "landing",
+  "name": "Landing page",
+  "title": "Fieldnote",
+  "lang": "en",
+  "content_source": "starter",
+  "layout": {
+    "name": "stacked",
+    "description": "a header, full-width sections one under another, and a footer",
+    "regions": [
+      "header",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "placements": [
+    {
+      "id": "p1",
+      "component": "site-header",
+      "region": "header",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p2",
+      "component": "site-footer",
+      "region": "footer",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p3",
+      "component": "hero",
+      "region": "main",
+      "block": "intro",
+      "role": "title"
+    },
+    {
+      "id": "p4",
+      "component": "feature-grid",
+      "region": "main",
+      "block": "b1",
+      "role": "content"
+    },
+    {
+      "id": "p5",
+      "component": "testimonial-list",
+      "region": "main",
+      "block": "b2",
+      "role": "content"
+    },
+    {
+      "id": "p6",
+      "component": "pricing-table",
+      "region": "main",
+      "block": "b3",
+      "role": "content"
+    },
+    {
+      "id": "p7",
+      "component": "faq",
+      "region": "main",
+      "block": "b4",
+      "role": "content"
+    },
+    {
+      "id": "p8",
+      "component": "cta-band",
+      "region": "main",
+      "block": "b5",
+      "role": "content"
+    },
+    {
+      "id": "p9",
+      "component": "form-panel",
+      "region": "main",
+      "block": "b6",
+      "role": "content"
+    }
+  ],
+  "nav": [
+    {
+      "text": "Why teams choose Fieldnote",
+      "href": "#why-teams-choose-fieldnote"
+    },
+    {
+      "text": "What people say",
+      "href": "#what-people-say"
+    },
+    {
+      "text": "Pricing",
+      "href": "#pricing"
+    },
+    {
+      "text": "Questions",
+      "href": "#questions"
+    },
+    {
+      "text": "Talk to us",
+      "href": "#talk-to-us"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "bg": "#ffffff",
+      "surface": "#f5f7fc",
+      "surface-2": "#e9effb",
+      "text": "#111827",
+      "muted": "#4b5563",
+      "border": "#e3e7ef",
+      "primary": "#1d4ed8",
+      "primary-contrast": "#ffffff",
+      "accent": "#b45309",
+      "accent-contrast": "#ffffff",
+      "success": "#15803d",
+      "danger": "#b91c1c",
+      "shadow": "0 1px 2px rgba(17, 24, 39, 0.05), 0 12px 32px rgba(29, 78, 216, 0.08)"
+    },
+    "dark": {
+      "bg": "#0b1020",
+      "surface": "#121a30",
+      "surface-2": "#1a2442",
+      "text": "#f1f5f9",
+      "muted": "#a9b4c8",
+      "border": "#26304d",
+      "primary": "#93c5fd",
+      "primary-contrast": "#0b1020",
+      "accent": "#fbbf24",
+      "accent-contrast": "#1a1206",
+      "success": "#4ade80",
+      "danger": "#f87171",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 12px 32px rgba(0, 0, 0, 0.4)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "bold",
+    "base_px": 17,
+    "ratio": 1.28,
+    "line_height": 1.6,
+    "steps": {
+      "-1": "0.830rem",
+      "0": "1.062rem",
+      "1": "1.360rem",
+      "2": "1.741rem",
+      "3": "2.228rem",
+      "4": "2.852rem",
+      "5": "3.651rem"
+    }
+  },
+  "shape": {
+    "radius": "16px"
+  },
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle",
+    "accordion",
+    "form-validate"
+  ],
+  "files": {
+    "css": [
+      "css/base.css",
+      "css/layout.css",
+      "css/components.css"
+    ],
+    "js": [
+      "js/main.js",
+      "js/behaviours.js"
+    ]
+  },
+  "notes": [
+    "the page shows the starter content: replace it by running the squad with your own content folder"
+  ]
+}

@@ -1,0 +1,25 @@
+/* The shop layout: a header with a cart button, a category bar over a product grid, and a cart drawer. Breakpoints: md 720px, lg 1080px. */
+
+/* ---- the page frame: a sticky header, the main area and the footer ---- */
+.np-page { display: flex; flex-direction: column; min-height: 100vh; }
+.np-header {
+  position: sticky; top: 0; z-index: 30;
+  background: color-mix(in srgb, var(--np-bg) 86%, transparent);
+  -webkit-backdrop-filter: saturate(1.5) blur(12px);
+  backdrop-filter: saturate(1.5) blur(12px);
+  border-bottom: 1px solid var(--np-border);
+}
+.np-main { flex: 1 0 auto; width: 100%; max-width: var(--np-frame); margin-inline: auto; padding: var(--np-space-6) var(--np-gutter) var(--np-space-7); }
+.np-main:focus { outline: none; }
+.np-footer { background: var(--np-surface); border-top: 1px solid var(--np-border); }
+
+/* ---- shop: a category bar over a product grid, and a cart drawer ---- */
+.np-layout-shop { --np-frame: 78rem; }
+.np-layout-shop .np-page-title {
+  padding: clamp(2rem, 6vw, 3.5rem) clamp(1.25rem, 4vw, 2.5rem);
+  border: 1px solid var(--np-border);
+  border-radius: calc(var(--np-radius) * 1.4);
+  background:
+    radial-gradient(90% 140% at 100% 0%, color-mix(in srgb, var(--np-accent) 14%, transparent), transparent 60%),
+    linear-gradient(135deg, color-mix(in srgb, var(--np-primary) 12%, var(--np-surface)), var(--np-surface) 70%);
+}

@@ -1,0 +1,28 @@
+{
+  "page_type": "dashboard",
+  "file": "site/js/behaviours.js",
+  "behaviours": [
+    {
+      "name": "theme-toggle",
+      "purpose": "switches between the light and dark themes and remembers the choice",
+      "hooks": [
+        "[data-np-theme-toggle]"
+      ]
+    },
+    {
+      "name": "nav-toggle",
+      "purpose": "opens and closes the links on small screens with the menu button",
+      "hooks": [
+        "[data-np-nav-toggle][aria-controls]"
+      ]
+    },
+    {
+      "name": "table-sort",
+      "purpose": "sorts a table's rows by the column whose header is clicked",
+      "hooks": [
+        "table[data-np-sort]",
+        "[data-np-sort-col]"
+      ]
+    }
+  ]
+}

@@ -29,9 +29,8 @@ prompt: |
   List the URLs exactly as the tool returned them. Never add, shorten or invent a URL. If the tool returned a note or an error, include it.
 
   ## Output Format
-  Plain text. One line per result:
-  Title - URL - source site
-  Return your result as your reply: write the full content itself, never a function call such as report_success. Novous saves it to the squad scratchpad for the Lead; you do not need to write it yourself.
+  ### Output type
+  Write your output as an HTML fragment: headings, paragraphs and lists only; no <html>, <head> or <body> wrapper, no CSS or scripts.
 
   ## Boundaries
   - Work only on the task the Lead assigned in this turn.

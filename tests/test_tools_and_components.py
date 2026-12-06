@@ -876,10 +876,18 @@ class TestToolCatalog(unittest.TestCase):
             "read_knowledge_branch_document",
             # micro agents (orchestration/logic_orchestration.py): a sub-agent asks its micro agent
             "ask_micro_agent",
+            # squad skills (orchestration/logic_orchestration.py): an agent runs a skill command, or asks the
+            # user in a window during its turn (the project folder, the folder its commands read, a choice)
+            "run_skill",
+            "choose_project_folder",
+            "choose_assets_folder",
+            "ask_user_choice",
         }
         for exp in expected:
             self.assertIn(exp, names)
-        self.assertEqual(len(tools), 36)  # core built-ins, promoted custom tools, the 3 web tools and ask_micro_agent
+        # core built-ins, promoted custom tools, the 3 web tools, ask_micro_agent, run_skill and the three
+        # ask-the-user windows
+        self.assertEqual(len(tools), 40)
 
     def test_tools_directory_contains_only_the_soc_modules_and_promoted_module(self):
         # allowed_paths.json is private local configuration and may be absent.

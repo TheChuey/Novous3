@@ -1,0 +1,29 @@
+{
+  "type": "e-commerce",
+  "name": "E-commerce",
+  "description": "A shop page: a category bar over a grid of products, each with an add-to-cart button, and a cart drawer.",
+  "layout": "shop",
+  "palette": "emerald-store",
+  "fonts": {"body": "system", "heading": "humanist", "mono": "mono"},
+  "type_scale": "standard",
+  "shape": {"radius": "12px"},
+  "title_component": "page-title",
+  "title_region": "main",
+  "chrome": ["site-header", "site-footer"],
+  "rules": [
+    {"when": {"kind": "records", "subtype": "products"}, "component": "product-grid",
+     "also": [{"component": "category-bar", "position": "before", "once": true, "when": {"categories_min": 2}},
+              {"component": "cart-drawer", "region": "aside", "once": true}]},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "section", "quotes_min": 2}, "component": "testimonial-list"},
+    {"when": {"kind": "section", "question_items": true}, "component": "faq"},
+    {"when": {"kind": "section", "items_min": 3}, "component": "feature-grid"},
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "table"}, "component": "data-table"},
+    {"when": {"kind": "form"}, "component": "form-panel"},
+    {"when": {"kind": "gallery"}, "component": "gallery"}
+  ],
+  "fallback": "content-section",
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

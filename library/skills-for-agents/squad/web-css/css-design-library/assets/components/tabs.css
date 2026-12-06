@@ -1,0 +1,18 @@
+.np-tabs > p { color: var(--np-muted); }
+.np-tablist { display: flex; gap: var(--np-space-1); margin-bottom: var(--np-space-5); overflow-x: auto; border-bottom: 1px solid var(--np-border); scrollbar-width: thin; }
+.np-tab {
+  flex: none; margin-bottom: -1px; padding: 0.7rem 1rem;
+  border: 0; border-bottom: 2px solid transparent; background: none;
+  color: var(--np-muted); font-weight: 650;
+}
+.np-tab:hover { color: var(--np-text); }
+.np-tab[aria-selected="true"] { border-bottom-color: var(--np-primary); color: var(--np-primary); }
+.np-tabpanel {
+  padding: var(--np-space-5);
+  background: var(--np-surface); border: 1px solid var(--np-border); border-radius: var(--np-radius);
+}
+.np-tabpanel > :last-child { margin-bottom: 0; }
+.np-tabset:not([data-np-ready]) .np-tabpanel + .np-tabpanel { margin-top: var(--np-space-4); }
+.np-tabset[data-np-ready] .np-tabpanel-title {
+  position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}

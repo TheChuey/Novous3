@@ -1,0 +1,19 @@
+id: classification-checker
+name: Classification Checker
+role: checker
+focus: >-
+  Check that the design profile is the page type the user chose and is complete: check_classification printed PASS, and the agent's turn really called ask_user_choice and select_profile.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [micro-agents/web-validation/design-classification]
+commands: [check_classification]
+example: |
+  Item: "DONE: RESULT: PASS select_profile: page type dashboard (Dashboard) recorded for project my-web-app"
+  Evidence: "RESULT: PASS check_classification: the dashboard classification is sound: the user's answer 'dashboard' is recorded as dashboard in selection.json and project.json"
+  Answer: {"verdict": "pass", "reason": "check_classification passed", "quotes": ["RESULT: PASS check_classification: the dashboard classification is sound: the user's answer 'dashboard' is recorded as dashboard in selection.json and project.json"]}

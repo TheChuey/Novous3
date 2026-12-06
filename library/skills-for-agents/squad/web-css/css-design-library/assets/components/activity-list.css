@@ -1,0 +1,14 @@
+.np-activity-list { max-width: 56rem; }
+.np-timeline {
+  margin: 0; padding: var(--np-space-5) var(--np-space-5) var(--np-space-2); list-style: none;
+  background: var(--np-surface); border: 1px solid var(--np-border); border-radius: var(--np-radius);
+  box-shadow: var(--np-shadow);
+}
+.np-event { position: relative; display: grid; grid-template-columns: 1rem minmax(0, 1fr); gap: var(--np-space-3); padding-bottom: var(--np-space-4); }
+.np-event::before { content: ""; position: absolute; top: 1.2rem; bottom: 0; left: calc(0.5rem - 1px); width: 2px; background: var(--np-border); }
+.np-event:last-child::before { display: none; }
+.np-event-dot {
+  justify-self: center; width: 0.75rem; height: 0.75rem; margin-top: 0.45rem; border-radius: 50%;
+  background: var(--np-primary); box-shadow: 0 0 0 4px color-mix(in srgb, var(--np-primary) 18%, transparent);
+}
+.np-event p { margin: 0; }

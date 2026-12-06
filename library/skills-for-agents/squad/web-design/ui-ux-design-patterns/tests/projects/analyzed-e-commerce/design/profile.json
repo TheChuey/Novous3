@@ -1,0 +1,191 @@
+{
+  "page_type": "e-commerce",
+  "name": "E-commerce",
+  "description": "A shop page: a category bar over a grid of products, each with an add-to-cart button, and a cart drawer.",
+  "layout": {
+    "name": "shop",
+    "description": "a header with a cart button, a category bar over a product grid, and a cart drawer",
+    "regions": [
+      "header",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "title": {
+    "component": "page-title",
+    "region": "main"
+  },
+  "chrome": [
+    "site-header",
+    "site-footer"
+  ],
+  "rules": [
+    {
+      "when": {
+        "kind": "records",
+        "subtype": "products"
+      },
+      "component": "product-grid",
+      "also": [
+        {
+          "component": "category-bar",
+          "position": "before",
+          "once": true,
+          "when": {
+            "categories_min": 2
+          },
+          "region": "main"
+        },
+        {
+          "component": "cart-drawer",
+          "region": "aside",
+          "once": true
+        }
+      ],
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "records"
+      },
+      "component": "article-grid",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "quotes_min": 2
+      },
+      "component": "testimonial-list",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "question_items": true
+      },
+      "component": "faq",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "items_min": 3
+      },
+      "component": "feature-grid",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "stats"
+      },
+      "component": "stat-cards",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "table"
+      },
+      "component": "data-table",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "form"
+      },
+      "component": "form-panel",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "gallery"
+      },
+      "component": "gallery",
+      "region": "main"
+    }
+  ],
+  "fallback": "content-section",
+  "components": [
+    "article-grid",
+    "cart-drawer",
+    "category-bar",
+    "content-section",
+    "data-table",
+    "faq",
+    "feature-grid",
+    "form-panel",
+    "gallery",
+    "page-title",
+    "product-grid",
+    "site-footer",
+    "site-header",
+    "stat-cards",
+    "testimonial-list"
+  ],
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle"
+  ],
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "palette": "emerald-store",
+  "tokens": {
+    "light": {
+      "bg": "#ffffff",
+      "surface": "#f7f7f8",
+      "surface-2": "#efeff1",
+      "text": "#111111",
+      "muted": "#52525b",
+      "border": "#e4e4e7",
+      "primary": "#047857",
+      "primary-contrast": "#ffffff",
+      "accent": "#be123c",
+      "accent-contrast": "#ffffff",
+      "success": "#047857",
+      "danger": "#be123c",
+      "shadow": "0 1px 2px rgba(17, 17, 17, 0.05), 0 8px 24px rgba(17, 17, 17, 0.07)"
+    },
+    "dark": {
+      "bg": "#0c0d0e",
+      "surface": "#151719",
+      "surface-2": "#1d2023",
+      "text": "#f4f4f5",
+      "muted": "#a1a1aa",
+      "border": "#2a2d31",
+      "primary": "#6ee7b7",
+      "primary-contrast": "#062b1f",
+      "accent": "#fda4af",
+      "accent-contrast": "#2a0a12",
+      "success": "#6ee7b7",
+      "danger": "#fda4af",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.4)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "\"Segoe UI\", \"Gill Sans\", \"Trebuchet MS\", Candara, system-ui, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "standard",
+    "base_px": 16,
+    "ratio": 1.25,
+    "line_height": 1.6,
+    "steps": {
+      "-1": "0.800rem",
+      "0": "1.000rem",
+      "1": "1.250rem",
+      "2": "1.562rem",
+      "3": "1.953rem",
+      "4": "2.441rem",
+      "5": "3.052rem"
+    }
+  },
+  "shape": {
+    "radius": "12px"
+  },
+  "profile_file": "profiles/e-commerce.json"
+}

@@ -1,0 +1,12 @@
+id: html-component-builder
+name: HTML Component Builder
+role: worker
+focus: >-
+  Fill the page structure with the content, from the tested component templates, with build_components.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/web-html/html-components]
+commands: [build_components]

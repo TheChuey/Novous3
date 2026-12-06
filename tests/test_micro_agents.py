@@ -695,3 +695,119 @@ def test_a_writer_asks_its_micro_agent_mid_turn_and_is_still_checked_after(libra
     checks = [entry["title"] for entry in entries(trace_id, "check")]
     assert checks[0].startswith("T1 writer asked Judge-A: fail") and checks[1].startswith("T1 Judge-A: pass")
     assert len(asked) == 2 and trace_id not in ACTIVE_MICRO, "the registry is cleared when the run ends"
+
+
+# --- Workers and testers: micro agents that run skill commands ----------------------------------------
+
+class SkillHost(Host):
+    """A scripted host that also runs skill commands: each command gives its scripted run_skill result."""
+
+    def __init__(self, replies=None, results=None, delay=0.0):
+        super().__init__(replies, delay=delay)
+        self.results = {key: list(value) for key, value in (results or {}).items()}
+        self.ran = []
+
+    def skill_prompt(self, skills, commands):
+        return "## Skills\n" + "\n".join(f'run_skill {{"script": "squad/x/y/scripts/y.py", "command": "{c}", "args": {{}}}}'
+                                         for c in commands)
+
+    def run_skill(self, micro_id, skills, commands, script, command, args):
+        with self.lock:
+            self.ran.append((micro_id, command))
+            return json.dumps(self.results[command].pop(0))
+
+
+def ran(command, status="PASS", line=""):
+    line = line or f"RESULT: {status} {command}: done"
+    return {"status": status, "result": line, "command": command, "output": line + "\nmore lines", "seconds": 0.1}
+
+
+def refused(problem):
+    return {"status": "ERROR", "problem": problem}
+
+
+def asks(command):
+    return {"script": "squad/x/y/scripts/y.py", "command": command, "args": {}}
+
+
+WORKER = {"role": "worker", "skills": ["squad/python-env/requirements"], "commands": ["install_requirements"],
+          "input": "work"}
+TESTER = {"role": "checker", "skills": ["squad/python-env/requirements"], "commands": ["verify_requirements"]}
+
+
+def test_a_worker_needs_skills_and_commands_and_only_checkers_become_testers():
+    def problems(**fields):
+        base = {"id": "t", "name": "T", "role": "checker", "focus": "Do one thing.", "tools": [], "input": "work", **fields}
+        return micro.validate_text(json.dumps(base), lambda t: t in KNOWN,
+                                   lambda skills, commands: [f"no command {c}" for c in commands if c == "nope"])["problems"]
+    assert "A worker needs skills and the commands it runs (skills: [...], commands: [...])." in problems(role="worker")
+    assert any("only a worker or a checker" in p for p in problems(role="editor", **{k: WORKER[k] for k in ("skills", "commands")}))
+    assert any("go together" in p for p in problems(skills=["squad/python-env/requirements"]))
+    assert any("at most 2" in p for p in problems(role="worker", skills=["s"], commands=["a", "b", "c"]))
+    assert problems(role="worker", skills=["s"], commands=["nope"]) == ["no command nope"], "the host checks the commands"
+    assert problems(**TESTER) == [] and problems(**WORKER) == []
+    tester = defn(**TESTER)
+    assert (tester.skills, tester.commands) == (["squad/python-env/requirements"], ["verify_requirements"])
+
+
+def test_a_worker_passes_only_when_its_command_printed_pass():
+    worker = defn(id="w", name="Installer", **WORKER)
+    host = SkillHost({"m": [asks("install_requirements")]}, {"install_requirements": [ran("install_requirements")]})
+    done = micro.run_micro(worker, [micro.MicroItem("work", "DONE")], host, "Set up the environment")
+    assert done.status == "pass" and done.items[0]["reason"] == "RESULT: PASS install_requirements: done"
+    assert done.items[0]["decided_by"] == "python" and host.ran == [("w", "install_requirements")]
+    assert done.tool_results == [("run_skill", json.dumps(ran("install_requirements")))]
+    assert "## Skills" in host.asked[0][1][0]["content"], "the model is shown the exact calls"
+    line = "RESULT: BLOCKED install_requirements: No matching distribution found for nope-zz9"
+    host = SkillHost({"m": [asks("install_requirements")]}, {"install_requirements": [ran("install_requirements", "BLOCKED", line)]})
+    blocked = micro.run_micro(worker, [micro.MicroItem("work", "DONE")], host)
+    assert blocked.status == "fail" and blocked.items[0]["reason"] == line, "the skill's status, not the model's"
+
+
+def test_a_wrong_or_refused_call_is_sent_back_then_fails_the_item():
+    worker = defn(id="w", name="Installer", **WORKER)
+    host = SkillHost({"m": [asks("verify_requirements"), asks("install_requirements")]},
+                     {"install_requirements": [refused("No project folder has been chosen in this run yet."),
+                                               ran("install_requirements")]})
+    done = micro.run_micro(worker, [micro.MicroItem("work", "DONE")], host)
+    assert done.status == "fail" and done.items[0]["reason"].startswith("it did not run install_requirements")
+    assert "No project folder has been chosen" in done.items[0]["reason"]
+    sent_back = json.loads(host.asked[1][1][-1]["content"].split("\n\n")[0])
+    assert sent_back["problems"] == ['Run your command "install_requirements" now, not "verify_requirements".']
+    assert done.tool_results == [], "a refused call is no evidence"
+
+
+def test_workers_run_first_and_their_results_reach_the_testers():
+    worker = defn(id="w", name="Installer", model="mw", **WORKER)
+    tester = defn(id="t", name="Dependency tester", model="mt", **TESTER)
+    host = SkillHost({"mw": [asks("install_requirements")],
+                      "mt": [asks("verify_requirements"),
+                             {"verdict": "pass", "reason": "verified", "quotes": ["RESULT: PASS verify_requirements: done"]}]},
+                     {"install_requirements": [ran("install_requirements")],
+                      "verify_requirements": [ran("verify_requirements")]})
+    group = micro.run_group([tester, worker], host, "DONE: RESULT: PASS create_venv: made", "Set up the environment")
+    assert group.status == "pass" and [r.micro_id for r in group.results] == ["w", "t"]
+    assert host.ran == [("w", "install_requirements"), ("t", "verify_requirements")], "the worker ran first"
+    verdict_prompt = json.dumps(host.asked[2][1])
+    assert "Tool result (run_skill verify_requirements, run by Novous)" in verdict_prompt
+
+
+def test_a_failed_worker_fails_the_group_and_skips_the_testers():
+    worker = defn(id="w", name="Installer", model="mw", **WORKER)
+    tester = defn(id="t", name="Dependency tester", model="mt", **TESTER)
+    line = "RESULT: BLOCKED install_requirements: there is no .venv in the project folder; run create_venv first"
+    host = SkillHost({"mw": [asks("install_requirements")], "mt": []},
+                     {"install_requirements": [ran("install_requirements", "BLOCKED", line)]})
+    group = micro.run_group([worker, tester], host, "DONE")
+    assert group.status == "fail" and group.problems == [f"[Installer] its commands: {line} (quote: \"{line}\")"]
+    assert group.notes == ["[Dependency tester] skipped: Installer did not pass."]
+    assert [r.micro_id for r in group.results] == ["w"] and host.ran == [("w", "install_requirements")]
+
+
+def test_a_tester_whose_command_is_blocked_fails_without_a_verdict():
+    tester = defn(id="t", name="Dependency tester", **TESTER)
+    line = "RESULT: BLOCKED verify_requirements: not installed as listed: pywebview; run install_requirements"
+    host = SkillHost({"m": [asks("verify_requirements")]}, {"verify_requirements": [ran("verify_requirements", "BLOCKED", line)]})
+    group = micro.run_group([tester], host, "DONE: it is installed")
+    assert group.status == "fail" and line in group.problems[0]
+    assert len(host.asked) == 1, "no model is asked to judge once the skill said BLOCKED"

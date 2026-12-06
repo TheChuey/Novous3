@@ -1,0 +1,297 @@
+[
+  {
+    "name": "with no content folder it reads the starter content and says so",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "no_assets": true,
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "read the dashboard starter content, since no content folder was given (sample text to replace)",
+        "block b1: stats 'Key figures' (from 1-overview.md)"
+      ],
+      "files": [
+        "design/content.json",
+        "content/1-overview.md"
+      ]
+    }
+  },
+  {
+    "name": "an HTML page is read with its stylesheet",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "input": "content/html-page",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "read the content folder (2 files: 1 CSS, 1 HTML); title 'Harbour Rowing Club'; 4 blocks: 2 sections, 1 table, 1 form",
+        "block b2: table 'Season results' (from index.html)"
+      ],
+      "files": [
+        "design/content.json",
+        "content/index.html",
+        "content/style.css"
+      ]
+    }
+  },
+  {
+    "name": "Markdown is read into sections and tables",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "input": "content/markdown",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "title 'Team Notes'; 2 blocks: 1 section, 1 table",
+        "block b2: table 'Numbers' (from notes.md)"
+      ]
+    }
+  },
+  {
+    "name": "plain text is read into sections",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "input": "content/plain-text",
+    "expect": {
+      "status": "PASS",
+      "output_contains": "title 'The Paper Boat'; 2 blocks: 2 sections"
+    }
+  },
+  {
+    "name": "CSV products, JSON reviews and pictures are read together",
+    "command": "analyze_content",
+    "output": "projects/typed-e-commerce",
+    "input": "content/data",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "read the content folder (4 files: 1 CSV, 1 JSON, 2 images)",
+        "block b1: records 'Products' (from products.csv)"
+      ],
+      "files": [
+        "content/images/linen-apron.svg"
+      ]
+    }
+  },
+  {
+    "name": "a folder with nothing readable is refused",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "input": "content/unreadable",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": [
+        "the content folder holds no HTML, Markdown, text, CSV, JSON or image files",
+        "ignored: brochure.pdf"
+      ]
+    }
+  },
+  {
+    "name": "reading before a page type was chosen is refused",
+    "command": "analyze_content",
+    "output": "projects/no-type",
+    "no_assets": true,
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "project.json records no page type yet; run select_profile first"
+    }
+  },
+  {
+    "name": "reading with no project is refused",
+    "command": "analyze_content",
+    "no_assets": true,
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "run create_structure first"
+    }
+  },
+  {
+    "name": "reading the same content again changes nothing",
+    "command": "analyze_content",
+    "output": "projects/analyzed-dashboard",
+    "no_assets": true,
+    "expect": {
+      "status": "PASS",
+      "output_contains": "design/content.json: unchanged"
+    }
+  },
+  {
+    "name": "other content from an earlier run is not replaced",
+    "command": "analyze_content",
+    "output": "projects/analyzed-dashboard",
+    "input": "content/markdown",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "already holds another content model"
+    }
+  },
+  {
+    "name": "other content is replaced with overwrite yes",
+    "command": "analyze_content",
+    "output": "projects/analyzed-dashboard",
+    "input": "content/markdown",
+    "args": {
+      "overwrite": "yes"
+    },
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "title 'Team Notes'",
+        "design/content.json: replaced"
+      ]
+    }
+  },
+  {
+    "name": "the dashboard is planned with every block placed",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/analyzed-dashboard",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "dashboard page planned: 9 components in 4 regions, all 4 content blocks placed",
+        "main: page-title (intro), stat-cards (b1), activity-list (b2), data-table (b3), bar-list (b3), data-table (b4)",
+        "sidebar: sidebar-nav"
+      ],
+      "files": [
+        "design/spec.json",
+        "design/spec.md"
+      ]
+    }
+  },
+  {
+    "name": "the shop gets its category bar and cart drawer",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/analyzed-e-commerce",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "category-bar (b1), product-grid (b1)",
+        "aside: cart-drawer (b1)",
+        "behaviours theme-toggle, nav-toggle, category-filter, cart"
+      ]
+    }
+  },
+  {
+    "name": "the user's own colour and font are used when they are readable",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/analyzed-html-page",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "note: uses your colour #1d4ed8 for buttons and links in the light theme",
+        "note: uses your font Georgia for the body text"
+      ]
+    }
+  },
+  {
+    "name": "a colour too pale for links is not used, and the note says why",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/analyzed-pale-colour",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "your colour #facc15 was not used: it reaches 1.4:1 on the page background",
+        "your font Fancy Script Pro was not used"
+      ]
+    }
+  },
+  {
+    "name": "planning before the profile is refused",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/typed-dashboard",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "there is no design/profile.json; run apply_profile first"
+    }
+  },
+  {
+    "name": "planning before the content is read is refused",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/profiled-dashboard",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "there is no design/content.json; run analyze_content first"
+    }
+  },
+  {
+    "name": "content read for another page type is refused",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/mismatch",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the content was read for a landing page, but the design is for a dashboard page"
+    }
+  },
+  {
+    "name": "a component the catalogue does not have is refused",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/unknown-component",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "names the component 'carousel', which the catalogue does not have"
+    }
+  },
+  {
+    "name": "another plan is not replaced",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/planned-other",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "design/spec.json already holds another plan"
+    }
+  },
+  {
+    "name": "another plan is replaced with overwrite yes",
+    "command": "plan_layout",
+    "script": "scripts/layout.py",
+    "output": "projects/planned-other",
+    "args": {
+      "overwrite": "yes"
+    },
+    "expect": {
+      "status": "PASS",
+      "output_contains": "design/spec.json: replaced"
+    }
+  },
+  {
+    "name": "a storybook's long untitled story is cut into pages",
+    "command": "analyze_content",
+    "output": "projects/profiled-storybook",
+    "input": "content/long-story",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "title 'The Lantern Keeper'; 3 blocks: 3 sections"
+      ]
+    }
+  },
+  {
+    "name": "other page types keep the story as one section",
+    "command": "analyze_content",
+    "output": "projects/typed-dashboard",
+    "input": "content/long-story",
+    "expect": {
+      "status": "PASS",
+      "output_contains": "title 'The Lantern Keeper'; 1 block: 1 section"
+    }
+  },
+  {
+    "name": "a page with no nav links gets no menu behaviour",
+    "command": "plan_layout",
+    "output": "projects/analyzed-long-story",
+    "expect": {
+      "status": "PASS",
+      "output_contains": "all 3 content blocks placed; behaviours theme-toggle, story-nav"
+    },
+    "script": "scripts/layout.py"
+  }
+]

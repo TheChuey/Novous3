@@ -1,0 +1,10 @@
+/* ---- shop: a category bar over a product grid, and a cart drawer ---- */
+.np-layout-shop { --np-frame: 78rem; }
+.np-layout-shop .np-page-title {
+  padding: clamp(2rem, 6vw, 3.5rem) clamp(1.25rem, 4vw, 2.5rem);
+  border: 1px solid var(--np-border);
+  border-radius: calc(var(--np-radius) * 1.4);
+  background:
+    radial-gradient(90% 140% at 100% 0%, color-mix(in srgb, var(--np-accent) 14%, transparent), transparent 60%),
+    linear-gradient(135deg, color-mix(in srgb, var(--np-primary) 12%, var(--np-surface)), var(--np-surface) 70%);
+}

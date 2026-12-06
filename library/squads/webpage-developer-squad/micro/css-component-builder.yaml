@@ -1,0 +1,12 @@
+id: css-component-builder
+name: CSS Component Builder
+role: worker
+focus: >-
+  Write the styles of the components the page uses, from the tested CSS library, with build_component_css.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/web-css/css-design-library]
+commands: [build_component_css]

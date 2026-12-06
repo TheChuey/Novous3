@@ -1,0 +1,3 @@
+/* ---- stacked: full-width sections one under another ---- */
+.np-layout-stacked { --np-frame: 72rem; }
+.np-layout-stacked .np-main { padding-top: var(--np-space-4); }

@@ -1,0 +1,44 @@
+{
+  "source": "user",
+  "page_type": "landing",
+  "title": "Lemon Stand",
+  "subtitle": "Fresh lemonade on the corner.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [
+    "#facc15"
+  ],
+  "fonts": [
+    "Fancy Script Pro"
+  ],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "Menu",
+      "paragraphs": [],
+      "list": [
+        "Classic",
+        "Mint",
+        "Ginger"
+      ],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "index.html",
+      "id": "b1",
+      "anchor": "menu"
+    }
+  ],
+  "files": [
+    {
+      "path": "index.html",
+      "kind": "html",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

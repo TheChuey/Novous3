@@ -1,0 +1,19 @@
+id: project-tester
+name: Project tester
+role: checker
+focus: >-
+  Check that the project was started: check_project printed PASS, and the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/project/project-setup]
+commands: [check_project]
+example: |
+  Item: "DONE: RESULT: PASS start_project: project hello-world in C:/Projects/hello-world; requirements: pywebview"
+  Evidence: "RESULT: PASS check_project: project hello-world is set up with 1 requirement"
+  Answer: {"verdict": "pass", "reason": "check_project passed", "quotes": ["RESULT: PASS check_project: project hello-world is set up with 1 requirement"]}

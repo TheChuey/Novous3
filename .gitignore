@@ -36,3 +36,12 @@ library/.library_index.json
 library/.subagent_index.json
 # Squad builder drafts: unsaved work kept per squad folder
 library/squads/*/.builder-draft.json
+
+# Skills for agents: input/ and output/ are each skill's working folders, filled with run data on every
+# skill call (private); only their .gitkeep is kept.
+library/skills-for-agents/*/*/*/input/*
+library/skills-for-agents/*/*/*/output/*
+library/skills-for-agents/_template/input/*
+library/skills-for-agents/_template/output/*
+!library/skills-for-agents/**/input/.gitkeep
+!library/skills-for-agents/**/output/.gitkeep

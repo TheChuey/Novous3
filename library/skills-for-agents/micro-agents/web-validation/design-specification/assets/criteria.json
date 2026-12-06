@@ -1,0 +1,58 @@
+{
+  "about": "The design-specification checker's own criteria: kept apart from the planner's catalogue on purpose, so a mistake in one is caught by the other.",
+  "files": {"css": ["css/base.css", "css/layout.css", "css/components.css"], "js": ["js/main.js", "js/behaviours.js"]},
+  "tokens": ["bg", "surface", "surface-2", "text", "muted", "border", "primary", "primary-contrast", "accent",
+             "accent-contrast", "success", "danger"],
+  "fonts": ["body", "heading", "mono"],
+  "contrast": {
+    "minimum": 4.5,
+    "pairs": [["text", "bg"], ["text", "surface"], ["text", "surface-2"], ["muted", "bg"], ["muted", "surface"],
+              ["primary-contrast", "primary"], ["primary", "bg"], ["primary", "surface"],
+              ["accent-contrast", "accent"], ["danger", "surface"], ["success", "surface"], ["accent", "surface"]]
+  },
+  "breakpoints": {"min": 320, "max": 2400},
+  "needs_nav": ["nav-toggle"],
+  "behaviours": ["theme-toggle", "nav-toggle", "table-sort", "table-filter", "tabs", "accordion", "form-validate",
+                 "story-nav", "cart", "category-filter"],
+  "components": {
+    "site-header":      {"role": "chrome",  "accepts": [],           "behaviours": ["theme-toggle", "nav-toggle"]},
+    "sidebar-nav":      {"role": "chrome",  "accepts": [],           "behaviours": ["nav-toggle"]},
+    "site-footer":      {"role": "chrome",  "accepts": [],           "behaviours": []},
+    "hero":             {"role": "title",   "accepts": ["intro"],    "behaviours": []},
+    "masthead":         {"role": "title",   "accepts": ["intro"],    "behaviours": []},
+    "cover":            {"role": "title",   "accepts": ["intro"],    "behaviours": ["story-nav"]},
+    "page-title":       {"role": "title",   "accepts": ["intro"],    "behaviours": []},
+    "feature-grid":     {"role": "content", "accepts": ["section"],  "behaviours": []},
+    "stat-cards":       {"role": "content", "accepts": ["stats", "table"], "behaviours": []},
+    "bar-list":         {"role": "content", "accepts": ["table"],    "behaviours": []},
+    "data-table":       {"role": "content", "accepts": ["table"],    "behaviours": ["table-sort"],
+                         "options": {"filter": ["table-filter"]}},
+    "activity-list":    {"role": "content", "accepts": ["section"],  "behaviours": []},
+    "featured-story":   {"role": "content", "accepts": ["section"],  "behaviours": []},
+    "article-grid":     {"role": "content", "accepts": ["records"],  "behaviours": []},
+    "gallery":          {"role": "content", "accepts": ["gallery"],  "behaviours": []},
+    "chapter":          {"role": "content", "accepts": ["section"],  "behaviours": ["story-nav"]},
+    "product-grid":     {"role": "content", "accepts": ["records"],  "behaviours": ["cart"]},
+    "category-bar":     {"role": "derived", "accepts": ["records"],  "behaviours": ["category-filter"]},
+    "cart-drawer":      {"role": "derived", "accepts": ["records"],  "behaviours": ["cart"]},
+    "testimonial-list": {"role": "content", "accepts": ["section"],  "behaviours": []},
+    "pricing-table":    {"role": "content", "accepts": ["records"],  "behaviours": []},
+    "faq":              {"role": "content", "accepts": ["section"],  "behaviours": ["accordion"]},
+    "cta-band":         {"role": "content", "accepts": ["section"],  "behaviours": []},
+    "form-panel":       {"role": "content", "accepts": ["form"],     "behaviours": ["form-validate"]},
+    "tabs":             {"role": "content", "accepts": ["section"],  "behaviours": ["tabs"]},
+    "content-section":  {"role": "content", "accepts": ["section"],  "behaviours": []}
+  },
+  "fit": {
+    "about": "Each page type's signals in the content, with weights. When another type scores at least `margin` more than the chosen one, and at least twice as much, the check adds a note (never a failure).",
+    "margin": 5,
+    "signals": {
+      "dashboard":  {"stats": 3, "numeric_tables": 3},
+      "admin":      {"forms": 2, "tables": 2},
+      "e-commerce": {"products": 5},
+      "magazine":   {"article_records": 4, "pictures": 1},
+      "storybook":  {"story_sections": 1, "pictures": 1},
+      "landing":    {"lists": 1, "forms": 1, "links": 2, "plans": 2}
+    }
+  }
+}

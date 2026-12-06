@@ -17,6 +17,7 @@ from orchestration.interface_orchestration import router as orchestration_router
 from ragMemory.interface_ragMemory import router as rag_router
 from scratchpadMemory.interface_scratchpadMemory import router as scratchpad_router
 from squads.interface_squad_folders import router as squad_folders_router
+from squads.interface_squad_skills import router as squad_skills_router
 from squads.interface_squads import router as squads_router
 from squad_developement.interface_agent_studio import router as agent_studio_router
 from test_environment.interface_test_environment import router as test_router
@@ -62,6 +63,7 @@ app.include_router(tools_router)
 app.include_router(core_router)
 app.include_router(editor_router)
 app.include_router(squad_folders_router)
+app.include_router(squad_skills_router)
 app.include_router(test_router)
 app.include_router(codebuilder_router)
 app.include_router(file_manager_router)
@@ -137,4 +139,9 @@ if __name__ == "__main__":
     host = os.getenv("PROJECT_MANAGER_HOST", "127.0.0.1")
     port = int(os.getenv("PROJECT_MANAGER_PORT", "8000"))
     # Open streams (terminal, squad runs) are cut after 5 s on Ctrl+C instead of blocking shutdown.
-    uvicorn.run("server:app", host=host, port=port, reload=True, timeout_graceful_shutdown=5)
+    # Skill scripts (library/skills-for-agents) are data for runs, not server code, and every skill call
+    # copies files into a skill's input/ and output/ folders: neither may restart the server and kill a
+    # running squad. uvicorn matches excluded folders as absolute paths.
+    skills_folder = Path(__file__).resolve().parent / "library" / "skills-for-agents"
+    uvicorn.run("server:app", host=host, port=port, reload=True, timeout_graceful_shutdown=5,
+                reload_excludes=[str(skills_folder)] if skills_folder.is_dir() else None)

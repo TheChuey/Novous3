@@ -1,0 +1,168 @@
+{
+  "page_type": "e-commerce",
+  "name": "E-commerce",
+  "title": "Hearth & Kiln",
+  "lang": "en",
+  "content_source": "starter",
+  "layout": {
+    "name": "shop",
+    "description": "a header with a cart button, a category bar over a product grid, and a cart drawer",
+    "regions": [
+      "header",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "placements": [
+    {
+      "id": "p1",
+      "component": "site-header",
+      "region": "header",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p2",
+      "component": "site-footer",
+      "region": "footer",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p3",
+      "component": "page-title",
+      "region": "main",
+      "block": "intro",
+      "role": "title"
+    },
+    {
+      "id": "p4",
+      "component": "category-bar",
+      "region": "main",
+      "block": "b1",
+      "role": "derived"
+    },
+    {
+      "id": "p5",
+      "component": "product-grid",
+      "region": "main",
+      "block": "b1",
+      "role": "content"
+    },
+    {
+      "id": "p6",
+      "component": "cart-drawer",
+      "region": "aside",
+      "block": "b1",
+      "role": "derived"
+    },
+    {
+      "id": "p7",
+      "component": "feature-grid",
+      "region": "main",
+      "block": "b2",
+      "role": "content"
+    },
+    {
+      "id": "p8",
+      "component": "testimonial-list",
+      "region": "main",
+      "block": "b3",
+      "role": "content"
+    }
+  ],
+  "nav": [
+    {
+      "text": "The collection",
+      "href": "#the-collection"
+    },
+    {
+      "text": "Why Hearth & Kiln",
+      "href": "#why-hearth-kiln"
+    },
+    {
+      "text": "Reviews",
+      "href": "#reviews"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "bg": "#ffffff",
+      "surface": "#f7f7f8",
+      "surface-2": "#efeff1",
+      "text": "#111111",
+      "muted": "#52525b",
+      "border": "#e4e4e7",
+      "primary": "#047857",
+      "primary-contrast": "#ffffff",
+      "accent": "#be123c",
+      "accent-contrast": "#ffffff",
+      "success": "#047857",
+      "danger": "#be123c",
+      "shadow": "0 1px 2px rgba(17, 17, 17, 0.05), 0 8px 24px rgba(17, 17, 17, 0.07)"
+    },
+    "dark": {
+      "bg": "#0c0d0e",
+      "surface": "#151719",
+      "surface-2": "#1d2023",
+      "text": "#f4f4f5",
+      "muted": "#a1a1aa",
+      "border": "#2a2d31",
+      "primary": "#6ee7b7",
+      "primary-contrast": "#062b1f",
+      "accent": "#fda4af",
+      "accent-contrast": "#2a0a12",
+      "success": "#6ee7b7",
+      "danger": "#fda4af",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.4)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "\"Segoe UI\", \"Gill Sans\", \"Trebuchet MS\", Candara, system-ui, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "standard",
+    "base_px": 16,
+    "ratio": 1.25,
+    "line_height": 1.6,
+    "steps": {
+      "-1": "0.800rem",
+      "0": "1.000rem",
+      "1": "1.250rem",
+      "2": "1.562rem",
+      "3": "1.953rem",
+      "4": "2.441rem",
+      "5": "3.052rem"
+    }
+  },
+  "shape": {
+    "radius": "12px"
+  },
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle",
+    "category-filter",
+    "cart"
+  ],
+  "files": {
+    "css": [
+      "css/base.css",
+      "css/layout.css",
+      "css/components.css"
+    ],
+    "js": [
+      "js/main.js",
+      "js/behaviours.js"
+    ]
+  },
+  "notes": [
+    "the page shows the starter content: replace it by running the squad with your own content folder"
+  ]
+}

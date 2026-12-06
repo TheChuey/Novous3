@@ -27,7 +27,7 @@ import {
   edgeShape, executionOrder, fillTemplate, idLockReason, idTaken, insertIntoEdge, isConnected, layoutOrder, nearestEdge,
   pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeEdge, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText,
-  storedDraftData, takeOut,
+  storedDraftData, takeOut, toggleSkill, unknownSkills,
 } from '../squads/pipeline_model.js';
 
 const NODE = { w: 150, h: 50 };
@@ -79,6 +79,8 @@ export function renderWorkspaceView(container, payload = null) {
     restored: null,  // { savedAt, stale } when unsaved work was restored from the squad's draft
     microDefs: {},     // micro agent definitions this squad can attach: { id: detail }
     pendingPair: '',   // the first micro agent of a Lead pair being chosen
+    skillCatalog: [],  // the kind folders of library/skills-for-agents (GET /api/skills-for-agents)
+    runPaths: null,    // the folders the open squad's last run used: { output, assets, assets_exists, files } or null
   };
   let starter = null;
   // The Squad Prompt Starter (squad_starter/): the pop-up that designs the Lead and its sub-agents.
@@ -186,6 +188,30 @@ export function renderWorkspaceView(container, payload = null) {
     if (id === '__new__') { openMakerFor(''); return; }
     attachMicroNow(id);
   });
+
+  /** The output folder and assets path the open squad's last run used (the run windows offer them again). */
+  async function loadRunPaths() {
+    const squadId = state.draft?.id;
+    state.runPaths = null;
+    if (!squadId) return;
+    try {
+      const paths = await Api.getSkillPaths(squadId);
+      if (state.draft?.id !== squadId) return;
+      state.runPaths = paths;
+    } catch {
+      state.runPaths = null;  // not registered yet
+    }
+    if (!state.selection) renderInspector();
+  }
+
+  /** The kind folders a sub-agent may take skills from (squad/ and subagents/); agents/ is for Markdown agents. */
+  const SUBAGENT_SKILL_KINDS = ['squad', 'subagents'];
+  function subagentSkillKinds() {
+    return state.skillCatalog.filter(kind => SUBAGENT_SKILL_KINDS.includes(kind.id));
+  }
+  function allSkills(kinds = state.skillCatalog) {
+    return kinds.flatMap(kind => kind.categories.flatMap(category => category.skills));
+  }
 
   async function loadMicroDefs() {
     try {
@@ -533,6 +559,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.pendingPair = '';
       renderAll();
       loadMicroDefs();
+      loadRunPaths();
     } catch (error) {
       say(`Could not open the squad: ${error.message}`, 'danger');
     }
@@ -728,7 +755,7 @@ export function renderWorkspaceView(container, payload = null) {
       ${nodeSvg(START, 'START', '', 'terminal', { port: canEdit })}
       ${nodeSvg(FINISH, 'FINISH', '', 'terminal')}
       ${draft.members.map(member => nodeSvg(member.agent_id, member.name || member.agent_id,
-        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${newOrRenamed(member)}`,
+        member.programmatic ? 'programmatic step' : `${member.tools.length} tool${member.tools.length === 1 ? '' : 's'}${skillsNote(member)}${newOrRenamed(member)}`,
         member.programmatic ? 'programmatic' : 'member', { step: steps.get(member.agent_id) || 0, port: canEdit })).join('')}
       ${lead ? nodeSvg(lead.agent_id, lead.name || lead.agent_id, `Lead${newOrRenamed(lead)}`, 'lead') : addLeadSvg()}
       ${canEdit && selectedAgent ? deleteHandleSvg(selectedAgent) : ''}
@@ -1073,7 +1100,10 @@ export function renderWorkspaceView(container, payload = null) {
     if (!state.draft || state.draft.readOnly) { box.innerHTML = ''; return; }
     const { errors, warnings } = checkDraft(state.draft);
     // Readiness: what would stop an agent using its tools (never blocks saving).
-    const ready = squadReadiness(state.draft, { toolNames: state.tools.map(tool => tool.name) });
+    const ready = squadReadiness(state.draft, {
+      toolNames: state.tools.map(tool => tool.name),
+      ...(state.skillCatalog.length ? { skillIds: allSkills(subagentSkillKinds()).map(skill => skill.id) } : {}),
+    });
     const who = id => esc(agentById(id)?.agent.name || id);
     box.innerHTML = errors.map(text => `<p class="sf-check is-error">${esc(text)}</p>`).join('')
       + warnings.map(text => `<p class="sf-check is-warning">${esc(text)}</p>`).join('')
@@ -1146,6 +1176,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Objective <textarea class="form-input" data-squad-field="objective" rows="3" maxlength="2000"
         placeholder="What the squad as a whole must accomplish">${esc(draft.objective)}</textarea></label>
       ${knowledgeField(draft)}
+      ${runFoldersField(draft)}
       <h4>Run limits</h4>
       <p class="small text-muted">Leave blank for the default.</p>
       <div class="sf-grid">
@@ -1337,6 +1368,7 @@ export function renderWorkspaceView(container, payload = null) {
       <label class="small">Model <select class="form-select" data-agent-field="model" data-agent="${tag}">${models.join('')}</select></label>
       ${isLead ? '<p class="small text-muted">The Lead decides without tools; tools here only matter if it is used in chat.</p>' : ''}
       ${toolsField(agent)}
+      ${isLead ? '' : skillsField(agent)}
       ${microField(agent, isLead)}
       ${isLead ? '' : `<div class="sf-grid">
         ${numberField('Max calls', 'max_calls', agent.max_calls, NODE_RANGES.max_calls, 'default 3', 'data-node-setting')}
@@ -1356,6 +1388,59 @@ export function renderWorkspaceView(container, payload = null) {
       <textarea class="form-input sf-prompt" data-agent-field="prompt" data-agent="${tag}" rows="16" spellcheck="false"
         ${inStarter(agent) ? 'readonly' : ''}
         placeholder="${isLead ? 'Load the Lead template, then fill it in the Prompt Starter.' : 'Load the sub-agent template, then fill it in the Prompt Starter.'}">${esc(agent.prompt)}</textarea>`;
+  }
+
+  /** " · 2 skills" under a sub-agent on the canvas. */
+  function skillsNote(member) {
+    const count = member.skills?.length || 0;
+    return count ? ` · ${count} skill${count === 1 ? '' : 's'}` : '';
+  }
+
+  /** The skills this sub-agent runs with run_skill (from squad/ and subagents/), ticked by category, each with "View". */
+  function skillsField(agent) {
+    if (agent.programmatic) return '';
+    const chosen = new Set(agent.skills || []);
+    const kinds = subagentSkillKinds();
+    const known = new Set(allSkills(kinds).map(skill => skill.id));
+    const missing = [...chosen].filter(id => !known.has(id));
+    const groups = kinds.flatMap(kind => kind.categories.filter(category => category.skills.length).map(category => ({ kind, category })))
+      .map(({ kind, category }) => `<fieldset><legend class="small" title="${esc(category.description || kind.description)}">${esc(kind.name)} · ${esc(category.name)}</legend>
+      ${category.skills.map(skill => `<div class="sf-skill small"><label title="${esc(skill.description)}">
+          <input type="checkbox" data-skill="${esc(skill.id)}" ${chosen.has(skill.id) ? 'checked' : ''}${skill.ok ? '' : ' disabled'}>
+          ${esc(skill.name)} <span class="text-muted">(${skill.commands.length} command${skill.commands.length === 1 ? '' : 's'})</span></label>
+          <button class="btn btn-sm" type="button" data-act="view-skill" data-skill-id="${esc(skill.id)}" title="SKILL.md and the scripts (read-only)">View</button>
+          ${skill.ok ? '' : `<span class="small text-warning" title="${esc(skill.problems.join(' '))}">has problems</span>`}</div>`).join('')}
+    </fieldset>`).join('');
+    return `<details class="sf-tools sf-skills-field"${chosen.size ? ' open' : ''}>
+      <summary><strong class="small sf-skills-count">Skills (${chosen.size})</strong></summary>
+      <p class="small text-muted">Fixed scripts from library/skills-for-agents (squad/ and subagents/). The agent gets the
+        run_skill tool and the exact call of each command in its prompt; each command gets a copy of the run's assets
+        and its results are copied to the output folder you pick when the run starts.</p>
+      ${missing.length ? `<p class="small text-warning">Not a sub-agent skill in the library: ${missing.map(esc).join(', ')}. Untick them or the save is refused.
+        ${missing.map(id => `<label class="small"><input type="checkbox" data-skill="${esc(id)}" checked> ${esc(id)}</label>`).join(' ')}</p>` : ''}
+      ${groups || '<p class="small text-muted">No skills found in library/skills-for-agents/squad or /subagents.</p>'}
+    </details>`;
+  }
+
+  /** The run's folders: asked in two windows when a run with skills starts; shows what the last run used. */
+  function runFoldersField(draft) {
+    const uses = draft.members.some(member => member.skills?.length);
+    const last = state.runPaths;
+    const files = last?.files || [];
+    const list = files.length
+      ? `<ul class="small sf-assets">${files.slice(0, 12).map(file => `<li>${esc(file.path)} <span class="text-muted">(${file.bytes} bytes)</span></li>`).join('')}
+          ${files.length > 12 ? `<li class="text-muted">… and ${files.length - 12} more</li>` : ''}</ul>`
+      : '';
+    const assets = !last?.assets ? 'none'
+      : `<code>${esc(last.assets)}</code>${last.assets_exists ? ` (${files.length} file${files.length === 1 ? '' : 's'})` : ' <span class="text-warning">(no longer exists)</span>'}`;
+    const lastRun = last?.output
+      ? `<p class="small">Last run: output to <code>${esc(last.output)}</code>; assets: ${assets}</p>${list}`
+      : '<p class="small text-muted">No run has chosen its folders yet.</p>';
+    return `<h4>Run folders</h4>
+      <p class="small text-muted sf-field-hint">${uses
+        ? 'When a run starts, one window asks where its output goes, then another asks for the path of the assets the agents build with (prefilled with the last one; it can be left empty).'
+        : 'Used by sub-agents with skills: each run then asks for its output folder and the path of its assets.'}</p>
+      ${uses ? lastRun : ''}`;
   }
 
   /** The agent's micro agents, listed with their colour, plus a picker that attaches to exactly this agent. */
@@ -1513,6 +1598,14 @@ export function renderWorkspaceView(container, payload = null) {
       inspector.querySelector('[data-order-step]')?.focus();
       return;
     }
+    if (target.dataset.skill) {
+      toggleSkill(agent, target.dataset.skill, target.checked);
+      const count = inspector.querySelector('.sf-skills-count');
+      if (count) count.textContent = `Skills (${agent.skills.length})`;
+      renderCanvas();
+      markDirty();
+      return;
+    }
     if (target.dataset.tool) {
       agent.tools = target.checked
         ? [...new Set([...agent.tools, target.dataset.tool])]
@@ -1536,6 +1629,7 @@ export function renderWorkspaceView(container, payload = null) {
     const act = event.target.closest('button')?.dataset.act;
     if (!act || act === 'delete-selected') return;
     if (act === 'micro-edit') { openMakerFor(event.target.closest('button').dataset.microId); return; }
+    if (act === 'view-skill') { openSkillCode(event.target.closest('button').dataset.skillId); return; }
     if (act === 'micro-detach-at' && editable()) {
       const button = event.target.closest('button');
       detachMicro(state.draft, button.dataset.target, Number(button.dataset.index));
@@ -1828,14 +1922,25 @@ export function renderWorkspaceView(container, payload = null) {
   }
 
   // --- View Python code: what a Novous step runs, read-only, one tab per file -----------------------
-  async function openStepCode(agent) {
-    if (container.querySelector('.sf-code-dialog')) return;
+  function openStepCode(agent) {
     const step = NOVOUS_STEPS[agent.agent_id];
     const name = step ? step.name : (agent.name || agent.agent_id);
+    return openCodeDialog(`Python code: ${name}`, () => Api.getNovousStepCode(agent.agent_id));
+  }
+
+  /** A skill's SKILL.md, test cases and scripts, read-only. */
+  function openSkillCode(skillId) {
+    const skill = allSkills().find(item => item.id === skillId);
+    return openCodeDialog(`Skill: ${skill ? skill.name : skillId}`, () => Api.getSkillCode(skillId));
+  }
+
+  async function openCodeDialog(title, load) {
+    if (container.querySelector('.sf-code-dialog')) return;
+    const name = title;
     const dialog = document.createElement('dialog');
     dialog.className = 'sf-tool-dialog sf-code-dialog';  // sf-tool-dialog: the builder's click handler ignores it
-    dialog.setAttribute('aria-label', `Python code of ${name}`);
-    dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>Python code: ${esc(name)}</h3>
+    dialog.setAttribute('aria-label', name);
+    dialog.innerHTML = `<header class="sf-tool-dialog-head"><h3>${esc(name)}</h3>
         <span class="small text-muted" data-role="code-note">Loading…</span>
         <span class="sf-spacer"></span>
         <button class="btn btn-sm" type="button" data-role="copy-code" disabled title="Copy the shown file">Copy</button>
@@ -1844,6 +1949,7 @@ export function renderWorkspaceView(container, payload = null) {
       <div class="sf-code-body" data-role="code-body"></div>`;
     container.append(dialog);
     let editor = null;
+    let monacoApi = null;
     let files = [];
     let shown = 0;
     const body = dialog.querySelector('[data-role="code-body"]');
@@ -1856,7 +1962,11 @@ export function renderWorkspaceView(container, payload = null) {
       shown = index;
       dialog.querySelectorAll('.sf-code-tab').forEach((tab, i) => tab.setAttribute('aria-selected', String(i === index)));
       const code = files[index]?.code || '';
-      if (editor) editor.setValue(code);
+      if (editor) {
+        editor.setValue(code);
+        const language = /\.md$/i.test(files[index]?.path || '') ? 'markdown' : 'python';
+        if (monacoApi && editor.getModel()) monacoApi.editor.setModelLanguage(editor.getModel(), language);
+      }
       else body.innerHTML = `<pre class="sf-code-pre"><code>${esc(code)}</code></pre>`;
     };
     dialog.querySelector('[data-role="code-tabs"]').addEventListener('click', event => {
@@ -1873,7 +1983,7 @@ export function renderWorkspaceView(container, payload = null) {
     });
 
     try {
-      const detail = await Api.getNovousStepCode(agent.agent_id);
+      const detail = await load();
       if (!dialog.isConnected) return;
       files = detail.files || [];
       dialog.querySelector('[data-role="code-note"]').textContent = detail.note || '';
@@ -1884,13 +1994,14 @@ export function renderWorkspaceView(container, payload = null) {
         const { loadMonaco } = await import('../codebuilder/codebuilder_editor.js');
         const monaco = await loadMonaco();
         if (!dialog.isConnected) return;
+        monacoApi = monaco;
         body.replaceChildren();
         // A viewer: the editing helpers are off (their pending work also made quick tab switches
         // reject with Monaco's "Canceled").
         editor = monaco.editor.create(body, {
           value: '', language: 'python', readOnly: true, domReadOnly: true, theme: 'vs-dark', automaticLayout: true,
           minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13, wordWrap: 'off',
-          fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", ariaLabel: `Python code of ${name}`,
+          fontFamily: "'Cascadia Code', 'Fira Code', Consolas, monospace", ariaLabel: name,
           occurrencesHighlight: 'off', selectionHighlight: false, quickSuggestions: false, hover: { enabled: false },
           links: false, codeLens: false, contextmenu: false, renderValidationDecorations: 'off',
         });
@@ -2184,6 +2295,7 @@ export function renderWorkspaceView(container, payload = null) {
       state.defaultModel = data.default || DEFAULT_MODEL_LABEL;
     }).catch(() => {}),
     Api.getRagBases().then(data => { state.knowledgeBases = data.bases || []; }).catch(() => {}),
+    Api.listSkills().then(data => { state.skillCatalog = data.kinds || []; }).catch(() => {}),
   ]).then(() => {
     if (disposed) return;
     if (payload?.create) { newForm.classList.remove('hidden'); newForm.querySelector('[name="name"]').focus(); }

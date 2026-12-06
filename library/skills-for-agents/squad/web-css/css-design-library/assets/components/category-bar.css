@@ -1,0 +1,10 @@
+.np-category-bar { margin-bottom: var(--np-space-5); }
+.np-category-bar ul { display: flex; flex-wrap: wrap; gap: var(--np-space-2); margin: 0; padding: 0; list-style: none; }
+.np-chip {
+  padding: 0.5em 1.05em;
+  border: 1px solid var(--np-border); border-radius: 999px;
+  background: var(--np-surface); color: var(--np-text);
+  font-size: var(--np-step--1); font-weight: 650;
+}
+.np-chip:hover { border-color: var(--np-primary); }
+.np-chip[aria-pressed="true"] { background: var(--np-text); border-color: var(--np-text); color: var(--np-bg); }

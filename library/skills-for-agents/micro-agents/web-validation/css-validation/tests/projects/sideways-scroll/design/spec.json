@@ -1,0 +1,178 @@
+{
+  "page_type": "admin",
+  "name": "Admin panel",
+  "title": "Team Admin",
+  "lang": "en",
+  "content_source": "starter",
+  "layout": {
+    "name": "sidebar",
+    "description": "a header across the top, a sidebar of links beside the main area, and a footer",
+    "regions": [
+      "header",
+      "sidebar",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "placements": [
+    {
+      "id": "p1",
+      "component": "site-header",
+      "region": "header",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p2",
+      "component": "sidebar-nav",
+      "region": "sidebar",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p3",
+      "component": "site-footer",
+      "region": "footer",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p4",
+      "component": "page-title",
+      "region": "main",
+      "block": "intro",
+      "role": "title"
+    },
+    {
+      "id": "p5",
+      "component": "tabs",
+      "region": "main",
+      "block": "b1",
+      "role": "content"
+    },
+    {
+      "id": "p6",
+      "component": "activity-list",
+      "region": "main",
+      "block": "b2",
+      "role": "content"
+    },
+    {
+      "id": "p7",
+      "component": "data-table",
+      "region": "main",
+      "block": "b3",
+      "role": "content",
+      "options": {
+        "filter": true
+      }
+    },
+    {
+      "id": "p8",
+      "component": "form-panel",
+      "region": "main",
+      "block": "b4",
+      "role": "content"
+    }
+  ],
+  "nav": [
+    {
+      "text": "Settings",
+      "href": "#settings"
+    },
+    {
+      "text": "Recent changes",
+      "href": "#recent-changes"
+    },
+    {
+      "text": "Members",
+      "href": "#members"
+    },
+    {
+      "text": "Invite a teammate",
+      "href": "#invite-a-teammate"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "bg": "#f4f6f7",
+      "surface": "#ffffff",
+      "surface-2": "#eceff1",
+      "text": "#1f2428",
+      "muted": "#566069",
+      "border": "#dbe0e3",
+      "primary": "#0f766e",
+      "primary-contrast": "#ffffff",
+      "accent": "#6d28d9",
+      "accent-contrast": "#ffffff",
+      "success": "#15803d",
+      "danger": "#b42318",
+      "shadow": "0 1px 2px rgba(15, 23, 30, 0.07), 0 4px 14px rgba(15, 23, 30, 0.05)"
+    },
+    "dark": {
+      "bg": "#101315",
+      "surface": "#181d20",
+      "surface-2": "#20272b",
+      "text": "#e8ecee",
+      "muted": "#a5b0b6",
+      "border": "#2d363b",
+      "primary": "#5eead4",
+      "primary-contrast": "#0b1413",
+      "accent": "#c4b5fd",
+      "accent-contrast": "#101315",
+      "success": "#4ade80",
+      "danger": "#fca5a5",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.35)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "compact",
+    "base_px": 15,
+    "ratio": 1.2,
+    "line_height": 1.55,
+    "steps": {
+      "-1": "0.781rem",
+      "0": "0.938rem",
+      "1": "1.125rem",
+      "2": "1.350rem",
+      "3": "1.620rem",
+      "4": "1.944rem",
+      "5": "2.333rem"
+    }
+  },
+  "shape": {
+    "radius": "8px"
+  },
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle",
+    "tabs",
+    "table-sort",
+    "table-filter",
+    "form-validate"
+  ],
+  "files": {
+    "css": [
+      "css/base.css",
+      "css/layout.css",
+      "css/components.css"
+    ],
+    "js": [
+      "js/main.js",
+      "js/behaviours.js"
+    ]
+  },
+  "notes": [
+    "the page shows the starter content: replace it by running the squad with your own content folder"
+  ]
+}

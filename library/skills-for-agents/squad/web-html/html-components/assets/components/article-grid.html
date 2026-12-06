@@ -1,0 +1,29 @@
+{{> open}}
+{{#intro}}
+<p class="np-intro">{{intro}}</p>
+{{/intro}}
+<div class="np-cards">
+{{#records}}
+<article class="np-card">
+{{#image}}
+<img class="np-card-media" src="{{src}}" alt="{{alt}}" loading="lazy">
+{{/image}}
+<div class="np-card-body">
+{{#category}}
+<p class="np-kicker">{{category}}</p>
+{{/category}}
+<h3>{{#link}}<a href="{{link}}">{{title}}</a>{{/link}}{{^link}}{{title}}{{/link}}</h3>
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#price}}
+<p class="np-price">{{price}}</p>
+{{/price}}
+{{#meta}}
+<p class="np-meta">{{meta}}</p>
+{{/meta}}
+</div>
+</article>
+{{/records}}
+</div>
+</section>

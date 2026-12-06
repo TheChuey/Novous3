@@ -1,0 +1,8 @@
+[
+  {"name": "a folder that is not the run's project folder is refused", "command": "create_venv",
+   "args": {"project_folder": "C:/somewhere/else"},
+   "expect": {"status": "BLOCKED", "output_contains": ["is not this run's project folder", "this run's project folder:"]}},
+  {"name": "a relative folder is refused", "command": "create_venv",
+   "args": {"project_folder": "hello-world"},
+   "expect": {"status": "BLOCKED", "output_contains": "is not this run's project folder"}}
+]

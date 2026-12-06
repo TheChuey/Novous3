@@ -1,0 +1,8 @@
+{
+  "about": "Font stacks the pages use. Only fonts already on the reader's computer: the page needs no internet.",
+  "system": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+  "humanist": "\"Segoe UI\", \"Gill Sans\", \"Trebuchet MS\", Candara, system-ui, sans-serif",
+  "serif": "Georgia, \"Iowan Old Style\", \"Times New Roman\", Times, serif",
+  "book": "\"Palatino Linotype\", \"Book Antiqua\", Palatino, Georgia, serif",
+  "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+}

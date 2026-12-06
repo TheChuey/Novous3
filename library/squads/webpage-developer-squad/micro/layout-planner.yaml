@@ -1,0 +1,12 @@
+id: layout-planner
+name: Layout Planner
+role: worker
+focus: >-
+  Plan the page: place every content block in one component and region, and write the design specification with plan_layout.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/web-design/ui-ux-design-patterns]
+commands: [plan_layout]

@@ -1,0 +1,63 @@
+{
+  "about": "Colour palettes, each with a light and a dark theme. Every theme has the same tokens. Text tokens must reach a contrast of at least 4.5:1 on bg and surface; primary-contrast on primary and accent-contrast on accent too.",
+  "indigo-slate": {
+    "light": {"bg": "#f3f5fa", "surface": "#ffffff", "surface-2": "#eef1f7", "text": "#1b2232", "muted": "#556072",
+              "border": "#dde2ec", "primary": "#4338ca", "primary-contrast": "#ffffff", "accent": "#0369a1",
+              "accent-contrast": "#ffffff", "success": "#15803d", "danger": "#b91c1c",
+              "shadow": "0 1px 2px rgba(16, 24, 40, 0.06), 0 6px 20px rgba(16, 24, 40, 0.06)"},
+    "dark": {"bg": "#0d1220", "surface": "#151c2e", "surface-2": "#1c2539", "text": "#e7eaf3", "muted": "#a3acc0",
+             "border": "#2a3550", "primary": "#a5b4fc", "primary-contrast": "#10162a", "accent": "#7dd3fc",
+             "accent-contrast": "#0d1220", "success": "#4ade80", "danger": "#f87171",
+             "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.35)"}
+  },
+  "teal-graphite": {
+    "light": {"bg": "#f4f6f7", "surface": "#ffffff", "surface-2": "#eceff1", "text": "#1f2428", "muted": "#566069",
+              "border": "#dbe0e3", "primary": "#0f766e", "primary-contrast": "#ffffff", "accent": "#6d28d9",
+              "accent-contrast": "#ffffff", "success": "#15803d", "danger": "#b42318",
+              "shadow": "0 1px 2px rgba(15, 23, 30, 0.07), 0 4px 14px rgba(15, 23, 30, 0.05)"},
+    "dark": {"bg": "#101315", "surface": "#181d20", "surface-2": "#20272b", "text": "#e8ecee", "muted": "#a5b0b6",
+             "border": "#2d363b", "primary": "#5eead4", "primary-contrast": "#0b1413", "accent": "#c4b5fd",
+             "accent-contrast": "#101315", "success": "#4ade80", "danger": "#fca5a5",
+             "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.35)"}
+  },
+  "ocean-sunrise": {
+    "light": {"bg": "#ffffff", "surface": "#f5f7fc", "surface-2": "#e9effb", "text": "#111827", "muted": "#4b5563",
+              "border": "#e3e7ef", "primary": "#1d4ed8", "primary-contrast": "#ffffff", "accent": "#b45309",
+              "accent-contrast": "#ffffff", "success": "#15803d", "danger": "#b91c1c",
+              "shadow": "0 1px 2px rgba(17, 24, 39, 0.05), 0 12px 32px rgba(29, 78, 216, 0.08)"},
+    "dark": {"bg": "#0b1020", "surface": "#121a30", "surface-2": "#1a2442", "text": "#f1f5f9", "muted": "#a9b4c8",
+             "border": "#26304d", "primary": "#93c5fd", "primary-contrast": "#0b1020", "accent": "#fbbf24",
+             "accent-contrast": "#1a1206", "success": "#4ade80", "danger": "#f87171",
+             "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 12px 32px rgba(0, 0, 0, 0.4)"}
+  },
+  "newsprint": {
+    "light": {"bg": "#fbfaf6", "surface": "#ffffff", "surface-2": "#f1eee6", "text": "#1a1a1a", "muted": "#555048",
+              "border": "#e2ddd2", "primary": "#a61b1b", "primary-contrast": "#ffffff", "accent": "#1f4e79",
+              "accent-contrast": "#ffffff", "success": "#2f6b2f", "danger": "#a61b1b",
+              "shadow": "0 1px 2px rgba(26, 26, 26, 0.06)"},
+    "dark": {"bg": "#141312", "surface": "#1c1b19", "surface-2": "#252320", "text": "#efece6", "muted": "#b3ada3",
+             "border": "#34312c", "primary": "#f19999", "primary-contrast": "#1a0d0d", "accent": "#9cc3e6",
+             "accent-contrast": "#141312", "success": "#8fd18f", "danger": "#f19999",
+             "shadow": "0 1px 2px rgba(0, 0, 0, 0.5)"}
+  },
+  "storybook-cream": {
+    "light": {"bg": "#fdf6e9", "surface": "#fffbf3", "surface-2": "#f6ead2", "text": "#3a2c22", "muted": "#6b5848",
+              "border": "#e9d9bd", "primary": "#9a3412", "primary-contrast": "#ffffff", "accent": "#4c3d91",
+              "accent-contrast": "#ffffff", "success": "#3f6212", "danger": "#9f1239",
+              "shadow": "0 2px 4px rgba(58, 44, 34, 0.08), 0 12px 30px rgba(58, 44, 34, 0.10)"},
+    "dark": {"bg": "#1d1712", "surface": "#261e17", "surface-2": "#30261d", "text": "#f5ead8", "muted": "#c8b8a2",
+             "border": "#3d3125", "primary": "#fdba74", "primary-contrast": "#1d1712", "accent": "#c4b5fd",
+             "accent-contrast": "#1d1712", "success": "#bef264", "danger": "#fda4af",
+             "shadow": "0 2px 4px rgba(0, 0, 0, 0.5), 0 12px 30px rgba(0, 0, 0, 0.4)"}
+  },
+  "emerald-store": {
+    "light": {"bg": "#ffffff", "surface": "#f7f7f8", "surface-2": "#efeff1", "text": "#111111", "muted": "#52525b",
+              "border": "#e4e4e7", "primary": "#047857", "primary-contrast": "#ffffff", "accent": "#be123c",
+              "accent-contrast": "#ffffff", "success": "#047857", "danger": "#be123c",
+              "shadow": "0 1px 2px rgba(17, 17, 17, 0.05), 0 8px 24px rgba(17, 17, 17, 0.07)"},
+    "dark": {"bg": "#0c0d0e", "surface": "#151719", "surface-2": "#1d2023", "text": "#f4f4f5", "muted": "#a1a1aa",
+             "border": "#2a2d31", "primary": "#6ee7b7", "primary-contrast": "#062b1f", "accent": "#fda4af",
+             "accent-contrast": "#2a0a12", "success": "#6ee7b7", "danger": "#fda4af",
+             "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px rgba(0, 0, 0, 0.4)"}
+  }
+}

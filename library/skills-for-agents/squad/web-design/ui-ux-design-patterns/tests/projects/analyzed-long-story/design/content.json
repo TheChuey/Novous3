@@ -1,0 +1,71 @@
+{
+  "source": "user",
+  "page_type": "storybook",
+  "title": "The Lantern Keeper",
+  "subtitle": "At the edge of the village stood a tall lighthouse, and in it lived Ada, who kept the lantern burning every night.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "",
+      "paragraphs": [
+        "One evening a storm rolled in from the sea. The wind howled, the rain hammered on the windows, and the lantern flickered.",
+        "Ada climbed the hundred and twelve steps with a can of oil and a box of matches. Her hands were cold, but she did not stop."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "the-lantern-keeper.txt",
+      "id": "b1",
+      "anchor": "section-1"
+    },
+    {
+      "kind": "section",
+      "heading": "",
+      "paragraphs": [
+        "Far out on the water, a small fishing boat was lost in the dark. The fisherman looked up and saw a light.",
+        "He steered towards it, slowly and carefully, until he reached the harbour wall."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "the-lantern-keeper.txt",
+      "id": "b2",
+      "anchor": "section-2"
+    },
+    {
+      "kind": "section",
+      "heading": "",
+      "paragraphs": [
+        "In the morning the storm had passed. The fisherman knocked on the lighthouse door with a basket of fresh fish.",
+        "\"Your light brought me home,\" he said. Ada smiled, and put the kettle on."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "the-lantern-keeper.txt",
+      "id": "b3",
+      "anchor": "section-3"
+    }
+  ],
+  "files": [
+    {
+      "path": "the-lantern-keeper.txt",
+      "kind": "text",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

@@ -1,0 +1,12 @@
+{
+  "form": {
+    "heading": "Invite a teammate",
+    "intro": "They will get an email with a link to join this workspace.",
+    "fields": [
+      {"label": "Full name", "required": true},
+      {"label": "Email", "type": "email", "required": true},
+      {"label": "Role", "type": "select", "options": ["Viewer", "Editor", "Admin"], "required": true}
+    ],
+    "submit": "Send invite"
+  }
+}

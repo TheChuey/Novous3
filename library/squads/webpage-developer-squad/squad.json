@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "id": "webpage-developer-squad",
+  "name": "Webpage Developer Squad",
+  "description": "Turns content into a professionally designed web page: a dashboard, storybook, landing page, admin panel, magazine or e-commerce page.",
+  "objective": "Build one web page of the type the user chooses, in a project folder the user chooses, from the content the user points to (or starter content when there is none), and check its design, HTML, CSS and behaviour in a browser.",
+  "pattern": "lead",
+  "lead": "lead_webpage_developer",
+  "members": [
+    "project_structure_designer",
+    "web_style_selector",
+    "design_architect",
+    "html_developer",
+    "css_developer",
+    "web_functionality_developer"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "project_structure_designer",
+        "max_calls": 2,
+        "timeout_s": 900
+      },
+      {
+        "agent": "web_style_selector",
+        "max_calls": 2,
+        "timeout_s": 900
+      },
+      {
+        "agent": "design_architect",
+        "max_calls": 2,
+        "timeout_s": 900
+      },
+      {
+        "agent": "html_developer",
+        "max_calls": 2,
+        "timeout_s": 300
+      },
+      {
+        "agent": "css_developer",
+        "max_calls": 2,
+        "timeout_s": 300
+      },
+      {
+        "agent": "web_functionality_developer",
+        "max_calls": 2,
+        "timeout_s": 300
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "project_structure_designer"
+      ],
+      [
+        "project_structure_designer",
+        "web_style_selector"
+      ],
+      [
+        "web_style_selector",
+        "design_architect"
+      ],
+      [
+        "design_architect",
+        "html_developer"
+      ],
+      [
+        "html_developer",
+        "css_developer"
+      ],
+      [
+        "css_developer",
+        "web_functionality_developer"
+      ],
+      [
+        "web_functionality_developer",
+        "FINISH"
+      ]
+    ],
+    "limits": {},
+    "layout": {
+      "lead_webpage_developer": {
+        "x": 450.0,
+        "y": 60.0
+      },
+      "START": {
+        "x": 217.0,
+        "y": 235.0
+      },
+      "project_structure_designer": {
+        "x": 323.0,
+        "y": 374.0
+      },
+      "web_style_selector": {
+        "x": 418.0,
+        "y": 237.0
+      },
+      "design_architect": {
+        "x": 596.0,
+        "y": 380.0
+      },
+      "html_developer": {
+        "x": 617.0,
+        "y": 235.0
+      },
+      "css_developer": {
+        "x": 813.0,
+        "y": 377.0
+      },
+      "web_functionality_developer": {
+        "x": 805.0,
+        "y": 237.0
+      },
+      "FINISH": {
+        "x": 832.0,
+        "y": 146.0
+      }
+    },
+    "micro": {
+      "web_style_selector": [
+        "design-classifier",
+        "classification-checker"
+      ],
+      "design_architect": [
+        "layout-planner",
+        "design-spec-checker"
+      ],
+      "html_developer": [
+        "html-component-builder",
+        "html-structure-checker"
+      ],
+      "css_developer": [
+        "css-component-builder",
+        "css-style-checker"
+      ],
+      "web_functionality_developer": [
+        "javascript-builder",
+        "javascript-functionality-checker"
+      ]
+    }
+  }
+}

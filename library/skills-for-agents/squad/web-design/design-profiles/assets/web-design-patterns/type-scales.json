@@ -1,0 +1,7 @@
+{
+  "about": "Type scales: the body size in pixels, the ratio between steps, and the line height. Step n is base * ratio^n.",
+  "compact": {"base_px": 15, "ratio": 1.2, "line_height": 1.55},
+  "standard": {"base_px": 16, "ratio": 1.25, "line_height": 1.6},
+  "bold": {"base_px": 17, "ratio": 1.28, "line_height": 1.6},
+  "editorial": {"base_px": 18, "ratio": 1.3, "line_height": 1.7}
+}

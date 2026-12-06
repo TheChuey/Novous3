@@ -1,0 +1,149 @@
+{
+  "page_type": "storybook",
+  "name": "Storybook",
+  "description": "A story told page by page: a cover, then chapters turned with buttons or the arrow keys.",
+  "layout": {
+    "name": "book",
+    "description": "a book of pages shown one at a time, with extras after the story",
+    "regions": [
+      "header",
+      "pages",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "title": {
+    "component": "cover",
+    "region": "pages"
+  },
+  "chrome": [
+    "site-header",
+    "site-footer"
+  ],
+  "rules": [
+    {
+      "when": {
+        "kind": "section"
+      },
+      "component": "chapter",
+      "region": "pages"
+    },
+    {
+      "when": {
+        "kind": "gallery"
+      },
+      "component": "gallery",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "records"
+      },
+      "component": "article-grid",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "table"
+      },
+      "component": "data-table",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "stats"
+      },
+      "component": "stat-cards",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "form"
+      },
+      "component": "form-panel",
+      "region": "main"
+    }
+  ],
+  "fallback": "content-section",
+  "components": [
+    "article-grid",
+    "chapter",
+    "content-section",
+    "cover",
+    "data-table",
+    "form-panel",
+    "gallery",
+    "site-footer",
+    "site-header",
+    "stat-cards"
+  ],
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle"
+  ],
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "palette": "storybook-cream",
+  "tokens": {
+    "light": {
+      "bg": "#fdf6e9",
+      "surface": "#fffbf3",
+      "surface-2": "#f6ead2",
+      "text": "#3a2c22",
+      "muted": "#6b5848",
+      "border": "#e9d9bd",
+      "primary": "#9a3412",
+      "primary-contrast": "#ffffff",
+      "accent": "#4c3d91",
+      "accent-contrast": "#ffffff",
+      "success": "#3f6212",
+      "danger": "#9f1239",
+      "shadow": "0 2px 4px rgba(58, 44, 34, 0.08), 0 12px 30px rgba(58, 44, 34, 0.10)"
+    },
+    "dark": {
+      "bg": "#1d1712",
+      "surface": "#261e17",
+      "surface-2": "#30261d",
+      "text": "#f5ead8",
+      "muted": "#c8b8a2",
+      "border": "#3d3125",
+      "primary": "#fdba74",
+      "primary-contrast": "#1d1712",
+      "accent": "#c4b5fd",
+      "accent-contrast": "#1d1712",
+      "success": "#bef264",
+      "danger": "#fda4af",
+      "shadow": "0 2px 4px rgba(0, 0, 0, 0.5), 0 12px 30px rgba(0, 0, 0, 0.4)"
+    }
+  },
+  "fonts": {
+    "body": "\"Palatino Linotype\", \"Book Antiqua\", Palatino, Georgia, serif",
+    "heading": "\"Palatino Linotype\", \"Book Antiqua\", Palatino, Georgia, serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "editorial",
+    "base_px": 18,
+    "ratio": 1.3,
+    "line_height": 1.7,
+    "steps": {
+      "-1": "0.865rem",
+      "0": "1.125rem",
+      "1": "1.463rem",
+      "2": "1.901rem",
+      "3": "2.472rem",
+      "4": "3.213rem",
+      "5": "4.177rem"
+    }
+  },
+  "shape": {
+    "radius": "18px"
+  },
+  "content": {
+    "split_untitled": 2
+  },
+  "profile_file": "profiles/storybook.json"
+}

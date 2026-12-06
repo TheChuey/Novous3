@@ -5,7 +5,9 @@
  * library sources: extra folders/files (listed in library_paths.json / subagent_paths.json)
  * whose .md files load as agents and .yaml files as sub-agents.
  * The Micro agents section lists the micro agents (micro_agents component) with their tools and where
- * they are attached, and the micro tools only micro agents get.
+ * they are attached, and the micro tools only micro agents get. The Skills for agents section lists the
+ * skills in library/skills-for-agents (squad_skills component) by kind and category, with their commands,
+ * code and test cases.
  * Rendered both as the "Inventory" tab and by the standalone /inventory page.
  */
 import { Api } from '../api.js';
@@ -14,7 +16,7 @@ import { openToolDialog } from '../tool_dialog.js';
 import { groupTools, toolCategory } from '../tool_categories.js';
 import { microColor } from '../micro/micro_colors.js';
 import { openMicroMaker } from '../micro/micro_maker.js';
-import { openMicroToolCode } from '../micro/code_view.js';
+import { openMicroToolCode, openSkillCode } from '../micro/code_view.js';
 import {
   addLibrarySource, folderGroups, folderSummary, loadLibrarySources, removeLibrarySource, sourceLabel, sourceSummary,
 } from '../library_sources.js';
@@ -29,6 +31,7 @@ const SECTIONS = [
   ['library', 'Agents'],
   ['subagent', 'Sub-agents'],
   ['micro', 'Micro agents'],
+  ['skills', 'Skills for agents'],
   ['sources', 'Sources'],
 ];
 
@@ -72,11 +75,12 @@ export function renderInventoryView(container, payload = null) {
   }
 
   async function load() {
-    const [catalog, library, sources, micro] = await Promise.all([
+    const [catalog, library, sources, micro, skills] = await Promise.all([
       Api.getTools(),
       Api.getToolLibrary(),
       loadLibrarySources(),
       Api.getMicroInventory().catch(error => ({ micro_agents: [], micro_tools: [], error: error.message })),
+      Api.listSkills().catch(error => ({ kinds: [], error: error.message })),
     ]);
     data = {
       tools: catalog.tools || [],
@@ -88,6 +92,8 @@ export function renderInventoryView(container, payload = null) {
       sourceErrors: sources.errors,
       configs: sources.configs,
       micro,
+      skills,
+      skillTests: data?.skillTests || {},  // { skill id: test result }, kept across reloads
     };
     render();
   }
@@ -141,6 +147,7 @@ export function renderInventoryView(container, payload = null) {
       library: data.library.count,
       subagent: data.subagent.count,
       micro: data.micro.micro_agents.length,
+      skills: (data.skills.kinds || []).reduce((total, kind) => total + kind.categories.reduce((sum, category) => sum + category.skills.length, 0), 0),
       sources: data.sources.filter(source => !source.builtin).length,
     };
     stats.innerHTML = [
@@ -160,6 +167,7 @@ export function renderInventoryView(container, payload = null) {
     else if (view.section === 'toollib') body.innerHTML = renderToolLibrary();
     else if (view.section === 'sources') body.innerHTML = renderSources();
     else if (view.section === 'micro') body.innerHTML = renderMicro();
+    else if (view.section === 'skills') body.innerHTML = renderSkills();
     else body.innerHTML = renderDefinitions(view.section);
   }
 
@@ -322,6 +330,87 @@ export function renderInventoryView(container, payload = null) {
       </section>`;
   }
 
+  /** Skills for agents: each kind folder's categories and skills, with their commands, problems, code and
+   * dry-run test cases. */
+  function renderSkills() {
+    const { kinds = [], error } = data.skills;
+    const tested = id => {
+      const result = data.skillTests[id];
+      if (!result) return '';
+      if (result.running) return '<p class="small text-muted">Running the cases…</p>';
+      if (result.error) return `<p class="small text-danger">${esc(result.error)}</p>`;
+      return `<div class="inv-skill-cases"><p class="small"><strong>${result.passed} of ${result.total} cases passed</strong>
+          ${result.problems?.length ? `<span class="text-warning">${esc(result.problems.join(' '))}</span>` : ''}</p>
+        <ul class="small">${result.cases.map(item => `<li class="${item.ok ? 'text-success' : 'text-danger'}">${item.ok ? '✔' : '✖'}
+          ${esc(item.name)} <span class="text-muted">${esc(item.line || item.status)}</span>
+          ${item.problems.length ? `<br><span>${esc(item.problems.join('; '))}</span>` : ''}</li>`).join('')}</ul></div>`;
+    };
+    const skillRow = skill => `
+      <div class="sq-tool-item inv-skill" data-skill-id="${esc(skill.id)}">
+        <div>
+          <strong>${esc(skill.name)}</strong> <code class="small">${esc(skill.id)}</code>
+          ${skill.ok ? '' : '<span class="badge badge-danger" title="It cannot run until these are fixed">problems</span>'}
+          <p class="small">${esc(skill.description)}</p>
+          ${skill.problems.length ? `<ul class="small text-danger">${skill.problems.map(problem => `<li>${esc(problem)}</li>`).join('')}</ul>` : ''}
+          <table class="inv-micro-params"><tr><th>Command</th><th>Arguments</th><th>What it does</th></tr>
+            ${skill.commands.map(command => `<tr><td><code>${esc(command.name)}</code></td>
+              <td>${command.params.length ? command.params.map(param => `<code>${esc(param.name)}</code>${param.required ? '' : ` <span class="text-muted">= ${esc(param.default)}</span>`}`).join(', ') : '<span class="text-muted">none</span>'}</td>
+              <td>${esc(command.summary)}</td></tr>`).join('') || '<tr><td colspan="3" class="text-muted">No commands.</td></tr>'}</table>
+          <p class="small text-muted">Script: ${[...new Set(skill.commands.map(command => command.script))].map(script => `<code>${esc(script)}</code>`).join(', ') || 'none'}
+            · time limit ${skill.timeout_s} s</p>
+          <div class="toolbar-row inv-tool-actions">
+            <button type="button" class="btn btn-sm" data-act="skill-code" data-skill-id="${esc(skill.id)}" data-skill-name="${esc(skill.name)}">View skill</button>
+            <button type="button" class="btn btn-sm" data-act="skill-test" data-skill-id="${esc(skill.id)}"${skill.ok ? '' : ' disabled'}
+              title="Run tests/cases.json, each case in throwaway folders">Test</button>
+          </div>
+          ${tested(skill.id)}
+        </div>
+      </div>`;
+    const categorySection = category => {
+      const skills = category.skills.filter(skill => matches(skill.id, skill.name, skill.description, skill.commands.map(command => command.name)));
+      return skills.length ? `<section class="sq-tool-category" aria-label="${esc(category.name)}">
+          <h4>${esc(category.name)} <span class="text-muted small">(${skills.length})</span></h4>
+          ${category.description ? `<p class="small text-muted">${esc(category.description)}</p>` : ''}
+          ${skills.map(skillRow).join('')}</section>` : '';
+    };
+    const searching = Boolean(view.search.trim());
+    const kindSections = kinds.map(kind => {
+      const count = kind.categories.reduce((total, category) => total + category.skills.length, 0);
+      const inner = kind.categories.map(categorySection).join('');
+      if (searching && !inner) return '';
+      return `<section class="inv-skill-kind" aria-label="${esc(kind.name)}">
+          <h3 class="small">${esc(kind.name)} <code class="small">${esc(kind.id)}/</code> <span class="text-muted small">(${count})</span>
+            ${kind.runnable ? '' : '<span class="badge" title="Kept here for later: agents cannot run these yet">not run yet</span>'}</h3>
+          ${kind.description ? `<p class="small text-muted">${esc(kind.description)}</p>` : ''}
+          ${inner || '<p class="small text-muted">No skills here yet.</p>'}</section>`;
+    }).join('');
+    return `
+      ${error ? `<div class="sq-msg sq-msg-warn">Skills could not be loaded: ${esc(error)}</div>` : ''}
+      <section class="card">
+        <div class="card-head"><h3>Skills for agents</h3></div>
+        <p class="text-muted small">Fixed Python scripts an agent runs as commands with the <code>run_skill</code> tool; it never writes or
+          copies their code. Each skill is a folder in <code>library/skills-for-agents/&lt;kind&gt;/&lt;category&gt;/</code> with a
+          <code>SKILL.md</code> (how it works, and what the agent is told), <code>scripts/</code>, <code>assets/</code> and the
+          <code>input/</code> and <code>output/</code> working folders. The kind says who may use it: <code>squad/</code> any agent,
+          <code>agents/</code> Markdown agents, <code>subagents/</code> squad sub-agents. Every command prints <code>RESULT: PASS</code> or
+          <code>RESULT: BLOCKED</code> first, and Python reads the status from that line. When a run starts, two windows ask for its output
+          folder and the path of the assets the agents build with. Copy <code>_template/</code> to make a new skill (see
+          <code>library/skills-for-agents/readme-skills.md</code>).</p>
+        <div class="sq-tool-catalog">${kindSections || '<p class="text-muted small">No skills match.</p>'}</div>
+      </section>`;
+  }
+
+  async function testSkill(skillId) {
+    data.skillTests[skillId] = { running: true };
+    render();
+    try {
+      data.skillTests[skillId] = await Api.testSkill(skillId);
+    } catch (error) {
+      data.skillTests[skillId] = { error: `Could not run the cases: ${error.message}` };
+    }
+    if (view.section === 'skills') render();
+  }
+
   /** The Registered Tool Library (formerly at the bottom of the Tool Workbench). */
   function renderToolLibrary() {
     const tools = [...data.libraryTools.values()].filter(tool =>
@@ -480,7 +569,7 @@ export function renderInventoryView(container, payload = null) {
   container.addEventListener('change', event => {
     if (event.target.name === 'inv-section') {
       view.section = event.target.value;
-      render();
+      if (data) render();  // still loading: the chosen section shows when the data arrives
     } else if (event.target.name === 'inv-tool-filter') {
       view.toolFilter = event.target.value;
       render();
@@ -548,6 +637,8 @@ export function renderInventoryView(container, payload = null) {
     if (!button || !data) return;
     const act = button.dataset.act;
     if (act === 'micro-code') { openMicroToolCode(container, button.dataset.toolName); return; }
+    if (act === 'skill-code') { openSkillCode(container, button.dataset.skillId, button.dataset.skillName); return; }
+    if (act === 'skill-test') { testSkill(button.dataset.skillId); return; }
     if (act === 'micro-edit' || act === 'micro-test' || act === 'micro-new') {
       openMicroMaker(container, { microId: button.dataset.microId || '', onSaved: () => load().catch(() => {}) });
       if (act === 'micro-test') setTimeout(() => container.querySelector('.mm-dialog [data-tab="test"]')?.click(), 400);

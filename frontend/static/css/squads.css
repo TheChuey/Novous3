@@ -1582,6 +1582,11 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .sf-tools fieldset { border: 0; margin: .35rem 0 0; padding: 0; display: grid; gap: .15rem; }
 .sf-tools legend { color: var(--text-muted); margin-bottom: .1rem; }
 .sf-tool { display: flex !important; align-items: center; gap: .35rem; overflow-wrap: anywhere; }
+/* Squad skills in the agent inspector: one row per skill, the tick and its name together, then View. */
+.sf-skill { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.sf-skill > label { display: flex !important; align-items: center; gap: .35rem; flex: 1; margin: 0; overflow-wrap: anywhere; }
+.sf-skill > label input { flex: none; margin: 0; }
+.sf-assets { margin: .2rem 0 .4rem; padding-left: 1.1rem; }
 .sf-prompt-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .3rem; }
 .sf-prompt { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .8rem; line-height: 1.5; resize: vertical; min-height: 14rem; }
 .sf-inspector-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
@@ -1740,6 +1745,12 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .mm-yaml { flex: 1; min-height: 300px; font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: .82rem; white-space: pre; resize: none; }
 .mm-scope { width: auto; }
 .mm-status ul { margin: .2rem 0 0; padding-left: 1.1rem; }
+.mm-skills { border: 1px solid var(--border-color); border-radius: 6px; padding: .3rem .5rem; }
+.mm-skills summary { cursor: pointer; }
+.mm-skills-body { display: flex; flex-direction: column; gap: .3rem; margin-top: .4rem; }
+.mm-commands { display: flex; flex-direction: column; gap: .2rem; max-height: 9rem; overflow: auto; }
+.mm-command { display: flex; align-items: baseline; gap: .35rem; flex-wrap: wrap; font-size: .85rem; }
+.mm-skills-body [data-role="use-skill"] { align-self: flex-start; }
 .mm-pane { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: .4rem; }
 .mm-pane[hidden] { display: none; }
 .mm-pane pre { white-space: pre-wrap; word-break: break-word; font-size: .78rem; background: rgba(127, 127, 127, .08); padding: .5rem; border-radius: 4px; margin: 0; }
@@ -1766,6 +1777,8 @@ body.sf-resizing { cursor: col-resize; user-select: none; }
 .inv-micro-params { width: 100%; border-collapse: collapse; font-size: .8rem; margin-bottom: .4rem; }
 .inv-micro-params th, .inv-micro-params td { border: 1px solid var(--border-color); padding: .2rem .4rem; text-align: left; }
 .inv-shape { font-size: .82rem; padding-left: 1.1rem; margin: .2rem 0; }
+.inv-skill-kind { margin-bottom: 1rem; }
+.inv-skill-kind > h3 { margin: .6rem 0 .2rem; display: flex; align-items: baseline; gap: .4rem; flex-wrap: wrap; }
 @media (max-width: 900px) { .inv-micro-doc-cols { grid-template-columns: 1fr; } }
 .inv-micro-toolbtn { cursor: pointer; border: 0; }
 .mm-tools { list-style: none; padding: 0; margin: .2rem 0 .6rem; display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; }

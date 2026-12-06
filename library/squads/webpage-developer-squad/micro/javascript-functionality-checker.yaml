@@ -1,0 +1,19 @@
+id: javascript-functionality-checker
+name: JavaScript Functionality Checker
+role: checker
+focus: >-
+  Check the page's behaviour in a browser: check_js printed PASS (every behaviour works, no errors) and saved the previews, and the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [micro-agents/web-validation/javascript-validation]
+commands: [check_js]
+example: |
+  Item: "DONE: RESULT: PASS build_core_js: core script written for the dashboard page; it starts 3 behaviours: theme-toggle, nav-toggle, table-sort"
+  Evidence: "RESULT: PASS check_js: all 3 behaviours of the dashboard page work in the browser (theme-toggle, nav-toggle, table-sort; 13 checks passed)"
+  Answer: {"verdict": "pass", "reason": "check_js passed", "quotes": ["RESULT: PASS check_js: all 3 behaviours of the dashboard page work in the browser (theme-toggle, nav-toggle, table-sort; 13 checks passed)"]}

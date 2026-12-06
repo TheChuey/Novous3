@@ -1,0 +1,29 @@
+{
+  "type": "landing",
+  "name": "Landing page",
+  "description": "One page that sells one thing: a bold hero, features, proof, pricing, answers and a call to action.",
+  "layout": "stacked",
+  "palette": "ocean-sunrise",
+  "fonts": {"body": "system", "heading": "system", "mono": "mono"},
+  "type_scale": "bold",
+  "shape": {"radius": "16px"},
+  "title_component": "hero",
+  "title_region": "main",
+  "chrome": ["site-header", "site-footer"],
+  "rules": [
+    {"when": {"kind": "records", "subtype": "products"}, "component": "pricing-table"},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "section", "quotes_min": 2}, "component": "testimonial-list"},
+    {"when": {"kind": "section", "question_items": true}, "component": "faq"},
+    {"when": {"kind": "section", "heading": "faq|frequently asked|questions", "items_min": 1}, "component": "faq"},
+    {"when": {"kind": "section", "link": true, "last": true}, "component": "cta-band"},
+    {"when": {"kind": "section", "items_min": 3}, "component": "feature-grid"},
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "table"}, "component": "data-table"},
+    {"when": {"kind": "form"}, "component": "form-panel"},
+    {"when": {"kind": "gallery"}, "component": "gallery"}
+  ],
+  "fallback": "content-section",
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

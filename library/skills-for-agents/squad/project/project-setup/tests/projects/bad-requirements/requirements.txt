@@ -1,0 +1,2 @@
+pywebview
+--index-url http://example.invalid/simple

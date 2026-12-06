@@ -1,0 +1,51 @@
+[
+  {
+    "name": "builds one section per asset",
+    "command": "build_report",
+    "args": {"title": "Squad report"},
+    "input": "given",
+    "expect": {"status": "PASS", "output_contains": ["2 sections", "section from notes/02-method.md: Method"], "files": ["report.md"]}
+  },
+  {
+    "name": "no Markdown assets blocks",
+    "command": "build_report",
+    "args": {"title": "Squad report"},
+    "expect": {"status": "BLOCKED", "output_contains": "no Markdown"}
+  },
+  {
+    "name": "never replaces a report it did not build",
+    "command": "build_report",
+    "args": {"title": "Squad report"},
+    "input": "given",
+    "output": "existing/foreign",
+    "expect": {"status": "BLOCKED", "output_contains": "was not built by this skill"}
+  },
+  {
+    "name": "rebuilds its own report",
+    "command": "build_report",
+    "args": {"title": "Squad report"},
+    "input": "given",
+    "output": "existing/built",
+    "expect": {"status": "PASS"}
+  },
+  {
+    "name": "required sections present",
+    "command": "check_sections",
+    "args": {"sections": "introduction,  Method"},
+    "output": "existing/built",
+    "expect": {"status": "PASS", "output_contains": "all 2 required sections present"}
+  },
+  {
+    "name": "a missing section blocks",
+    "command": "check_sections",
+    "args": {"sections": "Introduction, Results"},
+    "output": "existing/built",
+    "expect": {"status": "BLOCKED", "output_contains": "missing: Results"}
+  },
+  {
+    "name": "no report blocks",
+    "command": "check_sections",
+    "args": {"sections": "Introduction"},
+    "expect": {"status": "BLOCKED", "output_contains": "run build_report first"}
+  }
+]

@@ -1,0 +1,12 @@
+id: design-classifier
+name: Design Classifier
+role: worker
+focus: >-
+  Expand the page type the user chose into the project's full design profile with apply_profile.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/web-design/design-profiles]
+commands: [apply_profile]

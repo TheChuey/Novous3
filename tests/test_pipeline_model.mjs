@@ -4,8 +4,9 @@ import {
   FINISH, START, addEdge, attachMicro, attachPair, detachMicro, draftFromStored, microProblem, microRows, addLead, addMember, applyOrder, autoLayout, checkDraft, connectProblem, draftFromDetail,
   edgeShape, executionOrder, fillTemplate, insertIntoEdge, layoutOrder, nearestEdge, pipelineDepths, placeInOrder,
   refreshSquadAgents, removeAgent, removeMember, renameAgent, safeLabel, safeLabelEdit, savePayload, squadAgentsText, takeOut,
-  toId, uniqueId,
+  toId, toggleSkill, uniqueId, unknownSkills,
 } from '../frontend/static/js/squads/pipeline_model.js';
+import { squadReadiness } from '../frontend/static/js/squads/readiness_model.js';
 
 function detail() {
   return {
@@ -400,4 +401,31 @@ test('micro agents attach to sub-agents and in pairs to the Lead, follow renames
   assert.deepEqual(Object.keys(draft.micro), ['research-lead']);
   for (let i = 0; i < 3; i += 1) if (i) attachPair(draft, 'a', 'b');
   assert.throws(() => attachPair(draft, 'a', 'b'), /at most 3 micro pairs/);
+});
+
+
+test('squad skills load from the nodes, toggle, are saved for sub-agents and checked', () => {
+  const base = detail();
+  base.nodes.researcher = { ...base.nodes.researcher, skills: ['files/project-assets'] };
+  const draft = draftFromDetail(base);
+  const researcher = draft.members.find(member => member.agent_id === 'researcher');
+  assert.deepEqual(researcher.skills, ['files/project-assets']);
+  assert.deepEqual(toggleSkill(researcher, 'code-checks/python-project', true), ['files/project-assets', 'code-checks/python-project']);
+  assert.deepEqual(toggleSkill(researcher, 'files/project-assets', false), ['code-checks/python-project']);
+  toggleSkill(researcher, 'code-checks/python-project', true);
+  assert.deepEqual(researcher.skills, ['code-checks/python-project'], 'each skill once');
+  const body = savePayload(draft);
+  assert.deepEqual(body.members.find(member => member.agent_id === 'researcher').skills, ['code-checks/python-project']);
+  assert.deepEqual(body.members.find(member => member.agent_id === 'writer').skills, [], 'an empty list removes them');
+  assert.ok(!('skills' in body.lead), 'the Lead never sends skills');
+  // Skills the library does not have are found, and the readiness list warns about them.
+  toggleSkill(researcher, 'gone/away', true);
+  assert.deepEqual(unknownSkills(draft, ['code-checks/python-project']), [{ agent: 'researcher', skill: 'gone/away' }]);
+  const issues = squadReadiness(draft, { toolNames: ['read_file'], skillIds: ['code-checks/python-project'] });
+  assert.ok(issues.some(issue => issue.agentId === 'researcher' && issue.code === 'unknown-skill' && issue.text.includes('gone/away')));
+  assert.ok(!squadReadiness(draft, { toolNames: ['read_file'] }).some(issue => issue.code === 'unknown-skill'),
+    'without the library list, skills are not checked');
+  // A Lead with skills is an error.
+  draft.lead.skills = ['files/project-assets'];
+  assert.ok(checkDraft(draft).errors.some(error => error.startsWith('Lead: the Lead decides the steps')));
 });

@@ -1,0 +1,40 @@
+/* The sidebar layout: a header across the top, a sidebar of links beside the main area, and a footer. Breakpoints: md 720px, lg 1080px. */
+
+/* ---- the page frame: a sticky header, the main area and the footer ---- */
+.np-page { display: flex; flex-direction: column; min-height: 100vh; }
+.np-header {
+  position: sticky; top: 0; z-index: 30;
+  background: color-mix(in srgb, var(--np-bg) 86%, transparent);
+  -webkit-backdrop-filter: saturate(1.5) blur(12px);
+  backdrop-filter: saturate(1.5) blur(12px);
+  border-bottom: 1px solid var(--np-border);
+}
+.np-main { flex: 1 0 auto; width: 100%; max-width: var(--np-frame); margin-inline: auto; padding: var(--np-space-6) var(--np-gutter) var(--np-space-7); }
+.np-main:focus { outline: none; }
+.np-footer { background: var(--np-surface); border-top: 1px solid var(--np-border); }
+
+/* ---- sidebar: a header across the top, links beside the main area ---- */
+.np-layout-sidebar { --np-frame: none; --np-space-section: 2.75rem; }
+.np-layout-sidebar .np-header { background: color-mix(in srgb, var(--np-surface) 90%, transparent); }
+.np-shell { display: grid; flex: 1 0 auto; grid-template-columns: minmax(0, 1fr); }
+.np-sidebar { background: var(--np-surface); border-bottom: 1px solid var(--np-border); }
+.np-js .np-sidebar {
+  position: fixed; inset: 0 auto 0 0; z-index: 40;
+  width: min(18rem, 86vw); overflow-y: auto;
+  border-right: 1px solid var(--np-border); box-shadow: var(--np-shadow);
+  transform: translateX(-105%); visibility: hidden;
+}
+/* the slide only once the scripts have started, so the sidebar never slides away while the page loads */
+.np-js[data-np-started] .np-sidebar { transition: transform 0.25s var(--np-ease), visibility 0.25s; }
+.np-js .np-sidebar[data-open] { transform: none; visibility: visible; }
+.np-layout-sidebar .np-main { max-width: 86rem; margin-inline: 0; }
+@media (min-width: 1080px) {
+  .np-shell { grid-template-columns: 16.5rem minmax(0, 1fr); }
+  .np-sidebar, .np-js .np-sidebar {
+    position: static; z-index: auto; width: auto; overflow: visible;
+    border-bottom: 0; border-right: 1px solid var(--np-border); box-shadow: none;
+    transform: none; visibility: visible;
+  }
+  .np-sidebar > * { position: sticky; top: var(--np-header-height); max-height: calc(100vh - var(--np-header-height)); overflow-y: auto; }
+  .np-layout-sidebar .np-main { padding-inline: var(--np-space-7); }
+}

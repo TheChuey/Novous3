@@ -41,8 +41,10 @@ DEFINITION_SUFFIXES = (".md", ".yaml")
 DEFAULT_FOLDER = "uncategorized"
 _FOLDER_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 # micro_agents (library/micro_agents/) and micro (library/squads/<id>/micro/) hold micro agent
-# definitions, which are YAML too but are not sub-agents (micro_agents component).
-PRUNED_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git", "micro_agents", "micro"})
+# definitions, which are YAML too but are not sub-agents (micro_agents component). skills-for-agents
+# (library/skills-for-agents/) holds skills: SKILL.md has frontmatter but is not an agent (squad_skills component).
+PRUNED_DIRS = frozenset({"__pycache__", "node_modules", "venv", ".venv", ".git", "micro_agents", "micro",
+                         "skills-for-agents"})
 MAX_DEFINITION_BYTES = 1_000_000
 
 # path -> (mtime, size, looks like a definition)

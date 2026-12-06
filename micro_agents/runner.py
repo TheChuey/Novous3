@@ -9,6 +9,10 @@ Every answer is checked before it counts:
 - finder: runs through the novous_steps bridge (tool input, output and claims checks).
 A failed check is sent back to the micro agent; after the policy's attempts the item ends in error
 (or fail, if the policy says so).
+
+A micro agent with skill commands (a worker, or a checker that is a tester) first runs them: the model
+writes each run_skill call, Python checks it is that command and has the host run it, and the command's
+own RESULT line decides. In a group, workers run first, one at a time, and the others see what they ran.
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ from novous_steps import interface as steps
 from .contract import ERROR, FAIL, PASS, UNCLEAR, GroupResult, MicroAgentDef, MicroHost, MicroItem, MicroResult, PairResult
 from .micro_tools import TOOLS as MICRO_TOOLS
 from .micro_tools import spec_of as micro_tool_spec
-from .prompt import ANSWER_SCHEMAS, answer_shape, build_prompt, item_message
+from .prompt import ANSWER_SCHEMAS, answer_shape, build_prompt, command_message, command_prompt, item_message
 
 ITEM_CHARS = 4000
 WORK_CHARS = 6000
@@ -262,6 +266,93 @@ def _run_item(defn: MicroAgentDef, item: MicroItem, host: MicroHost, system: str
     return record
 
 
+# --- Skill commands (a worker, or a checker that is a tester) ---------------------------------------------
+
+def _skill_result(output: str) -> dict[str, Any]:
+    try:
+        data = json.loads(output)
+    except (TypeError, json.JSONDecodeError):
+        return {"status": "ERROR", "problem": "the skill call returned no JSON"}
+    return data if isinstance(data, dict) else {"status": "ERROR", "problem": "the skill call returned no JSON object"}
+
+
+def _ran(data: dict[str, Any]) -> bool:
+    """The command ran: PASS, BLOCKED, or it started and then failed (a refused call did not run)."""
+    return data.get("status") in ("PASS", "BLOCKED") or data.get("seconds") is not None
+
+
+def _run_commands(defn: MicroAgentDef, host: MicroHost, task: str, work: str, policy: dict[str, Any],
+                  result: MicroResult) -> tuple[dict[str, Any], str]:
+    """Its commands, in order: the model writes each run_skill call, Python checks it is that command and has
+    the host run it; a refused call is sent back (up to the policy's attempts). The status is decided in
+    Python: pass only when every command printed PASS; it stops at the first one that did not.
+    Returns (the item record, the commands' output as evidence)."""
+    attempts = max(1, int(policy["attempts"]))
+    record: dict[str, Any] = {"label": "its commands", "status": PASS, "reason": "", "quotes": [], "problems": [],
+                              "attempts": 0, "decided_by": "python", "tools_used": []}
+    lines: list[str] = []
+    evidence: list[str] = []
+
+    def note(step: str, attempt: int, **data: Any) -> None:
+        result.trace.append({"item": record["label"], "step": step, "attempt": attempt, **data})
+
+    try:
+        ask = host.ask_for(defn.model or host.default_model)
+        system = command_prompt(defn, host.skill_prompt(defn.skills, defn.commands))
+    except Exception as exc:  # a host without skills
+        record.update(status=ERROR, reason=f"its skills could not be loaded: {exc}")
+        return record, ""
+    for name in defn.commands:
+        command = name.rpartition(":")[2].strip().removesuffix("()")
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": command_message(command, task, _cap(work, ITEM_CHARS), lines)}]
+        data: dict[str, Any] | None = None
+        problems: list[str] = []
+        for attempt in range(1, attempts + 1):
+            record["attempts"] += 1
+            try:
+                answer = ask(messages, ANSWER_SCHEMAS["worker"])
+            except ValueError as exc:
+                problems = [f"Your reply was not valid JSON: {exc}"]
+                note("ask_call", attempt, error=problems[0])
+                messages.append({"role": "user", "content": _reply(FAIL, problems, "Reply with JSON only.")})
+                continue
+            messages.append({"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)})
+            asked = str(answer.get("command") or "").strip().removesuffix("()")
+            if asked != command:
+                problems = [f'Run your command "{command}" now, not "{asked or "nothing"}".']
+                note("check_call", attempt, call=answer, problems=problems)
+            else:
+                try:
+                    output = str(host.run_skill(defn.id, defn.skills, defn.commands, str(answer.get("script") or ""),
+                                                command, answer.get("args") or {}))
+                except Exception as exc:
+                    output = json.dumps({"status": "ERROR", "problem": f"the host could not run it: {exc}"})
+                found = _skill_result(output)
+                note("run_skill", attempt, call=answer, output=_cap(output, ITEM_CHARS), status=found.get("status"))
+                if _ran(found):
+                    data = found
+                    result.tool_results.append(("run_skill", output))
+                    break
+                problems = [str(found.get("problem") or "Novous refused the call.")]
+            messages.append({"role": "user", "content": _reply(FAIL, problems, "Fix the call; reply with JSON only.")})
+        record["tools_used"].append({"tool": f"run_skill {command}", "by": "model",
+                                     "ok": bool(data) and data.get("status") == "PASS"})
+        if data is None:
+            record.update(status=FAIL, reason=f"it did not run {command}: {'; '.join(problems)}", problems=problems)
+            return record, "\n\n".join(evidence)
+        line = str(data.get("result") or "")
+        shown = line or f"{command} -> {data.get('status')}: {data.get('problem') or 'no RESULT line'}"
+        lines.append(shown)
+        record["quotes"].append(shown)
+        evidence.append(f"Tool result (run_skill {command}, run by Novous):\n{_cap(str(data.get('output') or shown), ITEM_CHARS)}")
+        if data.get("status") != "PASS":
+            record.update(status=FAIL, reason=shown)
+            return record, "\n\n".join(evidence)
+    record["reason"] = "; ".join(lines)
+    return record, "\n\n".join(evidence)
+
+
 def run_micro(defn: MicroAgentDef, items: list[MicroItem], host: MicroHost, task: str = "",
               policy: dict[str, Any] | None = None) -> MicroResult:
     policy = {**steps.POLICY, **defn.policy, **(policy or {})}
@@ -269,6 +360,15 @@ def run_micro(defn: MicroAgentDef, items: list[MicroItem], host: MicroHost, task
     specs = {tool: host.tool_spec(tool) for tool in defn.tools}
     system = build_prompt(defn, specs)
     result = MicroResult(defn.id, defn.name, defn.role)
+    if defn.commands:  # 0. a worker or a tester runs its skill commands first; Python reads their status
+        record, ran = _run_commands(defn, host, task, items[0].text if items else "", policy, result)
+        result.items.append(record)
+        if defn.role == "worker" or record["status"] != PASS:
+            result.status = record["status"]
+            result.seconds = round(time.perf_counter() - started, 1)
+            return result
+        items = [MicroItem(item.label, item.text, "\n\n".join(part for part in (ran, item.evidence) if part), item.verdict)
+                 for item in items]
     if defn.role == "finder":
         ask = host.ask_for(defn.model or host.default_model)
         for item in items:
@@ -301,15 +401,33 @@ def _parallel(defns: list[MicroAgentDef], work, host: MicroHost) -> list[MicroRe
 
 def run_group(defns: list[MicroAgentDef], host: MicroHost, work: str, task: str = "",
               tool_results: Iterable[tuple[str, str]] = (), known_tools: Iterable[str] = ()) -> GroupResult:
-    """A sub-agent's micro agents, in parallel, on its result. Any checker's fail fails the group."""
+    """A sub-agent's micro agents on its result: its workers first, one at a time in their order (each
+    sees what the ones before it ran), then the others in parallel, seeing the workers' commands too. A
+    worker's or a checker's fail fails the group; after a failed worker the others do not run."""
     tool_results, known_tools = list(tool_results), list(known_tools)
-    results = _parallel(defns, lambda d: run_micro(d, split_items(d, work, task, tool_results, known_tools), host, task), host)
+    results: list[MicroResult] = []
+    stopped: MicroResult | None = None
+    for defn in [d for d in defns if d.role == "worker"]:
+        done = run_micro(defn, split_items(defn, work, task, tool_results, known_tools), host, task)
+        results.append(done)
+        tool_results.extend(done.tool_results)
+        if done.status != PASS:
+            stopped = done
+            break
+    others = [d for d in defns if d.role != "worker"]
+    if stopped is None:
+        results += _parallel(others, lambda d: run_micro(d, split_items(d, work, task, tool_results, known_tools),
+                                                         host, task), host)
     group = GroupResult(results=results)
+    if stopped is not None and others:
+        group.notes.append(f"[{', '.join(d.name for d in others)}] skipped: {stopped.name} did not pass.")
     for result in results:
-        if result.role == "checker" and result.status == FAIL:
+        # A worker that did not pass did not do its job, whatever the reason: that fails the group too.
+        if (result.role == "checker" and result.status == FAIL) or (result.role == "worker" and result.status != PASS):
             group.problems.extend(f"[{result.name}] {item['label']}: {item.get('reason') or '; '.join(item['problems'])}"
                                   + (f" (quote: \"{item['quotes'][0]}\")" if item.get("quotes") else "")
-                                  for item in result.items if item["status"] == FAIL)
+                                  for item in result.items
+                                  if item["status"] == FAIL or (result.role == "worker" and item["status"] != PASS))
         elif result.status in (UNCLEAR, ERROR):
             group.notes.append(f"[{result.name}] {result.status}: "
                                + ("; ".join(result.reasons()) or "it could not decide from the evidence"))

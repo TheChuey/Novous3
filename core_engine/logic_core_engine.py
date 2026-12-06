@@ -47,6 +47,9 @@ _CURRENT_AGENT_ID: ContextVar[str] = ContextVar("current_agent_id", default="")
 # Called after every successful tool call with (trace_id, agent_id, tool, args, result_text), so a
 # squad run can keep live evidence of what each tool really returned (orchestration registers one).
 TOOL_RESULT_HOOKS: list[Callable[[str, str, str, Any, str], None]] = []
+# Called with every agent profile loaded from a Markdown file and its frontmatter, so a component can add
+# to it (orchestration registers squad skills: the run_skill tool and the agent's "## Skills" section).
+PROFILE_HOOKS: list[Callable[[Any, dict], None]] = []
 # What a turn returns when it used every tool round without writing a final answer. It is not a
 # result: a squad run fails the task when a member returns it.
 ROUNDS_EXHAUSTED_REPLY = "(Executed maximum tool rounds without final text summary.)"
@@ -523,6 +526,8 @@ class AgentLibrary:
             )
 
         profile.system_prompt = "\n\n".join(p for p in prompt_parts if p)
+        for hook in PROFILE_HOOKS:
+            hook(profile, meta)
         return profile
 
     def load_agent(self, agent_id: str, environment: str = "workspace") -> AgentProfile:

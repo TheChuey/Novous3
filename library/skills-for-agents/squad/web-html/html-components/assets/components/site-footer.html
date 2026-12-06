@@ -1,0 +1,15 @@
+<div class="np-footer-inner">
+<p class="np-footer-brand">{{brand}}</p>
+{{#text}}
+<p class="np-footer-text">{{text}}</p>
+{{/text}}
+{{#has_links}}
+<nav class="np-footer-nav" aria-label="Footer">
+<ul>
+{{#links}}
+<li><a href="{{href}}">{{text}}</a></li>
+{{/links}}
+</ul>
+</nav>
+{{/has_links}}
+</div>

@@ -5,6 +5,7 @@
 id: my-micro-agent            # edit: lower-case letters, digits and dashes
 name: My micro agent          # edit
 role: checker                 # checker (judges) | editor (rewrites) | finder (finds with a tool)
+                              #   | worker (does one job by running skill commands)
 focus: >-                     # edit: its ONE job, in one sentence
   Check that each factual claim is supported by a source.
 model: qwen2.5-coder:14b
@@ -20,6 +21,10 @@ always_run: [verify_numbers, check_links]  # micro tools Python runs on every it
                               #   field is set (non-empty list, text or true), Python fails the item
                               #   without asking the model
 # quotes_from: evidence       # optional, checkers: quotes must come from the evidence, not the sub-agent's result
+# skills: [squad/python-env/requirements]   # a worker, or a checker that tests: the skills it runs
+# commands: [install_requirements]          #   and its 1-2 commands from them. Python runs each call and
+                              #   takes the status from the command's own RESULT line; a tester
+                              #   then judges the output. A worker needs no tools or example.
 input: claims               # what Novous hands it, one item at a time:
                               #   work        the sub-agent's whole result
                               #   claims      each sentence that states a fact

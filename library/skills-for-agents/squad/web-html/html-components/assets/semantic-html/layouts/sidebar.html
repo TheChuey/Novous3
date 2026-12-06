@@ -1,0 +1,24 @@
+{{> head}}
+<body class="np-page np-layout-{{layout}}" data-page-type="{{page_type}}">
+<a class="np-skip" href="#np-main">Skip to the content</a>
+<header class="np-header" id="np-top">
+<!-- region:header -->
+</header>
+<div class="np-shell">
+{{#has.sidebar}}
+<aside class="np-sidebar" id="np-sidebar" aria-label="Sidebar">
+<!-- region:sidebar -->
+</aside>
+{{/has.sidebar}}
+<main class="np-main" id="np-main" tabindex="-1">
+<!-- region:main -->
+</main>
+</div>
+<footer class="np-footer">
+<!-- region:footer -->
+</footer>
+{{#has.aside}}
+<!-- region:aside -->
+{{/has.aside}}
+</body>
+</html>

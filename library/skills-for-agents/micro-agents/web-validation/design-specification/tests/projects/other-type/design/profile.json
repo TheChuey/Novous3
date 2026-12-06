@@ -1,0 +1,162 @@
+{
+  "page_type": "admin",
+  "name": "Admin panel",
+  "description": "A working tool: a sidebar, filterable and sortable tables, forms and tabbed settings.",
+  "layout": {
+    "name": "sidebar",
+    "description": "a header across the top, a sidebar of links beside the main area, and a footer",
+    "regions": [
+      "header",
+      "sidebar",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "title": {
+    "component": "page-title",
+    "region": "main"
+  },
+  "chrome": [
+    "site-header",
+    "sidebar-nav",
+    "site-footer"
+  ],
+  "rules": [
+    {
+      "when": {
+        "kind": "stats"
+      },
+      "component": "stat-cards",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "table"
+      },
+      "component": "data-table",
+      "options": {
+        "filter": true
+      },
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "records"
+      },
+      "component": "article-grid",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "form"
+      },
+      "component": "form-panel",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "gallery"
+      },
+      "component": "gallery",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "items_min": 2
+      },
+      "component": "tabs",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "list_min": 3,
+        "items_max": 0
+      },
+      "component": "activity-list",
+      "region": "main"
+    }
+  ],
+  "fallback": "content-section",
+  "components": [
+    "activity-list",
+    "article-grid",
+    "content-section",
+    "data-table",
+    "form-panel",
+    "gallery",
+    "page-title",
+    "sidebar-nav",
+    "site-footer",
+    "site-header",
+    "stat-cards",
+    "tabs"
+  ],
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle"
+  ],
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "palette": "teal-graphite",
+  "tokens": {
+    "light": {
+      "bg": "#f4f6f7",
+      "surface": "#ffffff",
+      "surface-2": "#eceff1",
+      "text": "#1f2428",
+      "muted": "#566069",
+      "border": "#dbe0e3",
+      "primary": "#0f766e",
+      "primary-contrast": "#ffffff",
+      "accent": "#6d28d9",
+      "accent-contrast": "#ffffff",
+      "success": "#15803d",
+      "danger": "#b42318",
+      "shadow": "0 1px 2px rgba(15, 23, 30, 0.07), 0 4px 14px rgba(15, 23, 30, 0.05)"
+    },
+    "dark": {
+      "bg": "#101315",
+      "surface": "#181d20",
+      "surface-2": "#20272b",
+      "text": "#e8ecee",
+      "muted": "#a5b0b6",
+      "border": "#2d363b",
+      "primary": "#5eead4",
+      "primary-contrast": "#0b1413",
+      "accent": "#c4b5fd",
+      "accent-contrast": "#101315",
+      "success": "#4ade80",
+      "danger": "#fca5a5",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.35)"
+    }
+  },
+  "fonts": {
+    "body": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "heading": "system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, sans-serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "compact",
+    "base_px": 15,
+    "ratio": 1.2,
+    "line_height": 1.55,
+    "steps": {
+      "-1": "0.781rem",
+      "0": "0.938rem",
+      "1": "1.125rem",
+      "2": "1.350rem",
+      "3": "1.620rem",
+      "4": "1.944rem",
+      "5": "2.333rem"
+    }
+  },
+  "shape": {
+    "radius": "8px"
+  },
+  "profile_file": "profiles/admin.json"
+}

@@ -20,6 +20,11 @@ function send(method, url, body) {
   }).then(jsonOrThrow);
 }
 
+/** A skill id ("kind/category/skill") as URL path segments. */
+function skillPath(skillId) {
+  return String(skillId || '').split('/').map(encodeURIComponent).join('/');
+}
+
 function libraryBase(kind) {
   return kind === 'subagent' ? '/api/subagent-library' : '/api/library';
 }
@@ -646,6 +651,28 @@ export const Api = {
   // The Python a Novous step runs: { id, name, standalone, note, files: [{ path, code }] }.
   async getNovousStepCode(stepId) {
     return get(`/api/novous-steps/${encodeURIComponent(stepId)}/code`);
+  },
+  // --- Skills for agents (squad_skills component): library/skills-for-agents/<kind>/<category>/<skill> ---
+  // { kinds: [{ id, name, description, runnable, categories: [{ id, name, description,
+  //   skills: [{ id, name, kind, category, description, ok, problems, commands }] }] }] }
+  async listSkills() {
+    return get('/api/skills-for-agents');
+  },
+  // One skill: the summary plus how, for_agent, markdown, prompt_section and has_cases.
+  async getSkill(skillId) {
+    return get(`/api/skills-for-agents/${skillPath(skillId)}`);
+  },
+  // SKILL.md, tests/cases.json and the scripts for "View skill": { id, name, note, files: [{ path, code }] }.
+  async getSkillCode(skillId) {
+    return get(`/api/skills-for-agents/${skillPath(skillId)}/code`);
+  },
+  // Run tests/cases.json in throwaway folders: { cases: [{ name, ok, status, line, problems }], passed, total }.
+  async testSkill(skillId) {
+    return send('POST', `/api/skills-for-agents/${skillPath(skillId)}/test`);
+  },
+  // The folders a squad's last run used: { output, assets, assets_exists, files: [{ path, bytes }] }.
+  async getSkillPaths(squadId) {
+    return get(`/api/skill-paths/${encodeURIComponent(squadId)}`);
   },
   // One micro agent tool check: { task, tools, model? } -> { status, problems, answer, quotes, call, trace, ... }.
   async runMicroToolCheck(body) {

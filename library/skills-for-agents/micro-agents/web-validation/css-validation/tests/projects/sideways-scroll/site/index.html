@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Team Admin</title>
+<meta name="description" content="Manage who can use the workspace, what they can see, and how they hear about changes.">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/layout.css">
+<link rel="stylesheet" href="css/components.css">
+<script src="js/main.js" defer></script>
+<script src="js/behaviours.js" defer></script>
+</head>
+<body class="np-page np-layout-sidebar" data-page-type="admin">
+<a class="np-skip" href="#np-main">Skip to the content</a>
+<header class="np-header" id="np-top">
+<div class="np-header-inner">
+<button class="np-icon-button np-menu-button" type="button" aria-controls="np-sidebar" aria-expanded="false" data-np-nav-toggle hidden><span class="np-burger" aria-hidden="true"></span><span class="np-visually-hidden">Menu</span></button>
+<a class="np-brand" href="#np-top">Team Admin</a>
+<div class="np-header-actions">
+<button class="np-icon-button np-theme-button" type="button" aria-pressed="false" data-np-theme-toggle hidden><span class="np-theme-icon" aria-hidden="true"></span><span class="np-visually-hidden">Dark theme</span></button>
+</div>
+</div>
+</header>
+<div class="np-shell">
+<aside class="np-sidebar" id="np-sidebar" aria-label="Sidebar">
+<nav class="np-sidebar-nav" aria-label="Sections">
+<p class="np-sidebar-title">Team Admin</p>
+<ul>
+<li><a href="#settings">Settings</a></li>
+<li><a href="#recent-changes">Recent changes</a></li>
+<li><a href="#members">Members</a></li>
+<li><a href="#invite-a-teammate">Invite a teammate</a></li>
+</ul>
+</nav>
+</aside>
+<main class="np-main" id="np-main" tabindex="-1">
+<div class="np-page-title">
+<div class="np-page-title-text">
+<h1 id="np-title">Team Admin</h1>
+<p class="np-lead">Manage who can use the workspace, what they can see, and how they hear about changes.</p>
+</div>
+</div>
+<section class="np-section np-tabs" id="settings" aria-labelledby="settings-title">
+<h2 class="np-section-title" id="settings-title">Settings</h2>
+<div class="np-tabset" data-np-tabs>
+<div class="np-tablist" role="tablist" aria-label="Settings" hidden>
+<button class="np-tab" type="button" role="tab" id="settings-tab1" aria-controls="settings-panel1" aria-selected="true" tabindex="0">Profile</button>
+<button class="np-tab" type="button" role="tab" id="settings-tab2" aria-controls="settings-panel2" aria-selected="false" tabindex="-1">Notifications</button>
+<button class="np-tab" type="button" role="tab" id="settings-tab3" aria-controls="settings-panel3" aria-selected="false" tabindex="-1">Security</button>
+</div>
+<div class="np-tabpanel" id="settings-panel1" data-np-tab-for="settings-tab1">
+<h3 class="np-tabpanel-title">Profile</h3>
+<p>Your name, photo and time zone are shown to everyone in the workspace.</p>
+</div>
+<div class="np-tabpanel" id="settings-panel2" data-np-tab-for="settings-tab2">
+<h3 class="np-tabpanel-title">Notifications</h3>
+<p>Choose a daily summary, or instant alerts for mentions and assignments.</p>
+</div>
+<div class="np-tabpanel" id="settings-panel3" data-np-tab-for="settings-tab3">
+<h3 class="np-tabpanel-title">Security</h3>
+<p>Two-step sign-in is required for every administrator and recommended for everyone.</p>
+</div>
+</div>
+</section>
+<section class="np-section np-activity-list" id="recent-changes" aria-labelledby="recent-changes-title">
+<h2 class="np-section-title" id="recent-changes-title">Recent changes</h2>
+<ol class="np-timeline">
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>Maya Chen made Omar Haddad an Editor</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>Two-step sign-in was turned on for administrators</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>Priya Nair invited three new members</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>The billing contact was updated</p></li>
+</ol>
+</section>
+<section class="np-section np-data-table" id="members" aria-labelledby="members-title">
+<h2 class="np-section-title" id="members-title">Members</h2>
+<div class="np-table-tools" data-np-filter-tools hidden>
+<label class="np-label" for="members-filter">Filter the rows</label>
+<input class="np-input np-filter" id="members-filter" type="search" autocomplete="off" data-np-filter="members-table">
+<p class="np-filter-count" data-np-filter-count="members-table" aria-live="polite"></p>
+</div>
+<div class="np-table-wrap" tabindex="0" role="region" aria-label="Members">
+<table class="np-table" id="members-table" data-np-sort>
+<thead>
+<tr>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="0">Name<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="1">Email<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="2">Role<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="3">Status<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="4">Last active<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Maya Chen</td>
+<td>maya.chen@example.com</td>
+<td>Owner</td>
+<td>Active</td>
+<td>Today</td>
+</tr>
+<tr>
+<td>Omar Haddad</td>
+<td>omar.haddad@example.com</td>
+<td>Editor</td>
+<td>Active</td>
+<td>Today</td>
+</tr>
+<tr>
+<td>Priya Nair</td>
+<td>priya.nair@example.com</td>
+<td>Admin</td>
+<td>Active</td>
+<td>Yesterday</td>
+</tr>
+<tr>
+<td>Lucas Moreau</td>
+<td>lucas.moreau@example.com</td>
+<td>Viewer</td>
+<td>Invited</td>
+<td>Never</td>
+</tr>
+<tr>
+<td>Sofia Rossi</td>
+<td>sofia.rossi@example.com</td>
+<td>Editor</td>
+<td>Active</td>
+<td>3 days ago</td>
+</tr>
+<tr>
+<td>Kwame Mensah</td>
+<td>kwame.mensah@example.com</td>
+<td>Viewer</td>
+<td>Suspended</td>
+<td>2 weeks ago</td>
+</tr>
+<tr>
+<td>Hana Sato</td>
+<td>hana.sato@example.com</td>
+<td>Editor</td>
+<td>Active</td>
+<td>Today</td>
+</tr>
+<tr>
+<td>Ben Carter</td>
+<td>ben.carter@example.com</td>
+<td>Viewer</td>
+<td>Active</td>
+<td>Last week</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="np-section np-form-panel" id="invite-a-teammate" aria-labelledby="invite-a-teammate-title">
+<h2 class="np-section-title" id="invite-a-teammate-title">Invite a teammate</h2>
+<p class="np-intro">They will get an email with a link to join this workspace.</p>
+<form class="np-form" action="#invite-a-teammate" method="post" novalidate data-np-validate>
+<div class="np-field">
+<label class="np-label" for="invite-a-teammate-full-name">Full name <span class="np-required" aria-hidden="true">*</span></label>
+<input class="np-input" id="invite-a-teammate-full-name" name="full-name" type="text" required aria-describedby="invite-a-teammate-full-name-error">
+<p class="np-error" id="invite-a-teammate-full-name-error" data-np-error-for="invite-a-teammate-full-name"></p>
+</div>
+<div class="np-field">
+<label class="np-label" for="invite-a-teammate-email">Email <span class="np-required" aria-hidden="true">*</span></label>
+<input class="np-input" id="invite-a-teammate-email" name="email" type="email" autocomplete="email" required aria-describedby="invite-a-teammate-email-error">
+<p class="np-error" id="invite-a-teammate-email-error" data-np-error-for="invite-a-teammate-email"></p>
+</div>
+<div class="np-field">
+<label class="np-label" for="invite-a-teammate-role">Role <span class="np-required" aria-hidden="true">*</span></label>
+<select class="np-input" id="invite-a-teammate-role" name="role" required aria-describedby="invite-a-teammate-role-error">
+<option value="">Choose one</option>
+<option>Viewer</option>
+<option>Editor</option>
+<option>Admin</option>
+</select>
+<p class="np-error" id="invite-a-teammate-role-error" data-np-error-for="invite-a-teammate-role"></p>
+</div>
+<div class="np-form-actions">
+<button class="np-button" type="submit">Send invite</button>
+</div>
+<p class="np-form-status" role="status" data-np-form-status></p>
+</form>
+</section>
+</main>
+</div>
+<footer class="np-footer">
+<div class="np-footer-inner">
+<p class="np-footer-brand">Team Admin</p>
+<nav class="np-footer-nav" aria-label="Footer">
+<ul>
+<li><a href="#settings">Settings</a></li>
+<li><a href="#recent-changes">Recent changes</a></li>
+<li><a href="#members">Members</a></li>
+<li><a href="#invite-a-teammate">Invite a teammate</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+</body>
+</html>

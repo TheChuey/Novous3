@@ -1,0 +1,352 @@
+{
+  "source": "starter",
+  "page_type": "dashboard",
+  "title": "Sales Overview",
+  "subtitle": "Orders, revenue and returns for the first half of the year, updated every Monday morning.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "stats",
+      "heading": "Key figures",
+      "stats": [
+        {
+          "label": "Revenue",
+          "value": "$482,300"
+        },
+        {
+          "label": "Orders",
+          "value": "6,214"
+        },
+        {
+          "label": "Average order",
+          "value": "$77.61"
+        },
+        {
+          "label": "Return rate",
+          "value": "2.4%"
+        }
+      ],
+      "source": "1-overview.md",
+      "id": "b1",
+      "anchor": "key-figures"
+    },
+    {
+      "kind": "section",
+      "heading": "Recent activity",
+      "paragraphs": [],
+      "list": [
+        "The spring catalogue launched in every region",
+        "The free-shipping threshold dropped to $50",
+        "The new Leeds warehouse started shipping orders",
+        "Support's average first reply fell to 3 hours"
+      ],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-overview.md",
+      "id": "b2",
+      "anchor": "recent-activity"
+    },
+    {
+      "kind": "table",
+      "heading": "Monthly sales",
+      "columns": [
+        {
+          "name": "Month",
+          "numeric": false
+        },
+        {
+          "name": "Orders",
+          "numeric": true
+        },
+        {
+          "name": "Revenue",
+          "numeric": true
+        },
+        {
+          "name": "Returns",
+          "numeric": true
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "text": "January",
+              "number": null
+            },
+            {
+              "text": "812",
+              "number": 812.0
+            },
+            {
+              "text": "$61,480",
+              "number": 61480.0
+            },
+            {
+              "text": "21",
+              "number": 21.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "February",
+              "number": null
+            },
+            {
+              "text": "874",
+              "number": 874.0
+            },
+            {
+              "text": "$66,020",
+              "number": 66020.0
+            },
+            {
+              "text": "19",
+              "number": 19.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "March",
+              "number": null
+            },
+            {
+              "text": "1032",
+              "number": 1032.0
+            },
+            {
+              "text": "$79,410",
+              "number": 79410.0
+            },
+            {
+              "text": "26",
+              "number": 26.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "April",
+              "number": null
+            },
+            {
+              "text": "1096",
+              "number": 1096.0
+            },
+            {
+              "text": "$84,950",
+              "number": 84950.0
+            },
+            {
+              "text": "24",
+              "number": 24.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "May",
+              "number": null
+            },
+            {
+              "text": "1158",
+              "number": 1158.0
+            },
+            {
+              "text": "$90,220",
+              "number": 90220.0
+            },
+            {
+              "text": "31",
+              "number": 31.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "June",
+              "number": null
+            },
+            {
+              "text": "1242",
+              "number": 1242.0
+            },
+            {
+              "text": "$100,220",
+              "number": 100220.0
+            },
+            {
+              "text": "28",
+              "number": 28.0
+            }
+          ]
+        }
+      ],
+      "numeric": true,
+      "source": "2-monthly-sales.csv",
+      "id": "b3",
+      "anchor": "monthly-sales"
+    },
+    {
+      "kind": "table",
+      "heading": "Sales by region",
+      "columns": [
+        {
+          "name": "Region",
+          "numeric": false
+        },
+        {
+          "name": "Customers",
+          "numeric": true
+        },
+        {
+          "name": "Revenue",
+          "numeric": true
+        },
+        {
+          "name": "Growth",
+          "numeric": true
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "text": "North",
+              "number": null
+            },
+            {
+              "text": "1840",
+              "number": 1840.0
+            },
+            {
+              "text": "$142,600",
+              "number": 142600.0
+            },
+            {
+              "text": "8.2%",
+              "number": 8.2
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "South",
+              "number": null
+            },
+            {
+              "text": "1525",
+              "number": 1525.0
+            },
+            {
+              "text": "$118,900",
+              "number": 118900.0
+            },
+            {
+              "text": "5.7%",
+              "number": 5.7
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "East",
+              "number": null
+            },
+            {
+              "text": "1210",
+              "number": 1210.0
+            },
+            {
+              "text": "$96,400",
+              "number": 96400.0
+            },
+            {
+              "text": "11.3%",
+              "number": 11.3
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "West",
+              "number": null
+            },
+            {
+              "text": "982",
+              "number": 982.0
+            },
+            {
+              "text": "$77,800",
+              "number": 77800.0
+            },
+            {
+              "text": "3.9%",
+              "number": 3.9
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Online only",
+              "number": null
+            },
+            {
+              "text": "656",
+              "number": 656.0
+            },
+            {
+              "text": "$46,600",
+              "number": 46600.0
+            },
+            {
+              "text": "14.8%",
+              "number": 14.8
+            }
+          ]
+        }
+      ],
+      "numeric": true,
+      "source": "3-sales-by-region.csv",
+      "id": "b4",
+      "anchor": "sales-by-region"
+    }
+  ],
+  "files": [
+    {
+      "path": "1-overview.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "2-monthly-sales.csv",
+      "kind": "csv",
+      "used": true
+    },
+    {
+      "path": "3-sales-by-region.csv",
+      "kind": "csv",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

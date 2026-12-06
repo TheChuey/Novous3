@@ -1,0 +1,22 @@
+{{> open}}
+{{#intro}}
+<p class="np-intro">{{intro}}</p>
+{{/intro}}
+<div class="np-plans">
+{{#records}}
+<article class="np-plan{{#featured}} np-plan-featured{{/featured}}">
+{{#featured}}
+<p class="np-plan-badge">Most popular</p>
+{{/featured}}
+<h3>{{title}}</h3>
+<p class="np-plan-price">{{price}}</p>
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#choose}}
+<a class="np-button{{^featured}} np-button-quiet{{/featured}}" href="{{href}}">{{text}}</a>
+{{/choose}}
+</article>
+{{/records}}
+</div>
+</section>

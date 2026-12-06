@@ -1,0 +1,36 @@
+{{> open}}
+{{#intro}}
+<p class="np-intro">{{intro}}</p>
+{{/intro}}
+<ul class="np-products">
+{{#records}}
+<li class="np-product" data-np-category-of="{{category}}">
+<article class="np-card np-product-card">
+{{#image}}
+<img class="np-card-media" src="{{src}}" alt="{{alt}}" loading="lazy">
+{{/image}}
+{{^image}}
+<div class="np-card-media np-placeholder" aria-hidden="true">{{initial}}</div>
+{{/image}}
+<div class="np-card-body">
+{{#category}}
+<p class="np-kicker">{{category}}</p>
+{{/category}}
+<h3>{{title}}</h3>
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+<div class="np-product-foot">
+{{#price}}
+<p class="np-price">{{price}}</p>
+{{/price}}
+{{#buyable}}
+<button class="np-button np-add" type="button" data-np-add="{{key}}" data-np-name="{{title}}" data-np-price="{{price_value}}" hidden>Add to cart<span class="np-visually-hidden">: {{title}}</span></button>
+{{/buyable}}
+</div>
+</div>
+</article>
+</li>
+{{/records}}
+</ul>
+</section>

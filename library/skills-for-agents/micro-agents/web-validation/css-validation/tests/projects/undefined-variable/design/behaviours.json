@@ -1,0 +1,37 @@
+{
+  "page_type": "landing",
+  "file": "site/js/behaviours.js",
+  "behaviours": [
+    {
+      "name": "theme-toggle",
+      "purpose": "switches between the light and dark themes and remembers the choice",
+      "hooks": [
+        "[data-np-theme-toggle]"
+      ]
+    },
+    {
+      "name": "nav-toggle",
+      "purpose": "opens and closes the links on small screens with the menu button",
+      "hooks": [
+        "[data-np-nav-toggle][aria-controls]"
+      ]
+    },
+    {
+      "name": "accordion",
+      "purpose": "opens and closes the answer of each question",
+      "hooks": [
+        "[data-np-accordion]",
+        "button[aria-controls]"
+      ]
+    },
+    {
+      "name": "form-validate",
+      "purpose": "checks each field and shows its problem; says that nothing was sent",
+      "hooks": [
+        "form[data-np-validate]",
+        "[data-np-error-for]",
+        "[data-np-form-status]"
+      ]
+    }
+  ]
+}

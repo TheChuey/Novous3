@@ -1,0 +1,251 @@
+{
+  "source": "starter",
+  "page_type": "e-commerce",
+  "title": "Hearth & Kiln",
+  "subtitle": "Handmade stoneware for slow mornings, fired in small batches in our Bristol studio.",
+  "cta": {
+    "text": "Shop the collection",
+    "href": "#the-collection"
+  },
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "records",
+      "heading": "The collection",
+      "intro": "",
+      "subtype": "products",
+      "records": [
+        {
+          "title": "Morning Mug",
+          "text": "A wide, heavy mug in speckled oat glaze that holds heat for the whole cup.",
+          "price": "$28.00",
+          "price_value": 28.0,
+          "image": {
+            "src": "images/morning-mug.svg",
+            "alt": "Morning Mug"
+          },
+          "category": "Mugs",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Espresso Cup Pair",
+          "text": "Two small cups with a thumb rest, glazed deep moss green.",
+          "price": "$34.00",
+          "price_value": 34.0,
+          "image": {
+            "src": "images/espresso-cups.svg",
+            "alt": "Espresso Cup Pair"
+          },
+          "category": "Mugs",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Breakfast Bowl",
+          "text": "Deep enough for porridge, wide enough for ramen.",
+          "price": "$32.00",
+          "price_value": 32.0,
+          "image": {
+            "src": "images/breakfast-bowl.svg",
+            "alt": "Breakfast Bowl"
+          },
+          "category": "Bowls",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Serving Bowl",
+          "text": "A generous bowl for salads and shared plates, with a rolled rim.",
+          "price": "$68.00",
+          "price_value": 68.0,
+          "image": {
+            "src": "images/serving-bowl.svg",
+            "alt": "Serving Bowl"
+          },
+          "category": "Bowls",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Dinner Plate",
+          "text": "A matte-rimmed plate with a glossy centre that does not scratch.",
+          "price": "$36.00",
+          "price_value": 36.0,
+          "image": {
+            "src": "images/dinner-plate.svg",
+            "alt": "Dinner Plate"
+          },
+          "category": "Plates",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Side Plate Set",
+          "text": "Four side plates in four glazes, made to be mixed.",
+          "price": "$58.00",
+          "price_value": 58.0,
+          "image": {
+            "src": "images/side-plates.svg",
+            "alt": "Side Plate Set"
+          },
+          "category": "Plates",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Pour-over Dripper",
+          "text": "A stoneware dripper that fits most mugs and standard paper filters.",
+          "price": "$42.00",
+          "price_value": 42.0,
+          "image": {
+            "src": "images/dripper.svg",
+            "alt": "Pour-over Dripper"
+          },
+          "category": "Coffee",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Stoneware Carafe",
+          "text": "Holds a litre of coffee or water, with a pinched spout that never drips.",
+          "price": "$54.00",
+          "price_value": 54.0,
+          "image": {
+            "src": "images/carafe.svg",
+            "alt": "Stoneware Carafe"
+          },
+          "category": "Coffee",
+          "meta": "",
+          "link": ""
+        }
+      ],
+      "categories": [
+        "Bowls",
+        "Coffee",
+        "Mugs",
+        "Plates"
+      ],
+      "source": "2-products.json",
+      "id": "b1",
+      "anchor": "the-collection"
+    },
+    {
+      "kind": "section",
+      "heading": "Why Hearth & Kiln",
+      "paragraphs": [],
+      "list": [],
+      "items": [
+        {
+          "title": "Made by hand",
+          "text": "Every piece is thrown, trimmed and glazed by one of our three potters.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Fired to last",
+          "text": "High-fired stoneware that is safe in the dishwasher, the oven and the microwave.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Packed with care",
+          "text": "Plastic-free packaging, and free replacement if anything arrives broken.",
+          "list": [],
+          "image": null
+        }
+      ],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "3-about.md",
+      "id": "b2",
+      "anchor": "why-hearth-kiln"
+    },
+    {
+      "kind": "section",
+      "heading": "Reviews",
+      "paragraphs": [],
+      "list": [],
+      "items": [],
+      "quotes": [
+        {
+          "text": "The mugs keep my coffee warm and my mornings calm.",
+          "cite": "Priya, Manchester"
+        },
+        {
+          "text": "Beautiful glazes, and the plates have survived two toddlers.",
+          "cite": "Daniel, Leeds"
+        }
+      ],
+      "images": [],
+      "link": null,
+      "source": "3-about.md",
+      "id": "b3",
+      "anchor": "reviews"
+    }
+  ],
+  "files": [
+    {
+      "path": "1-shop.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "2-products.json",
+      "kind": "json",
+      "used": true
+    },
+    {
+      "path": "3-about.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "images/breakfast-bowl.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/carafe.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/dinner-plate.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/dripper.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/espresso-cups.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/morning-mug.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/serving-bowl.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/side-plates.svg",
+      "kind": "image",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

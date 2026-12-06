@@ -1,0 +1,12 @@
+id: javascript-builder
+name: JavaScript Builder
+role: worker
+focus: >-
+  Write the behaviours the page needs, from the tested JavaScript library, with build_behaviours.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/web-js/javascript-development]
+commands: [build_behaviours]

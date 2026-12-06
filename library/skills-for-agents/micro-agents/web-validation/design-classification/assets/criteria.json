@@ -1,0 +1,28 @@
+{
+  "about": "The design-classification checker's own criteria: what each page type must be, kept apart from the design profiles on purpose, so a mistake in one is caught by the other.",
+  "aliases": {"landing page": "landing", "admin panel": "admin", "admin page": "admin", "ecommerce": "e-commerce",
+              "e commerce": "e-commerce", "e-commerce page": "e-commerce", "online shop": "e-commerce",
+              "online store": "e-commerce", "shop": "e-commerce", "store": "e-commerce", "story book": "storybook",
+              "dashboard page": "dashboard", "magazine page": "magazine", "storybook page": "storybook"},
+  "fields": ["page_type", "name", "description", "layout", "title", "chrome", "rules", "fallback", "components",
+             "behaviours", "breakpoints", "palette", "tokens", "fonts", "typography", "shape", "profile_file"],
+  "tokens": ["bg", "surface", "surface-2", "text", "muted", "border", "primary", "primary-contrast", "accent",
+             "accent-contrast", "success", "danger"],
+  "fonts": ["body", "heading", "mono"],
+  "steps": ["-1", "0", "1", "2", "3", "4", "5"],
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "types": {
+    "dashboard":  {"layout": "sidebar",  "title": "page-title", "chrome": ["site-header", "sidebar-nav", "site-footer"],
+                   "signature": ["stat-cards", "bar-list", "data-table", "activity-list"]},
+    "admin":      {"layout": "sidebar",  "title": "page-title", "chrome": ["site-header", "sidebar-nav", "site-footer"],
+                   "signature": ["data-table", "form-panel", "tabs"]},
+    "e-commerce": {"layout": "shop",     "title": "page-title", "chrome": ["site-header", "site-footer"],
+                   "signature": ["product-grid", "category-bar", "cart-drawer"]},
+    "landing":    {"layout": "stacked",  "title": "hero",       "chrome": ["site-header", "site-footer"],
+                   "signature": ["feature-grid", "testimonial-list", "pricing-table", "faq", "cta-band", "form-panel"]},
+    "magazine":   {"layout": "magazine", "title": "masthead",   "chrome": ["site-header", "site-footer"],
+                   "signature": ["featured-story", "article-grid"]},
+    "storybook":  {"layout": "book",     "title": "cover",      "chrome": ["site-header", "site-footer"],
+                   "signature": ["chapter"]}
+  }
+}

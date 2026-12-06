@@ -1,0 +1,128 @@
+{
+  "source": "starter",
+  "page_type": "storybook",
+  "title": "The Lantern Fox",
+  "subtitle": "A bedtime story in five short chapters.",
+  "cta": null,
+  "hero_image": {
+    "src": "images/cover-fox.svg",
+    "alt": "A small fox holding a glowing lantern"
+  },
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "Chapter One: The Dark Wood",
+      "paragraphs": [
+        "At the edge of the village stood a wood so thick that the moon could not find its way in. The animals who lived there went to bed early, because in the dark they could not see their own paws.",
+        "Only Pip the fox stayed awake. Pip had found something on the path that afternoon: a small brass lantern, cold and empty."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [
+        {
+          "src": "images/dark-wood.svg",
+          "alt": "A dark wood under a crescent moon"
+        }
+      ],
+      "link": null,
+      "source": "story.md",
+      "id": "b1",
+      "anchor": "chapter-one-the-dark-wood"
+    },
+    {
+      "kind": "section",
+      "heading": "Chapter Two: The Firefly's Promise",
+      "paragraphs": [
+        "\"A lantern needs a light,\" said a firefly, landing on the handle. \"I will lend you mine, if you promise to help everyone who is lost tonight.\"",
+        "Pip promised. The firefly climbed inside, and the lantern began to glow, warm and gold."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "story.md",
+      "id": "b2",
+      "anchor": "chapter-two-the-firefly-s-promise"
+    },
+    {
+      "kind": "section",
+      "heading": "Chapter Three: The Lost Hedgehog",
+      "paragraphs": [
+        "Before long Pip heard a small voice crying under a fern. A hedgehog had wandered too far looking for berries and could not find the way home. Pip held up the lantern, and together they followed the path until the hedgehog's door appeared between two roots."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "story.md",
+      "id": "b3",
+      "anchor": "chapter-three-the-lost-hedgehog"
+    },
+    {
+      "kind": "section",
+      "heading": "Chapter Four: The Owl Who Could Not Read",
+      "paragraphs": [
+        "High in an oak, an owl was squinting at a letter. \"I cannot read it in the dark,\" she sighed. Pip climbed as high as a fox can climb and held the lantern close, and the owl read her letter aloud: her daughter was coming home tomorrow."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "story.md",
+      "id": "b4",
+      "anchor": "chapter-four-the-owl-who-could-not-read"
+    },
+    {
+      "kind": "section",
+      "heading": "Chapter Five: Home",
+      "paragraphs": [
+        "When the sky turned pale, the firefly climbed out of the lantern and yawned. \"You kept your promise,\" it said. Pip carried the empty lantern home, and slept all day, and dreamed of light."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [
+        {
+          "src": "images/home.svg",
+          "alt": "A fox asleep in its den at sunrise"
+        }
+      ],
+      "link": null,
+      "source": "story.md",
+      "id": "b5",
+      "anchor": "chapter-five-home"
+    }
+  ],
+  "files": [
+    {
+      "path": "story.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "images/cover-fox.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/dark-wood.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/home.svg",
+      "kind": "image",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

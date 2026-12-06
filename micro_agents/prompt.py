@@ -53,13 +53,36 @@ ANSWER_SCHEMAS: dict[str, dict[str, Any]] = {
     "finder": {"type": "object", "required": ["answer", "quotes"], "properties": {
         "answer": {"type": "string"},
         "quotes": {"type": "array", "items": {"type": "string"}}}},
+    # A worker (or a tester) running one skill command: the run_skill call itself.
+    "worker": {"type": "object", "required": ["script", "command", "args"], "properties": {
+        "script": {"type": "string"},
+        "command": {"type": "string"},
+        "args": {"type": "object"}}},
 }
 
 ANSWER_SHAPES = {
     "checker": '{"verdict": "pass" | "fail" | "unclear", "reason": "one sentence", "quotes": ["exact words from the item or evidence"]}',
     "editor": '{"text": "the whole item, edited", "changes": ["one line per change"]}',
     "finder": '{"answer": "...", "quotes": ["exact words from the tool result"]}',
+    "worker": '{"script": "the script exactly as shown", "command": "the command", "args": {"name": "value"}}',
 }
+
+# What a micro agent that runs skill commands (a worker, or a checker with commands) is told while it runs
+# them; a tester is then given the generic prompt to judge the result.
+COMMAND_PROMPT = """# {name}
+
+## Your one job
+{focus}
+
+{skills}
+
+## Rules
+- Run only your own command, exactly as shown above: copy its script and command, and fill any <argument>
+  with the value the task or the work gives. Leave args as {{}} when the call shows none.
+- Never write a RESULT line yourself: Novous runs the command and reads its RESULT line.
+
+## Answer
+Reply with JSON only, in this shape: {answer_shape}"""
 
 SLOT = re.compile(r"\{(name|focus|input_description|tools_line|example|answer_shape)\}")
 
@@ -114,6 +137,26 @@ def item_message(defn: MicroAgentDef, label: str, text: str, evidence: str = "",
     if evidence:
         parts.append(f"Evidence:\n{evidence}")
     parts.append(then or f"Reply with JSON only: {answer_shape(defn)}")
+    return "\n\n".join(parts)
+
+
+def command_prompt(defn: MicroAgentDef, skills_text: str) -> str:
+    """The system prompt while a micro agent runs its skill commands."""
+    return (COMMAND_PROMPT.replace("{name}", defn.name).replace("{focus}", defn.focus)
+            .replace("{skills}", skills_text.strip() or "## Skills\n(none could be loaded)")
+            .replace("{answer_shape}", ANSWER_SHAPES["worker"]).replace("{{}}", "{}"))
+
+
+def command_message(command: str, task: str = "", work: str = "", done: list[str] | None = None) -> str:
+    """The user message asking for one command; ``done`` lists the RESULT lines of the commands it already ran."""
+    parts = []
+    if task:
+        parts.append(f"Task the work was for:\n{task}")
+    if work:
+        parts.append(f"The sub-agent's result:\n{work}")
+    if done:
+        parts.append("Commands you already ran:\n" + "\n".join(f"- {line}" for line in done))
+    parts.append(f"Run your command {command} now. Reply with JSON only: {ANSWER_SHAPES['worker']}")
     return "\n\n".join(parts)
 
 

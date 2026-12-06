@@ -1,0 +1,341 @@
+{
+  "source": "starter",
+  "page_type": "admin",
+  "title": "Team Admin",
+  "subtitle": "Manage who can use the workspace, what they can see, and how they hear about changes.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "Settings",
+      "paragraphs": [],
+      "list": [],
+      "items": [
+        {
+          "title": "Profile",
+          "text": "Your name, photo and time zone are shown to everyone in the workspace.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Notifications",
+          "text": "Choose a daily summary, or instant alerts for mentions and assignments.",
+          "list": [],
+          "image": null
+        },
+        {
+          "title": "Security",
+          "text": "Two-step sign-in is required for every administrator and recommended for everyone.",
+          "list": [],
+          "image": null
+        }
+      ],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-team-admin.md",
+      "id": "b1",
+      "anchor": "settings"
+    },
+    {
+      "kind": "section",
+      "heading": "Recent changes",
+      "paragraphs": [],
+      "list": [
+        "Maya Chen made Omar Haddad an Editor",
+        "Two-step sign-in was turned on for administrators",
+        "Priya Nair invited three new members",
+        "The billing contact was updated"
+      ],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-team-admin.md",
+      "id": "b2",
+      "anchor": "recent-changes"
+    },
+    {
+      "kind": "table",
+      "heading": "Members",
+      "columns": [
+        {
+          "name": "Name",
+          "numeric": false
+        },
+        {
+          "name": "Email",
+          "numeric": false
+        },
+        {
+          "name": "Role",
+          "numeric": false
+        },
+        {
+          "name": "Status",
+          "numeric": false
+        },
+        {
+          "name": "Last active",
+          "numeric": false
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "text": "Maya Chen",
+              "number": null
+            },
+            {
+              "text": "maya.chen@example.com",
+              "number": null
+            },
+            {
+              "text": "Owner",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "Today",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Omar Haddad",
+              "number": null
+            },
+            {
+              "text": "omar.haddad@example.com",
+              "number": null
+            },
+            {
+              "text": "Editor",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "Today",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Priya Nair",
+              "number": null
+            },
+            {
+              "text": "priya.nair@example.com",
+              "number": null
+            },
+            {
+              "text": "Admin",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "Yesterday",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Lucas Moreau",
+              "number": null
+            },
+            {
+              "text": "lucas.moreau@example.com",
+              "number": null
+            },
+            {
+              "text": "Viewer",
+              "number": null
+            },
+            {
+              "text": "Invited",
+              "number": null
+            },
+            {
+              "text": "Never",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Sofia Rossi",
+              "number": null
+            },
+            {
+              "text": "sofia.rossi@example.com",
+              "number": null
+            },
+            {
+              "text": "Editor",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "3 days ago",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Kwame Mensah",
+              "number": null
+            },
+            {
+              "text": "kwame.mensah@example.com",
+              "number": null
+            },
+            {
+              "text": "Viewer",
+              "number": null
+            },
+            {
+              "text": "Suspended",
+              "number": null
+            },
+            {
+              "text": "2 weeks ago",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Hana Sato",
+              "number": null
+            },
+            {
+              "text": "hana.sato@example.com",
+              "number": null
+            },
+            {
+              "text": "Editor",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "Today",
+              "number": null
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Ben Carter",
+              "number": null
+            },
+            {
+              "text": "ben.carter@example.com",
+              "number": null
+            },
+            {
+              "text": "Viewer",
+              "number": null
+            },
+            {
+              "text": "Active",
+              "number": null
+            },
+            {
+              "text": "Last week",
+              "number": null
+            }
+          ]
+        }
+      ],
+      "numeric": false,
+      "source": "2-members.csv",
+      "id": "b3",
+      "anchor": "members"
+    },
+    {
+      "kind": "form",
+      "heading": "Invite a teammate",
+      "intro": "They will get an email with a link to join this workspace.",
+      "fields": [
+        {
+          "label": "Full name",
+          "name": "full-name",
+          "type": "text",
+          "required": true
+        },
+        {
+          "label": "Email",
+          "name": "email",
+          "type": "email",
+          "required": true
+        },
+        {
+          "label": "Role",
+          "name": "role",
+          "type": "select",
+          "required": true,
+          "options": [
+            "Viewer",
+            "Editor",
+            "Admin"
+          ]
+        }
+      ],
+      "submit": "Send invite",
+      "source": "3-invite.json",
+      "id": "b4",
+      "anchor": "invite-a-teammate"
+    }
+  ],
+  "files": [
+    {
+      "path": "1-team-admin.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "2-members.csv",
+      "kind": "csv",
+      "used": true
+    },
+    {
+      "path": "3-invite.json",
+      "kind": "json",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

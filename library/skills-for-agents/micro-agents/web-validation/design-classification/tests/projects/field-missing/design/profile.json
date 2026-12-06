@@ -1,0 +1,150 @@
+{
+  "page_type": "magazine",
+  "name": "Magazine",
+  "description": "Editorial reading: a masthead, a featured story, a grid of articles and long-form sections in serif type.",
+  "layout": {
+    "name": "magazine",
+    "description": "a masthead, a featured story over a grid of articles, and a footer",
+    "regions": [
+      "header",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "title": {
+    "component": "masthead",
+    "region": "main"
+  },
+  "chrome": [
+    "site-header",
+    "site-footer"
+  ],
+  "rules": [
+    {
+      "when": {
+        "kind": "section",
+        "first": true
+      },
+      "component": "featured-story",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "records"
+      },
+      "component": "article-grid",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "table"
+      },
+      "component": "data-table",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "stats"
+      },
+      "component": "stat-cards",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "form"
+      },
+      "component": "form-panel",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "gallery"
+      },
+      "component": "gallery",
+      "region": "main"
+    },
+    {
+      "when": {
+        "kind": "section",
+        "quotes_min": 2
+      },
+      "component": "testimonial-list",
+      "region": "main"
+    }
+  ],
+  "fallback": "content-section",
+  "components": [
+    "article-grid",
+    "content-section",
+    "data-table",
+    "featured-story",
+    "form-panel",
+    "gallery",
+    "masthead",
+    "site-footer",
+    "site-header",
+    "stat-cards",
+    "testimonial-list"
+  ],
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle"
+  ],
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "palette": "newsprint",
+  "tokens": {
+    "light": {
+      "bg": "#fbfaf6",
+      "surface": "#ffffff",
+      "surface-2": "#f1eee6",
+      "text": "#1a1a1a",
+      "muted": "#555048",
+      "border": "#e2ddd2",
+      "primary": "#a61b1b",
+      "primary-contrast": "#ffffff",
+      "accent": "#1f4e79",
+      "accent-contrast": "#ffffff",
+      "success": "#2f6b2f",
+      "danger": "#a61b1b",
+      "shadow": "0 1px 2px rgba(26, 26, 26, 0.06)"
+    },
+    "dark": {
+      "bg": "#141312",
+      "surface": "#1c1b19",
+      "surface-2": "#252320",
+      "text": "#efece6",
+      "muted": "#b3ada3",
+      "border": "#34312c",
+      "primary": "#f19999",
+      "primary-contrast": "#1a0d0d",
+      "accent": "#9cc3e6",
+      "accent-contrast": "#141312",
+      "success": "#8fd18f",
+      "danger": "#f19999",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5)"
+    }
+  },
+  "typography": {
+    "scale": "editorial",
+    "base_px": 18,
+    "ratio": 1.3,
+    "line_height": 1.7,
+    "steps": {
+      "-1": "0.865rem",
+      "0": "1.125rem",
+      "1": "1.463rem",
+      "2": "1.901rem",
+      "3": "2.472rem",
+      "4": "3.213rem",
+      "5": "4.177rem"
+    }
+  },
+  "shape": {
+    "radius": "2px"
+  },
+  "profile_file": "profiles/magazine.json"
+}

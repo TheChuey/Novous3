@@ -1,0 +1,163 @@
+{
+  "page_type": "magazine",
+  "name": "Magazine",
+  "title": "The Weekly Ledger",
+  "lang": "en",
+  "content_source": "starter",
+  "layout": {
+    "name": "magazine",
+    "description": "a masthead, a featured story over a grid of articles, and a footer",
+    "regions": [
+      "header",
+      "main",
+      "footer",
+      "aside"
+    ]
+  },
+  "placements": [
+    {
+      "id": "p1",
+      "component": "site-header",
+      "region": "header",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p2",
+      "component": "site-footer",
+      "region": "footer",
+      "block": null,
+      "role": "chrome"
+    },
+    {
+      "id": "p3",
+      "component": "masthead",
+      "region": "main",
+      "block": "intro",
+      "role": "title"
+    },
+    {
+      "id": "p4",
+      "component": "featured-story",
+      "region": "main",
+      "block": "b1",
+      "role": "content"
+    },
+    {
+      "id": "p5",
+      "component": "content-section",
+      "region": "main",
+      "block": "b2",
+      "role": "content"
+    },
+    {
+      "id": "p6",
+      "component": "content-section",
+      "region": "main",
+      "block": "b3",
+      "role": "content"
+    },
+    {
+      "id": "p7",
+      "component": "article-grid",
+      "region": "main",
+      "block": "b4",
+      "role": "content"
+    }
+  ],
+  "nav": [
+    {
+      "text": "The Quiet Return of Night Trains",
+      "href": "#the-quiet-return-of-night-trains"
+    },
+    {
+      "text": "Why Libraries Are Getting Louder",
+      "href": "#why-libraries-are-getting-louder"
+    },
+    {
+      "text": "The Small Farms Feeding Big Cities",
+      "href": "#the-small-farms-feeding-big-cities"
+    },
+    {
+      "text": "More from this issue",
+      "href": "#more-from-this-issue"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "bg": "#fbfaf6",
+      "surface": "#ffffff",
+      "surface-2": "#f1eee6",
+      "text": "#1a1a1a",
+      "muted": "#555048",
+      "border": "#e2ddd2",
+      "primary": "#a61b1b",
+      "primary-contrast": "#ffffff",
+      "accent": "#1f4e79",
+      "accent-contrast": "#ffffff",
+      "success": "#2f6b2f",
+      "danger": "#a61b1b",
+      "shadow": "0 1px 2px rgba(26, 26, 26, 0.06)"
+    },
+    "dark": {
+      "bg": "#141312",
+      "surface": "#1c1b19",
+      "surface-2": "#252320",
+      "text": "#efece6",
+      "muted": "#b3ada3",
+      "border": "#34312c",
+      "primary": "#f19999",
+      "primary-contrast": "#1a0d0d",
+      "accent": "#9cc3e6",
+      "accent-contrast": "#141312",
+      "success": "#8fd18f",
+      "danger": "#f19999",
+      "shadow": "0 1px 2px rgba(0, 0, 0, 0.5)"
+    }
+  },
+  "fonts": {
+    "body": "Georgia, \"Iowan Old Style\", \"Times New Roman\", Times, serif",
+    "heading": "Georgia, \"Iowan Old Style\", \"Times New Roman\", Times, serif",
+    "mono": "ui-monospace, \"Cascadia Code\", Consolas, \"SFMono-Regular\", Menlo, monospace"
+  },
+  "typography": {
+    "scale": "editorial",
+    "base_px": 18,
+    "ratio": 1.3,
+    "line_height": 1.7,
+    "steps": {
+      "-1": "0.865rem",
+      "0": "1.125rem",
+      "1": "1.463rem",
+      "2": "1.901rem",
+      "3": "2.472rem",
+      "4": "3.213rem",
+      "5": "4.177rem"
+    }
+  },
+  "shape": {
+    "radius": "2px"
+  },
+  "breakpoints": {
+    "md": 720,
+    "lg": 1080
+  },
+  "behaviours": [
+    "theme-toggle",
+    "nav-toggle"
+  ],
+  "files": {
+    "css": [
+      "css/base.css",
+      "css/layout.css",
+      "css/components.css"
+    ],
+    "js": [
+      "js/main.js",
+      "js/behaviours.js"
+    ]
+  },
+  "notes": [
+    "the page shows the starter content: replace it by running the squad with your own content folder"
+  ]
+}

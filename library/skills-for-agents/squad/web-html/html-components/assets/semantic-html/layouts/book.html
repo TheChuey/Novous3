@@ -1,0 +1,27 @@
+{{> head}}
+<body class="np-page np-layout-{{layout}}" data-page-type="{{page_type}}">
+<a class="np-skip" href="#np-main">Skip to the content</a>
+<header class="np-header" id="np-top">
+<!-- region:header -->
+</header>
+<main class="np-main" id="np-main" tabindex="-1">
+<div class="np-book" data-np-story>
+<div class="np-pages">
+<!-- region:pages -->
+</div>
+<nav class="np-story-nav" aria-label="Pages" data-np-story-nav hidden>
+<button class="np-button np-button-quiet" type="button" data-np-prev>Previous<span class="np-visually-hidden"> page</span></button>
+<p class="np-story-progress" data-np-progress aria-live="polite"></p>
+<button class="np-button" type="button" data-np-next>Next<span class="np-visually-hidden"> page</span></button>
+</nav>
+</div>
+<!-- region:main -->
+</main>
+<footer class="np-footer">
+<!-- region:footer -->
+</footer>
+{{#has.aside}}
+<!-- region:aside -->
+{{/has.aside}}
+</body>
+</html>

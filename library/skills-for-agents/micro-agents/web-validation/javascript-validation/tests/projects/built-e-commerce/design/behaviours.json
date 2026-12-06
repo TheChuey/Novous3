@@ -1,0 +1,42 @@
+{
+  "page_type": "e-commerce",
+  "file": "site/js/behaviours.js",
+  "behaviours": [
+    {
+      "name": "theme-toggle",
+      "purpose": "switches between the light and dark themes and remembers the choice",
+      "hooks": [
+        "[data-np-theme-toggle]"
+      ]
+    },
+    {
+      "name": "nav-toggle",
+      "purpose": "opens and closes the links on small screens with the menu button",
+      "hooks": [
+        "[data-np-nav-toggle][aria-controls]"
+      ]
+    },
+    {
+      "name": "category-filter",
+      "purpose": "shows the products of one category at a time",
+      "hooks": [
+        "[data-np-category-bar]",
+        "[data-np-category]",
+        "[data-np-category-of]"
+      ]
+    },
+    {
+      "name": "cart",
+      "purpose": "adds products to a cart drawer with a count and a total, and removes them",
+      "hooks": [
+        "[data-np-cart]",
+        "[data-np-add]",
+        "[data-np-cart-open]",
+        "[data-np-cart-close]",
+        "[data-np-cart-items]",
+        "[data-np-cart-total]",
+        "[data-np-cart-count]"
+      ]
+    }
+  ]
+}

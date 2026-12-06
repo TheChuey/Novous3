@@ -1,0 +1,19 @@
+id: design-spec-checker
+name: Design Specification Checker
+role: checker
+focus: >-
+  Check the design specification: check_spec printed PASS (every block placed once, readable contrast, every behaviour covered), and the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [micro-agents/web-validation/design-specification]
+commands: [check_spec]
+example: |
+  Item: "DONE: RESULT: PASS analyze_content: read the dashboard starter content, since no content folder was given (sample text to replace); title 'Sales Overview'; 4 blocks: 1 stats group, 1 section, 2 tables"
+  Evidence: "RESULT: PASS check_spec: the dashboard spec is sound: 9 components in 4 regions, all 4 content blocks placed once"
+  Answer: {"verdict": "pass", "reason": "check_spec passed", "quotes": ["RESULT: PASS check_spec: the dashboard spec is sound: 9 components in 4 regions, all 4 content blocks placed once"]}

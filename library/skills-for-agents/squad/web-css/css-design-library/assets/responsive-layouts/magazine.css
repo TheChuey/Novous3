@@ -1,0 +1,11 @@
+/* ---- magazine: a masthead, a featured story and a grid of articles ---- */
+.np-layout-magazine { --np-frame: 76rem; }
+.np-layout-magazine .np-header { background: var(--np-bg); border-bottom: 1px solid var(--np-text); }
+.np-layout-magazine .np-section-title { padding-bottom: var(--np-space-2); border-bottom: 2px solid var(--np-text); }
+.np-layout-magazine .np-section { padding-top: var(--np-space-2); }
+.np-layout-magazine .np-main > .np-content-section { max-width: 46rem; margin-inline: auto; }
+.np-layout-magazine .np-main > .np-content-section > p { font-size: calc(var(--np-step-0) * 1.04); line-height: 1.75; }
+.np-layout-magazine .np-card { box-shadow: none; }
+@media (min-width: {{lg}}) {
+  .np-layout-magazine .np-article-grid .np-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

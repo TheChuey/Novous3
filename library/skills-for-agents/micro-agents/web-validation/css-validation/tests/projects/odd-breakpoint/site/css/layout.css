@@ -1,0 +1,20 @@
+/* The stacked layout: a header, full-width sections one under another, and a footer. Breakpoints: md 720px, lg 1080px. */
+
+/* ---- the page frame: a sticky header, the main area and the footer ---- */
+.np-page { display: flex; flex-direction: column; min-height: 100vh; }
+.np-header {
+  position: sticky; top: 0; z-index: 30;
+  background: color-mix(in srgb, var(--np-bg) 86%, transparent);
+  -webkit-backdrop-filter: saturate(1.5) blur(12px);
+  backdrop-filter: saturate(1.5) blur(12px);
+  border-bottom: 1px solid var(--np-border);
+}
+.np-main { flex: 1 0 auto; width: 100%; max-width: var(--np-frame); margin-inline: auto; padding: var(--np-space-6) var(--np-gutter) var(--np-space-7); }
+.np-main:focus { outline: none; }
+.np-footer { background: var(--np-surface); border-top: 1px solid var(--np-border); }
+
+/* ---- stacked: full-width sections one under another ---- */
+.np-layout-stacked { --np-frame: 72rem; }
+.np-layout-stacked .np-main { padding-top: var(--np-space-4); }
+
+@media (min-width: 900px) { .np-main { padding-top: 2rem; } }

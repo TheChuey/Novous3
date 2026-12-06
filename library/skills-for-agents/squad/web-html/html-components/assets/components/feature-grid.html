@@ -1,0 +1,26 @@
+{{> open}}
+{{> paragraphs}}
+<div class="np-cards">
+{{#items}}
+<article class="np-card">
+{{#image}}
+<img class="np-card-media" src="{{src}}" alt="{{alt}}" loading="lazy">
+{{/image}}
+<div class="np-card-body">
+<h3>{{title}}</h3>
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#has_list}}
+<ul class="np-list">
+{{#list}}
+<li>{{.}}</li>
+{{/list}}
+</ul>
+{{/has_list}}
+</div>
+</article>
+{{/items}}
+</div>
+{{> extras}}
+</section>

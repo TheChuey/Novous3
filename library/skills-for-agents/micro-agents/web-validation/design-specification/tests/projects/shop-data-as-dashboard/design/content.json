@@ -1,0 +1,111 @@
+{
+  "source": "user",
+  "page_type": "dashboard",
+  "title": "Dashboard Own",
+  "subtitle": "",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "records",
+      "heading": "Products",
+      "intro": "",
+      "subtype": "products",
+      "records": [
+        {
+          "title": "Linen Apron",
+          "text": "Washed linen with deep pockets.",
+          "price": "$38",
+          "price_value": 38.0,
+          "image": {
+            "src": "images/linen-apron.svg",
+            "alt": "Linen Apron"
+          },
+          "category": "Kitchen",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Oak Spoon",
+          "text": "Carved from one piece of oak.",
+          "price": "$12",
+          "price_value": 12.0,
+          "image": {
+            "src": "images/oak-spoon.svg",
+            "alt": "Oak Spoon"
+          },
+          "category": "Kitchen",
+          "meta": "",
+          "link": ""
+        },
+        {
+          "title": "Wool Throw",
+          "text": "Soft lambswool in undyed grey.",
+          "price": "$95",
+          "price_value": 95.0,
+          "image": null,
+          "category": "Home",
+          "meta": "",
+          "link": ""
+        }
+      ],
+      "categories": [
+        "Home",
+        "Kitchen"
+      ],
+      "source": "products.csv",
+      "id": "b1",
+      "anchor": "products"
+    },
+    {
+      "kind": "section",
+      "heading": "Testimonials",
+      "paragraphs": [],
+      "list": [],
+      "items": [],
+      "quotes": [
+        {
+          "text": "The apron is the best thing in my kitchen.",
+          "cite": "Sam"
+        },
+        {
+          "text": "Lovely quality, fast delivery.",
+          "cite": "Ana"
+        }
+      ],
+      "images": [],
+      "link": null,
+      "source": "reviews.json",
+      "id": "b2",
+      "anchor": "testimonials"
+    }
+  ],
+  "files": [
+    {
+      "path": "products.csv",
+      "kind": "csv",
+      "used": true
+    },
+    {
+      "path": "reviews.json",
+      "kind": "json",
+      "used": true
+    },
+    {
+      "path": "images/linen-apron.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/oak-spoon.svg",
+      "kind": "image",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

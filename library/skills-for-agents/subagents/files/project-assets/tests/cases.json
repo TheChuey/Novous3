@@ -1,0 +1,80 @@
+[
+  {
+    "name": "lists the assets with their sizes",
+    "command": "list_assets",
+    "input": "given/basic",
+    "expect": {"status": "PASS", "output_contains": ["2 asset files", "notes/intro.md"]}
+  },
+  {
+    "name": "an empty assets folder lists nothing",
+    "command": "list_assets",
+    "expect": {"status": "PASS", "output_contains": "0 asset files"}
+  },
+  {
+    "name": "a run without assets is blocked",
+    "command": "list_assets",
+    "no_assets": true,
+    "expect": {"status": "BLOCKED"}
+  },
+  {
+    "name": "copies every asset into the output folder",
+    "command": "copy_assets",
+    "input": "given/basic",
+    "expect": {"status": "PASS", "files": ["data.csv", "notes/intro.md"]}
+  },
+  {
+    "name": "copies only the named asset",
+    "command": "copy_assets",
+    "args": {"files": "notes/intro.md"},
+    "input": "given/basic",
+    "expect": {"status": "PASS", "output_contains": "copied 1 asset file", "files": ["notes/intro.md"]}
+  },
+  {
+    "name": "an unknown asset is refused",
+    "command": "copy_assets",
+    "args": {"files": "nothing.txt"},
+    "input": "given/basic",
+    "expect": {"status": "BLOCKED", "output_contains": "no asset named nothing.txt"}
+  },
+  {
+    "name": "never overwrites other content",
+    "command": "copy_assets",
+    "input": "given/basic",
+    "output": "existing/conflict",
+    "expect": {"status": "BLOCKED", "output_contains": "already has other content"}
+  },
+  {
+    "name": "overwrites when asked",
+    "command": "copy_assets",
+    "args": {"overwrite": "yes"},
+    "input": "given/basic",
+    "output": "existing/conflict",
+    "expect": {"status": "PASS", "output_contains": "copied 2 asset files"}
+  },
+  {
+    "name": "required files present",
+    "command": "check_required",
+    "args": {"files": "data.csv"},
+    "output": "existing/conflict",
+    "expect": {"status": "PASS", "output_contains": "the required file is present"}
+  },
+  {
+    "name": "a missing required file blocks",
+    "command": "check_required",
+    "args": {"files": "data.csv, report.md"},
+    "output": "existing/conflict",
+    "expect": {"status": "BLOCKED", "output_contains": "missing report.md"}
+  },
+  {
+    "name": "copies a template set",
+    "command": "copy_templates",
+    "args": {"name": "python-starter"},
+    "expect": {"status": "PASS", "files": ["greet.py", "tests/test_greet.py"]}
+  },
+  {
+    "name": "an unknown template set is refused",
+    "command": "copy_templates",
+    "args": {"name": "website"},
+    "expect": {"status": "BLOCKED", "output_contains": "the sets are: python-starter, readme"}
+  }
+]

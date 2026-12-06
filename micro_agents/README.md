@@ -3,9 +3,11 @@
 A micro agent is a small LLM helper with **one job** and its own 0–2 tools. It looks at **one item at a time** and replies in a JSON shape that **Python checks** before the answer counts.
 
 In Squad folders, micro agents are attached in the diagram:
-- **To a sub-agent.** After each of the sub-agent's turns, its micro agents run **in parallel** on the result.
+- **To a sub-agent.** After each of the sub-agent's turns, its micro agents run on the result: its workers
+  first, one at a time, then the others **in parallel**.
   - A checker's `fail` sends the sub-agent back with the exact reasons.
   - An editor's checked edit becomes the work.
+  - A worker's failed command fails the task, and the others are skipped.
 - **To the Lead, in pairs.** After each sub-agent result, both micro agents in a pair run in parallel. The Lead receives both answers and whether they **agree**, in its notes.
 
 Novous imports **`micro_agents.interface`** and nothing else. The component imports only the standard library, PyYAML and `novous_steps.interface`.
@@ -41,7 +43,8 @@ The generic prompt adds the rules that keep a small model honest:
 
 | Field | Values |
 | --- | --- |
-| `role` | `checker`: answers `{verdict: pass\|fail\|unclear, reason, quotes}`.<br>`editor`: answers `{text, changes}`.<br>`finder`: answers `{answer, quotes}` through the novous_steps bridge. |
+| `role` | `checker`: answers `{verdict: pass\|fail\|unclear, reason, quotes}`.<br>`editor`: answers `{text, changes}`.<br>`finder`: answers `{answer, quotes}` through the novous_steps bridge.<br>`worker`: does one job by running skill commands; answers one `{script, command, args}` call per command. |
+| `skills` and `commands` | The skills (from `library/skills-for-agents/squad/` or `micro-agents/`) and the 1–2 commands it runs from them, written as "name" or "<skill-id>:name". A worker needs both. A checker that has them is a **tester**: it runs its commands, then gives its verdict on their output. Editors and finders have neither. |
 | `input` | What Novous hands it, one item at a time:<br>• `work`: the whole result;<br>• `claims`: each sentence that states a fact;<br>• `tool_calls`: the result, together with each tool result of the turn;<br>• `code`: each code block;<br>• `task`: the task. |
 | `tools` | 0–5 of its own tools. A finder needs at least one. |
 | `always_run` | The micro tools from `tools` that Python runs on every item before the answer. They must be auto tools. |
@@ -58,6 +61,23 @@ The generic prompt adds the rules that keep a small model honest:
 - **`fail_when`:** a conclusive finding of an `always_run` micro tool fails the item **without asking the model**, for any input kind.
 
 A failed check is sent back to the micro agent. When the policy's attempts are used up, the item ends with `on_exhausted`.
+
+## Workers and testers: micro agents that run skill commands
+
+A micro agent with `commands` runs them before anything else:
+
+1. Its model is shown the exact `run_skill` call of each command, and answers `{script, command, args}`.
+2. Python checks that the call is that command, and has the host run it (`MicroHost.run_skill`). A wrong or
+   refused call is sent back, up to the policy's attempts; then the item fails with "it did not run X".
+3. **Python decides the status from the skill's own RESULT line**, never from the model:
+   - a **worker** passes only when every command printed PASS, and stops at the first that did not;
+   - a **tester** whose command did not pass fails at once, without asking its model; when every command
+     passed, its model gives the usual checked verdict, with the commands' output as evidence.
+
+In a group, workers run first, one at a time, in their attached order, and their results are passed to the
+others as evidence. A worker that did not pass fails the group, and the others are skipped with a note.
+The component never imports the skills: the host gives `skill_prompt` and `run_skill`, and checks the
+definition's skills and commands when it loads or saves it (`SkillCheck`).
 
 ## Micro tools (only micro agents get them)
 
@@ -94,6 +114,10 @@ Its first argument, `ctx` (`contract.ToolContext`), is the run's evidence: this 
 - **`code-reviewer`:** checks each code block for bugs against the task.
 - **`editor`:** makes the text clearer and shorter without changing any fact.
 
+Workers and testers usually belong to one squad, in `library/squads/<id>/micro/`, because their commands
+are that squad's job. The Skill Software Squad has four: `project-tester`, `dependency-installer` (a worker),
+`dependency-tester` and `webpage-tester`.
+
 ## In Novous
 
 - **Host:** `MicroAgentsHost` (`micro_host`) in `orchestration/logic_orchestration.py`. It provides the model calls, tools and tool specs, through `steps_host`.
@@ -104,6 +128,10 @@ Its first argument, `ctx` (`contract.ToolContext`), is the run's evidence: this 
   ```
   A sub-agent can have up to 4 micro agents, and the Lead up to 3 pairs.
 - **Run time:** `LeadPattern._run_micro_agents`. Each result is posted to the squad notepad as kind `check`.
+- **Skill commands:** `_RunMicroHost.run_skill` runs them through `SkillsHost.run_for_micro`, in the run's
+  folder, and records each call as tool evidence by `micro:<id>`. The Lead sees them under the member's skill
+  results as `[micro <name>] <command> -> <status>: <RESULT line>`. `ask_micro_agent` refuses a micro agent
+  with commands: its commands run after the member's turn.
 - **In the builder (Squad folders):**
   - **+ Micro agent…** attaches a micro agent to the selected sub-agent. With the Lead selected, pick two to give it a pair.
   - Click a chip to see the micro agent, edit its YAML, test it or detach it.
@@ -118,4 +146,6 @@ Its first argument, `ctx` (`contract.ToolContext`), is the run's evidence: this 
 - groups and pairs;
 - the validator;
 - squad runs with scripted models;
+- workers and testers: validation, the status taken from the skill, a wrong call sent back, workers first,
+  and a failed worker skipping the testers;
 - the regression in which micro agent YAML was read as sub-agents.

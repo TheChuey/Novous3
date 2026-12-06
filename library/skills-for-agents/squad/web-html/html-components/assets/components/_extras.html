@@ -1,0 +1,27 @@
+{{#extras}}
+{{#has_list}}
+<ul class="np-list">
+{{#list}}
+<li>{{.}}</li>
+{{/list}}
+</ul>
+{{/has_list}}
+{{#quotes}}
+<figure class="np-quote"><blockquote><p>{{text}}</p></blockquote>{{#cite}}<figcaption>{{cite}}</figcaption>{{/cite}}</figure>
+{{/quotes}}
+{{#has_images}}
+<div class="np-figures">
+{{#images}}
+{{> picture}}
+{{/images}}
+</div>
+{{/has_images}}
+{{#link}}
+{{#href}}
+<p class="np-more"><a class="np-link-button" href="{{href}}">{{text}}</a></p>
+{{/href}}
+{{^href}}
+<p>{{text}}</p>
+{{/href}}
+{{/link}}
+{{/extras}}

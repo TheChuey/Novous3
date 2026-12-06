@@ -29,6 +29,11 @@ interface and non-inference features can be explored without running a squad.
 - **Squad Development:** Create squad-local agents, edit generic prompts and tools,
   design outcome-based handoffs and callbacks, and run saved flows with a three-step limit.
   Skill ideas in the lab are notes, not executable skills.
+- **Skills for agents:** Fixed Python scripts in
+  `library/skills-for-agents/<kind>/<category>/<skill>/` (kinds: `squad`, `agents`,
+  `subagents`, `micro-agents`) that an agent runs with the `run_skill` tool instead of
+  writing code. Each run asks in two windows where its output goes and which folder
+  holds the assets the agents build with (see `library/skills-for-agents/readme-skills.md`).
 - **CodeBuilder:** Plan, build, test, and troubleshoot code through a controlled
   pipeline.
 - **Knowledge and memory:** Search indexed knowledge sources and use scratchpads

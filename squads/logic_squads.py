@@ -20,12 +20,14 @@ from typing import Any
 import yaml
 
 from novous_steps import interface as novous_steps
+from squad_skills import interface as squad_skills
 from core_engine import logic_library_sources as library_sources
 from core_engine.logic_core_engine import agent_library, tool_catalog
 from core_engine.logic_agent_management import agent_management
 from core_engine.logic_library_catalog import all_sources
 from orchestration.logic_orchestration import (
-    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, LeadPattern, SequentialPattern, squad_registry,
+    CODE_SQUAD_ID, LEAD_NOVOUS_STEPS, PROGRAMMATIC_SQUAD_STEPS, LeadPattern, SequentialPattern, skills_host,
+    squad_registry,
 )
 
 # Steps Novous runs itself (no agent file, no tools): programmatic steps and, in Lead squads,
@@ -455,9 +457,11 @@ class SquadArchitect:
         if kind == "prompt":
             extras = agent_library.load_agent_definition_from_md(path)
             model, settings = extras.model, extras.extras
+            skills = [*(settings.get("skills") or []), *(settings.get("skills_unknown") or [])]
         else:
             settings = agent_library.parse_subagent_yaml(agent_id)[0]
             model = str(settings.get("model") or "")
+            skills = squad_skills.skill_ids(settings.get("skills"))
         return {
             **node, "model": model, "prompt": self.get_agent_prompt(agent_id) or "",
             "in_folder": path.parent.resolve() == folder.resolve(),
@@ -465,6 +469,10 @@ class SquadArchitect:
             "remind_every_turn": bool(settings.get("remind_every_turn", False)),
             "tool_reminder": str(settings.get("tool_reminder") or ""),
             "require_tool_call": bool(settings.get("require_tool_call", False)),
+            # Squad skills (squad_skills component), edited in the agent inspector.
+            "skills": skills,
+            "required_commands": [str(name) for name in settings.get("required_commands") or []
+                                  if isinstance(settings.get("required_commands"), list)],
         }
 
     def save_folder(self, squad_id: str, draft: SquadFolderSave) -> dict[str, Any]:
@@ -628,11 +636,15 @@ class SquadArchitect:
                     errors.append(f"{label} is a programmatic step and takes no tools.")
                 if wants_reminder or agent.require_tool_call:
                     errors.append(f"{label} is a programmatic step and takes no reminder or tool settings.")
+                if agent.skills:
+                    errors.append(f"{label} is a programmatic step and takes no skills.")
                 continue
+            errors.extend(self._skill_problems(label, kind, agent))
             if agent.require_tool_call and kind == "prompt":
                 errors.append(f"{label}: the Lead has no tools, so it cannot require a tool call.")
-            elif agent.require_tool_call and not agent.tools:
-                errors.append(f"{label}: 'Require a tool call' needs at least one tool.")
+            elif agent.require_tool_call and not agent.tools and not squad_skills.skill_ids(agent.skills or []):
+                # Skills count: they bring the run_skill tool.
+                errors.append(f"{label}: 'Require a tool call' needs at least one tool (or a skill).")
             local = folder / f"{agent.agent_id}{'.md' if kind == 'prompt' else '.yaml'}"
             source = None
             if agent.renamed_from and agent.renamed_from != agent.agent_id:
@@ -734,7 +746,48 @@ class SquadArchitect:
                 data.pop("tool_reminder", None)
         if agent.require_tool_call is not None:
             data["require_tool_call"] = bool(agent.require_tool_call)
+        if agent.skills is not None:
+            skills = squad_skills.skill_ids(agent.skills)
+            if skills:
+                data["skills"] = skills
+            else:
+                data.pop("skills", None)
+        if agent.required_commands is not None:
+            commands = [name.strip() for name in agent.required_commands if name.strip()]
+            if commands:
+                data["required_commands"] = commands
+            else:
+                data.pop("required_commands", None)
         return data
+
+    @staticmethod
+    def _skill_problems(label: str, kind: str, agent: FolderAgentDraft) -> list[str]:
+        """Squad skills go on sub-agents only, each from a kind folder sub-agents may use (squad/ or
+        subagents/), and each must be a skill that can run."""
+        ids = squad_skills.skill_ids(agent.skills or [])
+        if not ids:
+            if agent.required_commands and agent.skills is not None:
+                return [f"{label}: required_commands lists skill commands, but the agent has no skills."]
+            return []
+        if kind == "prompt":
+            return [f"{label}: the Lead decides the steps and has no tools, so it cannot run skills; "
+                    "give them to the sub-agent that does the work."]
+        skills, unknown, refused = skills_host.find(ids, "subagent")
+        problems = []
+        if unknown:
+            known = ", ".join(sorted(squad_skills.all_skills(skills_host.root))) or "none"
+            problems.append(f"{label}: there is no skill {', '.join(unknown)} in library/skills-for-agents "
+                            f"(the skills: {known}).")
+        if refused:
+            kinds = " or ".join(f"{item}/" for item in squad_skills.allowed_kinds("subagent"))
+            problems.append(f"{label}: {', '.join(refused)} {'is' if len(refused) == 1 else 'are'} not for sub-agents; "
+                            f"a sub-agent takes skills from {kinds}.")
+        problems += [f"{label}: the skill {skill.id} cannot run until its problems are fixed: {'; '.join(skill.problems)}"
+                     for skill in skills if skill.problems]
+        if agent.required_commands and not problems:
+            problems += [f"{label}: required_commands: {problem}"
+                         for problem in squad_skills.command_problems(skills, agent.required_commands)]
+        return problems
 
     @staticmethod
     def _render_subagent(meta: dict[str, Any], body: str) -> str:

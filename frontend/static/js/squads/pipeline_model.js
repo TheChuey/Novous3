@@ -61,6 +61,8 @@ function agentFromNode(agentId, node, fallbackName) {
     remindEveryTurn: !missing && Boolean(node.remind_every_turn),
     toolReminder: missing ? '' : String(node.tool_reminder || ''),
     requireToolCall: !missing && Boolean(node.require_tool_call),
+    // Skills ("kind/category/skill"): Novous gives the agent run_skill and the exact call of each command.
+    skills: missing ? [] : [...(node.skills || [])],
   };
 }
 
@@ -68,8 +70,22 @@ function newAgent(agentId, name) {
   return {
     agent_id: agentId, name, description: '', model: '', tools: [], prompt: '',
     exists: false, inFolder: false, programmatic: false, max_calls: null, timeout_s: null,
-    remindEveryTurn: false, toolReminder: '', requireToolCall: false,
+    remindEveryTurn: false, toolReminder: '', requireToolCall: false, skills: [],
   };
+}
+
+/** Give a sub-agent a squad skill, or take it away; returns the new list (each skill once, in order). */
+export function toggleSkill(agent, skillId, on) {
+  const current = [...(agent.skills || [])].filter(id => id !== skillId);
+  agent.skills = on ? [...current, skillId] : current;
+  return agent.skills;
+}
+
+/** Skills listed on agents that the library does not have: [{ agent, skill }]. */
+export function unknownSkills(draft, knownIds) {
+  const known = new Set(knownIds);
+  return draft.members.flatMap(member => (member.skills || [])
+    .filter(id => !known.has(id)).map(skill => ({ agent: member.agent_id, skill })));
 }
 
 /** An editable draft from the squad-folder API response. */
@@ -612,6 +628,9 @@ export function checkDraft(draft) {
       errors.push(`${role}: names and descriptions cannot contain double quotes, backslashes or line breaks.`);
     }
     if (agent.programmatic) continue;
+    if (agent === draft.lead && agent.skills?.length) {
+      errors.push('Lead: the Lead decides the steps and has no tools, so it cannot run skills; give them to a sub-agent.');
+    }
     if (!agent.exists && !String(agent.prompt || '').trim()) errors.push(`${role}: a new agent needs a prompt.`);
     const unfilled = [...new Set([...String(agent.prompt || '').matchAll(PLACEHOLDER)].map(match => match[1]))];
     if (unfilled.length) warnings.push(`${role}: the prompt still has ${unfilled.map(name => `[${name}]`).join(', ')}.`);
@@ -691,6 +710,8 @@ export function savePayload(draft) {
     prompt: item.programmatic ? null : (item.exists && !String(item.prompt || '').trim() ? null : item.prompt),
     ...(item.exists && item.renamedFrom && item.renamedFrom !== item.agent_id ? { renamed_from: item.renamedFrom } : {}),
     ...toolSettings(item),
+    // A sub-agent's squad skills ([] removes them); the Lead and Novous steps never have any.
+    ...(item.programmatic || item === draft.lead ? {} : { skills: [...(item.skills || [])] }),
   });
   const limits = Object.fromEntries(Object.entries(draft.limits || {})
     .filter(([, value]) => Number.isInteger(value)));

@@ -1,0 +1,20 @@
+id: webpage-tester
+name: Webpage tester
+role: checker
+focus: >-
+  Check that the page really shows its text in a pywebview window: check_webpage printed PASS, and the
+  agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/apps/pywebview-webpage]
+commands: [check_webpage]
+example: |
+  Item: "DONE: RESULT: PASS build_webpage: built index.html, app.py and README.md for project hello-world; the page says 'Hello World'"
+  Evidence: "RESULT: PASS check_webpage: the page shows 'Hello World' in a pywebview window, opened from app.py"
+  Answer: {"verdict": "pass", "reason": "the page shows the text", "quotes": ["RESULT: PASS check_webpage: the page shows 'Hello World'"]}

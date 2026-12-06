@@ -1,0 +1,20 @@
+id: dependency-tester
+name: Dependency tester
+role: checker
+focus: >-
+  Check that every requirement is installed in the project's .venv and that pywebview works, from the
+  commands' own output, and that the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/python-env/requirements, squad/python-env/pywebview-install]
+commands: [verify_requirements, verify_pywebview]
+example: |
+  Item: "DONE: RESULT: PASS create_venv: .venv created with Python 3.14.6 in C:/Projects/hello-world"
+  Evidence: "RESULT: PASS verify_pywebview: pywebview 6.2.1 imports in .venv, its backend loads (winforms with pythonnet), and a hidden window opened and closed"
+  Answer: {"verdict": "pass", "reason": "the requirements are installed and pywebview opens a window", "quotes": ["RESULT: PASS verify_pywebview: pywebview 6.2.1 imports in .venv"]}

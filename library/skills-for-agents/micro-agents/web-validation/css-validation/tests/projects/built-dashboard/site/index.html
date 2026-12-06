@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sales Overview</title>
+<meta name="description" content="Orders, revenue and returns for the first half of the year, updated every Monday morning.">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/layout.css">
+<link rel="stylesheet" href="css/components.css">
+<script src="js/main.js" defer></script>
+<script src="js/behaviours.js" defer></script>
+</head>
+<body class="np-page np-layout-sidebar" data-page-type="dashboard">
+<a class="np-skip" href="#np-main">Skip to the content</a>
+<header class="np-header" id="np-top">
+<div class="np-header-inner">
+<button class="np-icon-button np-menu-button" type="button" aria-controls="np-sidebar" aria-expanded="false" data-np-nav-toggle hidden><span class="np-burger" aria-hidden="true"></span><span class="np-visually-hidden">Menu</span></button>
+<a class="np-brand" href="#np-top">Sales Overview</a>
+<div class="np-header-actions">
+<button class="np-icon-button np-theme-button" type="button" aria-pressed="false" data-np-theme-toggle hidden><span class="np-theme-icon" aria-hidden="true"></span><span class="np-visually-hidden">Dark theme</span></button>
+</div>
+</div>
+</header>
+<div class="np-shell">
+<aside class="np-sidebar" id="np-sidebar" aria-label="Sidebar">
+<nav class="np-sidebar-nav" aria-label="Sections">
+<p class="np-sidebar-title">Sales Overview</p>
+<ul>
+<li><a href="#key-figures">Key figures</a></li>
+<li><a href="#recent-activity">Recent activity</a></li>
+<li><a href="#monthly-sales">Monthly sales</a></li>
+<li><a href="#sales-by-region">Sales by region</a></li>
+</ul>
+</nav>
+</aside>
+<main class="np-main" id="np-main" tabindex="-1">
+<div class="np-page-title">
+<div class="np-page-title-text">
+<h1 id="np-title">Sales Overview</h1>
+<p class="np-lead">Orders, revenue and returns for the first half of the year, updated every Monday morning.</p>
+</div>
+</div>
+<section class="np-section np-stat-cards" id="key-figures" aria-labelledby="key-figures-title">
+<h2 class="np-section-title" id="key-figures-title">Key figures</h2>
+<dl class="np-stats">
+<div class="np-stat">
+<dt>Revenue</dt>
+<dd>$482,300</dd>
+</div>
+<div class="np-stat">
+<dt>Orders</dt>
+<dd>6,214</dd>
+</div>
+<div class="np-stat">
+<dt>Average order</dt>
+<dd>$77.61</dd>
+</div>
+<div class="np-stat">
+<dt>Return rate</dt>
+<dd>2.4%</dd>
+</div>
+</dl>
+</section>
+<section class="np-section np-activity-list" id="recent-activity" aria-labelledby="recent-activity-title">
+<h2 class="np-section-title" id="recent-activity-title">Recent activity</h2>
+<ol class="np-timeline">
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>The spring catalogue launched in every region</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>The free-shipping threshold dropped to $50</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>The new Leeds warehouse started shipping orders</p></li>
+<li class="np-event"><span class="np-event-dot" aria-hidden="true"></span><p>Support&#39;s average first reply fell to 3 hours</p></li>
+</ol>
+</section>
+<section class="np-section np-data-table" id="monthly-sales" aria-labelledby="monthly-sales-title">
+<h2 class="np-section-title" id="monthly-sales-title">Monthly sales</h2>
+<div class="np-table-wrap" tabindex="0" role="region" aria-label="Monthly sales">
+<table class="np-table" id="monthly-sales-table" data-np-sort>
+<thead>
+<tr>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="0">Month<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="1">Orders<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="2">Revenue<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="3">Returns<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>January</td>
+<td class="np-num" data-np-value="812.0">812</td>
+<td class="np-num" data-np-value="61480.0">$61,480</td>
+<td class="np-num" data-np-value="21.0">21</td>
+</tr>
+<tr>
+<td>February</td>
+<td class="np-num" data-np-value="874.0">874</td>
+<td class="np-num" data-np-value="66020.0">$66,020</td>
+<td class="np-num" data-np-value="19.0">19</td>
+</tr>
+<tr>
+<td>March</td>
+<td class="np-num" data-np-value="1032.0">1032</td>
+<td class="np-num" data-np-value="79410.0">$79,410</td>
+<td class="np-num" data-np-value="26.0">26</td>
+</tr>
+<tr>
+<td>April</td>
+<td class="np-num" data-np-value="1096.0">1096</td>
+<td class="np-num" data-np-value="84950.0">$84,950</td>
+<td class="np-num" data-np-value="24.0">24</td>
+</tr>
+<tr>
+<td>May</td>
+<td class="np-num" data-np-value="1158.0">1158</td>
+<td class="np-num" data-np-value="90220.0">$90,220</td>
+<td class="np-num" data-np-value="31.0">31</td>
+</tr>
+<tr>
+<td>June</td>
+<td class="np-num" data-np-value="1242.0">1242</td>
+<td class="np-num" data-np-value="100220.0">$100,220</td>
+<td class="np-num" data-np-value="28.0">28</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="np-section np-bar-list" id="monthly-sales-bars" aria-labelledby="monthly-sales-bars-title">
+<h2 class="np-section-title" id="monthly-sales-bars-title">Orders by month</h2>
+<ul class="np-bars">
+<li class="np-bar-row"><span class="np-bar-label">January</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 65.4%"></span></span><span class="np-bar-value">812</span></li>
+<li class="np-bar-row"><span class="np-bar-label">February</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 70.4%"></span></span><span class="np-bar-value">874</span></li>
+<li class="np-bar-row"><span class="np-bar-label">March</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 83.1%"></span></span><span class="np-bar-value">1032</span></li>
+<li class="np-bar-row"><span class="np-bar-label">April</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 88.2%"></span></span><span class="np-bar-value">1096</span></li>
+<li class="np-bar-row"><span class="np-bar-label">May</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 93.2%"></span></span><span class="np-bar-value">1158</span></li>
+<li class="np-bar-row"><span class="np-bar-label">June</span><span class="np-bar-track" aria-hidden="true"><span class="np-bar-fill" style="width: 100.0%"></span></span><span class="np-bar-value">1242</span></li>
+</ul>
+</section>
+<section class="np-section np-data-table" id="sales-by-region" aria-labelledby="sales-by-region-title">
+<h2 class="np-section-title" id="sales-by-region-title">Sales by region</h2>
+<div class="np-table-wrap" tabindex="0" role="region" aria-label="Sales by region">
+<table class="np-table" id="sales-by-region-table" data-np-sort>
+<thead>
+<tr>
+<th scope="col"><button class="np-sort" type="button" data-np-sort-col="0">Region<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="1">Customers<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="2">Revenue<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+<th scope="col" class="np-num"><button class="np-sort" type="button" data-np-sort-col="3">Growth<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>North</td>
+<td class="np-num" data-np-value="1840.0">1840</td>
+<td class="np-num" data-np-value="142600.0">$142,600</td>
+<td class="np-num" data-np-value="8.2">8.2%</td>
+</tr>
+<tr>
+<td>South</td>
+<td class="np-num" data-np-value="1525.0">1525</td>
+<td class="np-num" data-np-value="118900.0">$118,900</td>
+<td class="np-num" data-np-value="5.7">5.7%</td>
+</tr>
+<tr>
+<td>East</td>
+<td class="np-num" data-np-value="1210.0">1210</td>
+<td class="np-num" data-np-value="96400.0">$96,400</td>
+<td class="np-num" data-np-value="11.3">11.3%</td>
+</tr>
+<tr>
+<td>West</td>
+<td class="np-num" data-np-value="982.0">982</td>
+<td class="np-num" data-np-value="77800.0">$77,800</td>
+<td class="np-num" data-np-value="3.9">3.9%</td>
+</tr>
+<tr>
+<td>Online only</td>
+<td class="np-num" data-np-value="656.0">656</td>
+<td class="np-num" data-np-value="46600.0">$46,600</td>
+<td class="np-num" data-np-value="14.8">14.8%</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</main>
+</div>
+<footer class="np-footer">
+<div class="np-footer-inner">
+<p class="np-footer-brand">Sales Overview</p>
+<nav class="np-footer-nav" aria-label="Footer">
+<ul>
+<li><a href="#key-figures">Key figures</a></li>
+<li><a href="#recent-activity">Recent activity</a></li>
+<li><a href="#monthly-sales">Monthly sales</a></li>
+<li><a href="#sales-by-region">Sales by region</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "id": "skill-software-squad",
+  "name": "Skill Software Squad",
+  "description": "Sets up a project, its Python environment and a pywebview page with skills.",
+  "objective": "Set up a project in a folder the user chooses, with its own .venv holding pywebview, and build a pywebview page that shows the words the user asked for.",
+  "pattern": "lead",
+  "lead": "lead_skill_software",
+  "members": [
+    "project_agent",
+    "environment_agent",
+    "webpage_builder"
+  ],
+  "pipeline": {
+    "nodes": [
+      {
+        "agent": "project_agent",
+        "max_calls": 2
+      },
+      {
+        "agent": "environment_agent",
+        "max_calls": 2,
+        "timeout_s": 900
+      },
+      {
+        "agent": "webpage_builder",
+        "max_calls": 2,
+        "timeout_s": 300
+      }
+    ],
+    "edges": [
+      [
+        "START",
+        "project_agent"
+      ],
+      [
+        "project_agent",
+        "environment_agent"
+      ],
+      [
+        "environment_agent",
+        "webpage_builder"
+      ],
+      [
+        "webpage_builder",
+        "FINISH"
+      ]
+    ],
+    "limits": {},
+    "layout": {
+      "lead_skill_software": {
+        "x": 450.0,
+        "y": 60.0
+      },
+      "START": {
+        "x": 60.0,
+        "y": 290.0
+      },
+      "project_agent": {
+        "x": 250.0,
+        "y": 290.0
+      },
+      "environment_agent": {
+        "x": 450.0,
+        "y": 290.0
+      },
+      "webpage_builder": {
+        "x": 650.0,
+        "y": 290.0
+      },
+      "FINISH": {
+        "x": 850.0,
+        "y": 290.0
+      }
+    },
+    "micro": {
+      "project_agent": [
+        "project-tester"
+      ],
+      "environment_agent": [
+        "dependency-installer",
+        "dependency-tester"
+      ],
+      "webpage_builder": [
+        "webpage-tester"
+      ]
+    }
+  }
+}

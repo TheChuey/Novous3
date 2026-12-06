@@ -1,0 +1,12 @@
+id: dependency-installer
+name: Dependency installer
+role: worker
+focus: >-
+  Install every package the project's requirements.txt lists into the project's .venv.
+model: qwen2.5-coder:14b
+tools: []
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [squad/python-env/requirements]
+commands: [install_requirements]

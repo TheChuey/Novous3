@@ -1,0 +1,29 @@
+{{> open}}
+{{#filter}}
+<div class="np-table-tools" data-np-filter-tools hidden>
+<label class="np-label" for="{{anchor}}-filter">Filter the rows</label>
+<input class="np-input np-filter" id="{{anchor}}-filter" type="search" autocomplete="off" data-np-filter="{{anchor}}-table">
+<p class="np-filter-count" data-np-filter-count="{{anchor}}-table" aria-live="polite"></p>
+</div>
+{{/filter}}
+<div class="np-table-wrap" tabindex="0" role="region" aria-label="{{label}}">
+<table class="np-table" id="{{anchor}}-table" data-np-sort>
+<thead>
+<tr>
+{{#columns}}
+<th scope="col"{{#numeric}} class="np-num"{{/numeric}}><button class="np-sort" type="button" data-np-sort-col="{{index}}">{{name}}<span class="np-sort-icon" aria-hidden="true"></span></button></th>
+{{/columns}}
+</tr>
+</thead>
+<tbody>
+{{#rows}}
+<tr>
+{{#cells}}
+<td{{#numeric}} class="np-num" data-np-value="{{value}}"{{/numeric}}>{{text}}</td>
+{{/cells}}
+</tr>
+{{/rows}}
+</tbody>
+</table>
+</div>
+</section>

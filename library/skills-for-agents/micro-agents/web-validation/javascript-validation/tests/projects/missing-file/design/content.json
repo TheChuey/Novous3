@@ -1,0 +1,161 @@
+{
+  "source": "starter",
+  "page_type": "magazine",
+  "title": "The Weekly Ledger",
+  "subtitle": "Ideas, places and people worth your Sunday morning.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [],
+  "footer": "",
+  "lang": "en",
+  "colours": [],
+  "fonts": [],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "The Quiet Return of Night Trains",
+      "paragraphs": [
+        "Across Europe, sleeper services that were cut a decade ago are running again. New operators lease old carriages, refit them with proper beds and sell tickets that cost less than a hotel room.",
+        "The appeal is simple arithmetic. A flight is quicker in the air but slower door to door, and a night train turns the journey into the night's sleep. Travellers arrive in the centre of the city, rested, before the first meetings of the day.",
+        "The hard part is the timetable. Crossing four countries means four rail networks, four sets of rules and a slot on every line. The operators that succeed plan years ahead and keep the routes simple."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [
+        {
+          "text": "The night train sells you something a plane cannot: you wake up already there.",
+          "cite": "Lena Hoffmann, rail historian"
+        }
+      ],
+      "images": [
+        {
+          "src": "images/night-train.svg",
+          "alt": "A night train crossing a bridge at dusk"
+        }
+      ],
+      "link": null,
+      "source": "1-this-issue.md",
+      "id": "b1",
+      "anchor": "the-quiet-return-of-night-trains"
+    },
+    {
+      "kind": "section",
+      "heading": "Why Libraries Are Getting Louder",
+      "paragraphs": [
+        "The quiet reading room is no longer the whole story. Libraries now lend tools, run repair cafés and host coding clubs for teenagers, and many of them are busier than they have been in decades.",
+        "Librarians say the shift follows what people ask for. A drill borrowed for an afternoon, a sewing machine for a weekend, a quiet desk with fast internet for a job interview: each is a reason to walk through the door."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-this-issue.md",
+      "id": "b2",
+      "anchor": "why-libraries-are-getting-louder"
+    },
+    {
+      "kind": "section",
+      "heading": "The Small Farms Feeding Big Cities",
+      "paragraphs": [
+        "On rooftops and in old warehouses, small farms are growing greens a few streets from the people who eat them. They cannot replace the countryside, but they shorten the trip from harvest to plate to a few hours."
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "1-this-issue.md",
+      "id": "b3",
+      "anchor": "the-small-farms-feeding-big-cities"
+    },
+    {
+      "kind": "records",
+      "heading": "More from this issue",
+      "intro": "",
+      "subtype": "articles",
+      "records": [
+        {
+          "title": "A Market That Opens at Midnight",
+          "text": "Inside the wholesale flower market where the city's bouquets begin.",
+          "price": "",
+          "price_value": null,
+          "image": {
+            "src": "images/market.svg",
+            "alt": "A Market That Opens at Midnight"
+          },
+          "category": "Cities",
+          "meta": "Ines Duarte · 5 December",
+          "link": ""
+        },
+        {
+          "title": "The Bicycle Mechanics Who Fix Anything",
+          "text": "Three workshops, one rule: nothing leaves until it rides like new.",
+          "price": "",
+          "price_value": null,
+          "image": {
+            "src": "images/bicycle.svg",
+            "alt": "The Bicycle Mechanics Who Fix Anything"
+          },
+          "category": "People",
+          "meta": "Sam Okafor · 5 December",
+          "link": ""
+        },
+        {
+          "title": "Walking the Coast Path in Winter",
+          "text": "Empty beaches, cold light and the best hot chocolate on the cliffs.",
+          "price": "",
+          "price_value": null,
+          "image": {
+            "src": "images/coast.svg",
+            "alt": "Walking the Coast Path in Winter"
+          },
+          "category": "Travel",
+          "meta": "Ruth Ellison · 5 December",
+          "link": ""
+        }
+      ],
+      "categories": [
+        "Cities",
+        "People",
+        "Travel"
+      ],
+      "source": "2-more-stories.json",
+      "id": "b4",
+      "anchor": "more-from-this-issue"
+    }
+  ],
+  "files": [
+    {
+      "path": "1-this-issue.md",
+      "kind": "markdown",
+      "used": true
+    },
+    {
+      "path": "2-more-stories.json",
+      "kind": "json",
+      "used": true
+    },
+    {
+      "path": "images/bicycle.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/coast.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/market.svg",
+      "kind": "image",
+      "used": true
+    },
+    {
+      "path": "images/night-train.svg",
+      "kind": "image",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

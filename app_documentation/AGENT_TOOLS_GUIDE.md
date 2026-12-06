@@ -85,6 +85,18 @@ Planner run where three things went wrong:
 - **Name each tool in the step that uses it,** with what to pass: "Call search_knowledge_branch with
   a short query about…".
 - **An agent without tools must not be told to search or read files.**
+- **A Lead must never predict a failure.** In a Skill Software Squad run, the Lead saw an odd package
+  name, decided the next step "will likely fail", and finished blocked before that step ran. Two things
+  had invited the guess:
+  - the prompt's own Finish rule named "a package that does not exist" as an example;
+  - nothing told the Lead to let the commands decide.
+
+  Write both rules into a Lead that drives commands:
+  - "Never decide by yourself that a name, a package or a folder is wrong. After a step passed, always
+    delegate the next step."
+  - "Finish as blocked only after a step's result failed or said BLOCKED."
+- **One value per command.** A member that passes only one or two values (a project name, a package list,
+  the page text) runs reliably. A member asked to compose files or long arguments does not.
 - **Output types:**
   - Markdown for agents whose text goes into the final report;
   - the Universal Agent Handoff structure for agent-to-agent hand-offs.
@@ -203,6 +215,94 @@ them against hallucination.
   - the tool-call tester failed a writer whose own lookups had returned unrelated articles;
   - a writer skipped the optional `ask_micro_agent` call even when its prompt listed it as a step;
   - a micro agent can answer "unclear", which adds a note but does not fail the task.
+
+## 8a. Skills for agents: fixed scripts the agent runs instead of writing code
+
+When a job can be done by fixed code, do not ask the model to write that code. Give the agent a **skill**:
+a folder in `library/skills-for-agents/<kind>/<category>/<skill>/` with Python scripts and a `SKILL.md`.
+The agent runs the skill's commands with the `run_skill` tool. This is what made the Flask squad work, as a
+Novous feature (`library/skills-for-agents/readme-skills.md`).
+
+- **The kind folder says who may use it:** `squad/` any agent (micro agents too), `subagents/` squad
+  sub-agents, `agents/` Markdown agents, `micro-agents/` micro agents.
+- **Give it to a sub-agent:** use the **Skills** picker in its inspector, or `skills:` in its file. Novous
+  then does three things:
+  - adds the `run_skill` tool, so you do not tick it;
+  - pins the tool under the model's tool cap;
+  - writes a "## Skills" section with the exact call of every command.
+
+  The Lead cannot have skills.
+- **The model never types a folder.** When the run starts, two windows ask you for the run's **output
+  folder** and the path of the **assets** the agents build with (prefilled with the last one; **No assets**
+  is allowed). Before each command, Novous copies the assets into the skill's `input/` and the work so far
+  into its `output/`, runs the command there, and copies what it wrote back to the output folder.
+- **Let a member choose the project folder instead:** give it the tool `choose_project_folder`. Then no
+  window opens at the start. The member's call opens a check-and-confirm window during its turn.
+  - **Check** tests the path, the drive, write access and free space, and says what the folder holds.
+  - **Create here** (or **Use this folder**) is enabled only when every check passed.
+  - Novous checks again and only then makes the folder. It writes the chosen path to the squad notepad as
+    that member's note "Project folder", so later members read it with `read_squad_scratchpad`.
+  - A `run_skill` call before the folder is chosen is refused with a message naming the member who chooses
+    it.
+- **Let a member ask for the folder it reads:** give it `choose_assets_folder`. It asks its question, for
+  example "Where is the content for the web page?". The answer is a folder or **No content**, and becomes the
+  run's assets folder and the note "Assets folder". A member with this tool must call it before its skill
+  commands.
+- **Let a member ask a question with fixed answers:** give it `ask_user_choice`, with `options` as one
+  comma-separated text. Novous accepts only one of the options and writes the answer as the member's note.
+- **Scripted runs answer every window through the run's parameters:** `output_folder`, `assets_folder` (`""`
+  means none) and `choices` (`{"<agent id>": "<answer>"}`).
+- **Skills that must work in the folder itself** (`works_in: output-folder` in `SKILL.md`), such as
+  creating a `.venv` or installing packages, run in the run's folder directly instead of in copies.
+- **Make a member run its command:** `required_commands: [start_project]` in its file. A squad reply that
+  came before every listed command ran gets one fresh retry, whose message names the exact `run_skill` call.
+  A second miss fails the task. This answers the most common skill failure: the member runs one command and
+  skips the next.
+- **Give a micro agent the job, or the test:** a `worker` micro agent runs one or two skill commands, for
+  example installing the dependencies. A `checker` with `skills` and `commands` is a **tester**: it runs its
+  check command, then judges the output. Python takes the status from each command's own RESULT line.
+  Workers run before the other micro agents, and a worker that did not pass fails the task.
+- **Python decides the status from the command's first line:**
+  - PASS needs `RESULT: PASS`, exit code 0 and no timeout;
+  - anything without a RESULT line first is ERROR.
+- **What the Lead sees:** each command's own RESULT line under "Skill results (run by Novous)". A member
+  that quotes a RESULT line no command printed fails the task. Members should still start their reply with
+  `DONE:` or `BLOCKED:`.
+- **Test a skill before a squad uses it:** Inventory → **Skills for agents** → **Test** runs its
+  `tests/cases.json` in throwaway folders.
+- **Write a new one:** copy `library/skills-for-agents/_template/` and follow
+  `library/skills-for-agents/readme-skills.md`:
+  - every command prints its RESULT line first and never raises;
+  - it reads folders only from the environment;
+  - it refuses to overwrite files with other content.
+- **Seen in live runs** (qwen2.5-coder:14b, squad `zz-skills-test`, 2026-12-02, before the
+  skills-for-agents layout):
+  - **Success run:** 5 real `run_skill` calls, complete in 55 s.
+  - **Run with a failing test planted in the assets:** the checker replied BLOCKED with the real line. The
+    Lead retried once, then finished blocked, naming the failing test.
+  - **Both runs:** the checker once replied without calling its tool. `require_tool_call`'s correction made
+    it call the tool.
+
+- **Seen in the dry run of the Skill Software Squad's skills** (2026-12-05): through CodeBuilder,
+  `create_venv`, `install_requirements` (pywebview 6.2.1 with pythonnet), `verify_pywebview` (a hidden
+  window) and `check_webpage` all passed. A package that does not exist was BLOCKED with pip's own reason,
+  and a line added to `requirements.txt` by hand was installed with no change to any skill.
+- **Seen in the Skill Software Squad's live runs** (2026-12-05, qwen2.5-coder:14b), logged in
+  `E:\OLD\Novous_notes\novous-skill-software-squad-learning.md`:
+  - **Runs 1 and 5** (hello world): complete. Every member made its calls in one turn: the Project Agent
+    2, the Environment Agent 2, the Webpage Builder 1. All four micro agents passed with quotes from the
+    tool output.
+  - **Run 2** (the folder already holds another project): blocked at once, with the command's reason.
+  - **Run 3b** (a package that does not exist): the installer worker was BLOCKED with "No matching
+    distribution found", the tester was skipped, and the Lead quoted the real line.
+  - **Run 4** (`requests` added to `requirements.txt` by hand, then rerun on the same folder): complete.
+    `.venv` was "already there" and `requests` was installed and verified.
+  - **The Webpage Builder** replied first without a tool call in every run that reached it. The
+    `require_tool_call` correction within the turn fixed it each time, so the `required_commands` retry
+    was never needed.
+  - **The user's own run, with the real folder window:** the app opened with
+    `.venv\Scripts\python app.py`. Plain `python app.py` fails, because the global Python has no
+    pywebview. That is the intended isolation.
 
 ## 9. Test loop
 

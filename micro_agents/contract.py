@@ -1,20 +1,27 @@
 """The data the micro agents component passes around, and the host it is given.
 
-A micro agent is a small, super-focused LLM helper: one job, its own 0-2 tools, one item at a time,
+A micro agent is a small, super-focused LLM helper: one job, its own few tools, one item at a time,
 a JSON answer that Python checks. Roles:
 
     checker  judges an item: {"verdict": "pass" | "fail" | "unclear", "reason": "...", "quotes": [...]}
     editor   rewrites an item: {"text": "...", "changes": [...]}; Python rejects added facts
     finder   finds something with a tool: {"answer": "...", "quotes": [...]} (novous_steps bridge)
+    worker   does the sub-agent's job with its skill commands: {"script", "command", "args"} per command;
+             Python runs each one and its status is the commands' own RESULT lines
+
+A checker or worker may list skills and commands (from library/skills-for-agents): Python has the model
+call each command, checks the call, runs it and reads its status. A checker with commands is a tester:
+any command that is not PASS fails it, whatever the model says.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-ROLES = ("checker", "editor", "finder")
+ROLES = ("checker", "editor", "finder", "worker")
 INPUTS = ("work", "claims", "tool_calls", "code", "task")
 MAX_TOOLS = 5
+MAX_COMMANDS = 2                         # skill commands one micro agent runs (a worker or a tester)
 MAX_ITEMS = 12
 PASS, FAIL, UNCLEAR, ERROR = "pass", "fail", "unclear", "error"
 
@@ -41,6 +48,10 @@ class MicroAgentDef:
     # Where a checker's quotes must come from: "any" (the item, its evidence or the task) or "evidence"
     # (only the evidence), so a pass cannot rest on the sub-agent's own words.
     quotes_from: str = "any"
+    # Skills it runs ("<kind>/<category>/<skill>", from squad/ or micro-agents/) and the commands it must run,
+    # in order ("name" or "<skill-id>:name"): a worker needs both; a checker with them is a tester.
+    skills: list[str] = field(default_factory=list)
+    commands: list[str] = field(default_factory=list)
     path: str = ""                       # where it was loaded from (not saved in the file)
 
 
@@ -67,6 +78,8 @@ class MicroResult:
     answer: str = ""                     # a finder's answer
     seconds: float = 0.0
     trace: list[dict[str, Any]] = field(default_factory=list)
+    # The skill commands it ran: ("run_skill", the result JSON), so later micro agents and the Lead see them.
+    tool_results: list[tuple[str, str]] = field(default_factory=list)
 
     def reasons(self) -> list[str]:
         return [f"{item['label']}: {item.get('reason') or '; '.join(item.get('problems') or [])}"
@@ -110,7 +123,8 @@ Ask = Callable[[list[dict[str, str]], dict[str, Any]], dict[str, Any]]
 
 
 class MicroHost(Protocol):
-    """What Novous (or any host) gives the component."""
+    """What Novous (or any host) gives the component. The skill methods are needed only by micro agents that
+    run skill commands (workers and testers)."""
 
     default_model: str
 
@@ -118,3 +132,12 @@ class MicroHost(Protocol):
     def call_tool(self, name: str, args: dict[str, Any]) -> str: ...
     def tool_spec(self, name: str) -> Any: ...                # novous_steps ToolSpec or None
     def tool_exists(self, name: str) -> bool: ...
+    # The "## Skills" text with the exact call of each of these commands.
+    def skill_prompt(self, skills: list[str], commands: list[str]) -> str: ...
+    # Run one skill command for micro agent micro_id: the run_skill result JSON {status, result, problem?, ...}.
+    def run_skill(self, micro_id: str, skills: list[str], commands: list[str], script: str, command: str,
+                  args: Any) -> str: ...
+
+
+# Checks a definition's skills and commands: (skills, commands) -> problems.
+SkillCheck = Callable[[list[str], list[str]], list[str]]

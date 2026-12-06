@@ -1,0 +1,19 @@
+id: css-style-checker
+name: CSS Style Checker
+role: checker
+focus: >-
+  Check the page's styles: check_css printed PASS (sound stylesheets, no sideways scrolling at phone, tablet and desktop widths), and the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [micro-agents/web-validation/css-validation]
+commands: [check_css]
+example: |
+  Item: "DONE: RESULT: PASS build_base_css: base and sidebar layout styles written for the dashboard page: light and dark themes, body font system-ui, breakpoints 720px and 1080px"
+  Evidence: "RESULT: PASS check_css: the page's 3 stylesheets are sound (184 rules, 36 custom properties all defined) and the page renders without sideways scrolling at 375, 768, 1280 px"
+  Answer: {"verdict": "pass", "reason": "check_css passed", "quotes": ["RESULT: PASS check_css: the page's 3 stylesheets are sound (184 rules, 36 custom properties all defined) and the page renders without sideways scrolling at 375, 768, 1280 px"]}

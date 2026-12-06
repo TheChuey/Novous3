@@ -1,0 +1,18 @@
+{{#items}}
+<div class="np-subsection">
+{{#image}}
+{{> picture}}
+{{/image}}
+<h3>{{title}}</h3>
+{{#text}}
+<p>{{text}}</p>
+{{/text}}
+{{#has_list}}
+<ul class="np-list">
+{{#list}}
+<li>{{.}}</li>
+{{/list}}
+</ul>
+{{/has_list}}
+</div>
+{{/items}}

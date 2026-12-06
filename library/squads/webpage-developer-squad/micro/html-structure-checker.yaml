@@ -1,0 +1,19 @@
+id: html-structure-checker
+name: HTML Structure Checker
+role: checker
+focus: >-
+  Check the built page's HTML: check_html printed PASS (well formed, accessible, every content text on the page), and the agent's turn really called its tools.
+model: qwen2.5-coder:14b
+tools: [audit_tool_calls]
+always_run: [audit_tool_calls]
+fail_when: [audit_tool_calls.error]
+quotes_from: evidence
+input: work
+max_items: 1
+policy: {attempts: 2, on_exhausted: error}
+skills: [micro-agents/web-validation/html-validation]
+commands: [check_html]
+example: |
+  Item: "DONE: RESULT: PASS build_structure: page structure for the sidebar layout: 4 regions marked (header, sidebar, main, footer), 3 stylesheets and 2 scripts linked"
+  Evidence: "RESULT: PASS check_html: the dashboard page is sound: well formed, one h1 and 5 more headings in order"
+  Answer: {"verdict": "pass", "reason": "check_html passed", "quotes": ["RESULT: PASS check_html: the dashboard page is sound: well formed, one h1 and 5 more headings in order"]}

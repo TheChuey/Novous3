@@ -1,0 +1,14 @@
+[
+  {
+    "name": "greets the given name",
+    "command": "hello",
+    "args": {"name": "Ada"},
+    "expect": {"status": "PASS", "output_contains": "greeted Ada", "files": ["hello.txt"]}
+  },
+  {
+    "name": "an empty name is refused",
+    "command": "hello",
+    "args": {"name": " "},
+    "expect": {"status": "BLOCKED", "output_contains": "give a name"}
+  }
+]

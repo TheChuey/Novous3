@@ -1,0 +1,12 @@
+{
+  "form": {
+    "heading": "Talk to us",
+    "intro": "Questions about a team plan? We answer within one working day.",
+    "fields": [
+      {"label": "Your name", "required": true},
+      {"label": "Work email", "type": "email", "required": true},
+      {"label": "Message", "type": "textarea", "required": true}
+    ],
+    "submit": "Send message"
+  }
+}

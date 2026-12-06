@@ -1,0 +1,37 @@
+[
+  {
+    "name": "a clean project compiles",
+    "command": "compile_all",
+    "output": "projects/clean",
+    "expect": {"status": "PASS", "output_contains": "3 files compile"}
+  },
+  {
+    "name": "a syntax error blocks",
+    "command": "compile_all",
+    "output": "projects/broken",
+    "expect": {"status": "BLOCKED", "output_contains": "broken.py line 2"}
+  },
+  {
+    "name": "an empty folder blocks",
+    "command": "compile_all",
+    "expect": {"status": "BLOCKED", "output_contains": "there is no .py file"}
+  },
+  {
+    "name": "passing tests pass",
+    "command": "run_tests",
+    "output": "projects/clean",
+    "expect": {"status": "PASS", "output_contains": "2 tests ran, all passed"}
+  },
+  {
+    "name": "a failing test blocks",
+    "command": "run_tests",
+    "output": "projects/failing",
+    "expect": {"status": "BLOCKED", "output_contains": "FAILED (failures=1)"}
+  },
+  {
+    "name": "zero tests blocks",
+    "command": "run_tests",
+    "output": "projects/broken",
+    "expect": {"status": "BLOCKED", "output_contains": "zero tests ran"}
+  }
+]

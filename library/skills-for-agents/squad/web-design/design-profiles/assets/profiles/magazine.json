@@ -1,0 +1,25 @@
+{
+  "type": "magazine",
+  "name": "Magazine",
+  "description": "Editorial reading: a masthead, a featured story, a grid of articles and long-form sections in serif type.",
+  "layout": "magazine",
+  "palette": "newsprint",
+  "fonts": {"body": "serif", "heading": "serif", "mono": "mono"},
+  "type_scale": "editorial",
+  "shape": {"radius": "2px"},
+  "title_component": "masthead",
+  "title_region": "main",
+  "chrome": ["site-header", "site-footer"],
+  "rules": [
+    {"when": {"kind": "section", "first": true}, "component": "featured-story"},
+    {"when": {"kind": "records"}, "component": "article-grid"},
+    {"when": {"kind": "table"}, "component": "data-table"},
+    {"when": {"kind": "stats"}, "component": "stat-cards"},
+    {"when": {"kind": "form"}, "component": "form-panel"},
+    {"when": {"kind": "gallery"}, "component": "gallery"},
+    {"when": {"kind": "section", "quotes_min": 2}, "component": "testimonial-list"}
+  ],
+  "fallback": "content-section",
+  "behaviours": ["theme-toggle", "nav-toggle"],
+  "breakpoints": {"md": 720, "lg": 1080}
+}

@@ -13,12 +13,12 @@ from typing import Callable, Iterable
 
 import yaml
 
-from .contract import INPUTS, MAX_ITEMS, MAX_TOOLS, ROLES, MicroAgentDef
+from .contract import INPUTS, MAX_COMMANDS, MAX_ITEMS, MAX_TOOLS, ROLES, MicroAgentDef, SkillCheck
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROMPT_WARN_CHARS = 800
 FIELDS = ("id", "name", "role", "focus", "model", "tools", "always_run", "fail_when", "quotes_from", "input",
-          "max_items", "policy", "example", "prompt")
+          "max_items", "policy", "example", "prompt", "skills", "commands")
 QUOTES_FROM = ("any", "evidence")
 
 
@@ -33,8 +33,19 @@ def parse(text: str) -> dict:
     return data
 
 
-def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tuple[MicroAgentDef | None, list[str], list[str]]:
-    """(definition or None, problems, warnings). A definition with problems cannot be saved or run."""
+def _names(value) -> list[str] | None:
+    """A list of non-empty strings (each once, in order), or None when the value is not one."""
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        return None
+    return list(dict.fromkeys(item.strip() for item in value))
+
+
+def validate(data: dict, tool_exists: Callable[[str], bool] | None = None,
+             skill_check: SkillCheck | None = None) -> tuple[MicroAgentDef | None, list[str], list[str]]:
+    """(definition or None, problems, warnings). A definition with problems cannot be saved or run.
+    ``skill_check`` (from the host) checks its skills and commands exist."""
     problems: list[str] = []
     warnings: list[str] = []
     micro_id = str(data.get("id") or "").strip()
@@ -87,6 +98,25 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
             problems.append(f"fail_when: {tool} must be in always_run, so Python has its output before the model answers.")
         elif not re.search(rf"\b{re.escape(key)}\b", inspect.getdoc(MICRO_TOOLS[tool].function) or ""):
             problems.append(f"fail_when: {tool}'s docstring returns no field '{key}'.")
+    skills, commands = _names(data.get("skills")), _names(data.get("commands"))
+    if skills is None:
+        problems.append("skills: a list of skill ids, for example [squad/python-env/requirements].")
+        skills = []
+    if commands is None:
+        problems.append("commands: a list of skill command names, for example [install_requirements].")
+        commands = []
+    if len(commands) > MAX_COMMANDS:
+        problems.append(f"commands: at most {MAX_COMMANDS}; a micro agent does one small job.")
+    if role == "worker" and not (skills and commands):
+        problems.append("A worker needs skills and the commands it runs (skills: [...], commands: [...]).")
+    elif role in ("editor", "finder") and (skills or commands):
+        problems.append(f"skills/commands: only a worker or a checker (a tester) runs skill commands, not a {role}.")
+    elif bool(skills) != bool(commands):
+        problems.append("skills and commands go together: list the skills and the commands to run from them.")
+    if role == "worker" and (tools or always_run):
+        warnings.append("A worker only runs its skill commands; its tools are not used.")
+    if skills and commands and skill_check is not None and not problems:
+        problems.extend(skill_check(skills, commands))
     quotes_from = str(data.get("quotes_from") or "any").strip()
     if quotes_from not in QUOTES_FROM:
         problems.append("quotes_from: any (the item, its evidence or the task) or evidence (only the evidence).")
@@ -116,7 +146,7 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
     if len(prompt) > PROMPT_WARN_CHARS:
         warnings.append(f"The prompt is {len(prompt)} characters; small models follow short prompts (under "
                         f"{PROMPT_WARN_CHARS}) better.")
-    if not str(data.get("example") or "").strip():
+    if role != "worker" and not str(data.get("example") or "").strip():  # a worker's prompt shows its calls instead
         warnings.append("example: one worked example helps a small model a lot.")
     extra = [key for key in data if key not in FIELDS]
     if extra:
@@ -126,7 +156,8 @@ def validate(data: dict, tool_exists: Callable[[str], bool] | None = None) -> tu
     return MicroAgentDef(id=micro_id, name=name, role=role, focus=focus, model=str(data.get("model") or "").strip(),
                          tools=list(tools), input=kind, max_items=max_items, example=str(data.get("example") or ""),
                          prompt=prompt, policy=dict(policy), always_run=list(always_run),
-                         fail_when=list(fail_when), quotes_from=quotes_from), problems, warnings
+                         fail_when=list(fail_when), quotes_from=quotes_from, skills=skills,
+                         commands=commands), problems, warnings
 
 
 def to_yaml(defn: MicroAgentDef) -> str:
@@ -141,6 +172,9 @@ def to_yaml(defn: MicroAgentDef) -> str:
         data["fail_when"] = defn.fail_when
     if defn.quotes_from != "any":
         data["quotes_from"] = defn.quotes_from
+    if defn.skills:
+        data["skills"] = defn.skills
+        data["commands"] = defn.commands
     data.update({"input": defn.input, "max_items": defn.max_items})
     if defn.policy:
         data["policy"] = defn.policy
@@ -155,7 +189,8 @@ def to_yaml(defn: MicroAgentDef) -> str:
     return yaml.dump(data, Dumper=dumper, sort_keys=False, allow_unicode=True, width=100)
 
 
-def load_all(roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = None) -> dict[str, MicroAgentDef]:
+def load_all(roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = None,
+             skill_check: SkillCheck | None = None) -> dict[str, MicroAgentDef]:
     """Every valid definition in the folders; a later folder's definition replaces an earlier one's."""
     found: dict[str, MicroAgentDef] = {}
     for root in roots:
@@ -166,7 +201,7 @@ def load_all(roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = 
             if path.name.startswith("_"):
                 continue
             try:
-                defn, problems, _ = validate(parse(path.read_text(encoding="utf-8")), tool_exists)
+                defn, problems, _ = validate(parse(path.read_text(encoding="utf-8")), tool_exists, skill_check)
             except (OSError, ValueError):
                 continue
             if defn is not None and defn.id == path.stem:
@@ -175,9 +210,10 @@ def load_all(roots: Iterable[Path], tool_exists: Callable[[str], bool] | None = 
     return found
 
 
-def save(text: str, root: Path, tool_exists: Callable[[str], bool] | None = None) -> tuple[MicroAgentDef, list[str]]:
+def save(text: str, root: Path, tool_exists: Callable[[str], bool] | None = None,
+         skill_check: SkillCheck | None = None) -> tuple[MicroAgentDef, list[str]]:
     """Validate YAML text and write it to <root>/<id>.yaml as written. ValueError lists the problems."""
-    defn, problems, warnings = validate(parse(text), tool_exists)
+    defn, problems, warnings = validate(parse(text), tool_exists, skill_check)
     if defn is None:
         raise ValueError("\n".join(problems))
     root = Path(root)

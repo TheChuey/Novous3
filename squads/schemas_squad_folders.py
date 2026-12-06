@@ -33,6 +33,12 @@ class FolderAgentDraft(BaseModel):
     remind_every_turn: Optional[bool] = None
     tool_reminder: Optional[str] = Field(default=None, max_length=2000)
     require_tool_call: Optional[bool] = None
+    # Skills a sub-agent runs with run_skill ("<kind>/<category>/<skill>", library/skills-for-agents); None keeps
+    # what its file has, [] removes them all.
+    skills: Optional[List[str]] = Field(default=None, max_length=10)
+    # Skill commands the sub-agent must run before its reply counts in a squad run ("name" or
+    # "<skill-id>:name"); None keeps what its file has, [] removes them.
+    required_commands: Optional[List[str]] = Field(default=None, max_length=10)
     renamed_from: Optional[str] = Field(
         default=None, max_length=64,
         description="The saved id this agent had: its file in this squad's folder is renamed to agent_id "

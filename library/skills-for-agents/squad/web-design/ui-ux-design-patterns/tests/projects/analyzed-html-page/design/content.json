@@ -1,0 +1,173 @@
+{
+  "source": "user",
+  "page_type": "magazine",
+  "title": "Harbour Rowing Club",
+  "subtitle": "Early mornings on calm water, since 1962.",
+  "cta": null,
+  "hero_image": null,
+  "nav": [
+    {
+      "text": "Sessions",
+      "href": "#sessions"
+    },
+    {
+      "text": "Results",
+      "href": "#results"
+    },
+    {
+      "text": "Join",
+      "href": "#join"
+    }
+  ],
+  "footer": "Harbour Rowing Club, Quay Street",
+  "lang": "en",
+  "colours": [
+    "#1d4ed8",
+    "#222222"
+  ],
+  "fonts": [
+    "Georgia"
+  ],
+  "blocks": [
+    {
+      "kind": "section",
+      "heading": "Weekly sessions",
+      "paragraphs": [],
+      "list": [
+        "Monday: beginners, 6:30",
+        "Wednesday: squad training, 6:00",
+        "Saturday: open water, 8:00"
+      ],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "index.html",
+      "id": "b1",
+      "anchor": "sessions"
+    },
+    {
+      "kind": "table",
+      "heading": "Season results",
+      "columns": [
+        {
+          "name": "Regatta",
+          "numeric": false
+        },
+        {
+          "name": "Crews",
+          "numeric": true
+        },
+        {
+          "name": "Medals",
+          "numeric": true
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "text": "Spring Head",
+              "number": null
+            },
+            {
+              "text": "4",
+              "number": 4.0
+            },
+            {
+              "text": "2",
+              "number": 2.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "River Sprints",
+              "number": null
+            },
+            {
+              "text": "6",
+              "number": 6.0
+            },
+            {
+              "text": "5",
+              "number": 5.0
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "Autumn Fours",
+              "number": null
+            },
+            {
+              "text": "3",
+              "number": 3.0
+            },
+            {
+              "text": "1",
+              "number": 1.0
+            }
+          ]
+        }
+      ],
+      "numeric": true,
+      "source": "index.html",
+      "id": "b2",
+      "anchor": "results"
+    },
+    {
+      "kind": "form",
+      "heading": "Join the club",
+      "intro": "",
+      "fields": [
+        {
+          "label": "Your name",
+          "name": "name",
+          "type": "text",
+          "required": true
+        },
+        {
+          "label": "Email",
+          "name": "email",
+          "type": "email",
+          "required": true
+        }
+      ],
+      "submit": "Send",
+      "source": "index.html",
+      "id": "b3",
+      "anchor": "join"
+    },
+    {
+      "kind": "section",
+      "heading": "",
+      "paragraphs": [
+        "A link that runs code"
+      ],
+      "list": [],
+      "items": [],
+      "quotes": [],
+      "images": [],
+      "link": null,
+      "source": "index.html",
+      "id": "b4",
+      "anchor": "section-4"
+    }
+  ],
+  "files": [
+    {
+      "path": "style.css",
+      "kind": "css",
+      "used": true
+    },
+    {
+      "path": "index.html",
+      "kind": "html",
+      "used": true
+    }
+  ],
+  "ignored": []
+}

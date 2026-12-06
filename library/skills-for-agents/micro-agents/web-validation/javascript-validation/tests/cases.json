@@ -1,0 +1,21 @@
+[
+  {"name": "the shop's behaviours work", "command": "check_js", "output": "projects/built-e-commerce",
+   "expect": {"status": "PASS", "output_contains": "all 4 behaviours of the e-commerce page work in the browser",
+              "files": ["design/preview-desktop.png", "design/preview-mobile.png"]}},
+  {"name": "the admin panel's behaviours work", "command": "check_js", "output": "projects/built-admin",
+   "expect": {"status": "PASS", "output_contains": "all 6 behaviours of the admin page work in the browser"}},
+  {"name": "a page that was not built is refused", "command": "check_js", "output": "projects/unbuilt",
+   "expect": {"status": "BLOCKED", "output_contains": "there is no site/index.html; the page was not built"}},
+  {"name": "nothing to check without a spec", "command": "check_js",
+   "expect": {"status": "BLOCKED", "output_contains": "there is no design/spec.json; the design was not planned"}},
+  {"name": "a syntax error is found by Node", "command": "check_js", "output": "projects/syntax-error",
+   "expect": {"status": "BLOCKED", "output_contains": "site/js/behaviours.js has a syntax error"}},
+  {"name": "a behaviour missing from behaviours.js is found", "command": "check_js", "output": "projects/missing-behaviour",
+   "expect": {"status": "BLOCKED", "output_contains": "accordion"}},
+  {"name": "a menu that is never folded away is found", "command": "check_js", "output": "projects/menu-always-open",
+   "expect": {"status": "BLOCKED", "output_contains": "nav-toggle does not work: the links are shown before the menu is opened"}},
+  {"name": "a missing file is found", "command": "check_js", "output": "projects/missing-file",
+   "expect": {"status": "BLOCKED", "output_contains": "gone.png"}},
+  {"name": "a behaviour the checker cannot check is refused", "command": "check_js", "output": "projects/unknown-behaviour",
+   "expect": {"status": "BLOCKED", "output_contains": "this checker has no criteria for the carousel behaviour"}}
+]

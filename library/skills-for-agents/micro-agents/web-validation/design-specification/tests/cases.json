@@ -1,0 +1,170 @@
+[
+  {
+    "name": "the dashboard spec passes",
+    "command": "check_spec",
+    "output": "projects/planned-dashboard",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "the dashboard spec is sound",
+        "all 4 content blocks placed once",
+        "24 colour pairs reach 4.5:1"
+      ]
+    }
+  },
+  {
+    "name": "the landing spec passes without a fit note",
+    "command": "check_spec",
+    "output": "projects/planned-landing",
+    "expect": {
+      "status": "PASS",
+      "output_contains": "behaviours: theme-toggle, nav-toggle, accordion, form-validate"
+    }
+  },
+  {
+    "name": "shop data on a dashboard passes with a note",
+    "command": "check_spec",
+    "output": "projects/shop-data-as-dashboard",
+    "expect": {
+      "status": "PASS",
+      "output_contains": "note: 3 products and no stats blocks or tables of figures: the content fits an e-commerce page better than dashboard"
+    }
+  },
+  {
+    "name": "a page with no nav links needs no menu behaviour",
+    "command": "check_spec",
+    "output": "projects/untitled-story",
+    "expect": {
+      "status": "PASS",
+      "output_contains": [
+        "the storybook spec is sound",
+        "2 behaviours cover every component"
+      ]
+    }
+  },
+  {
+    "name": "nothing to check before the profile",
+    "command": "check_spec",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "there is no design/profile.json; apply_profile has not run"
+    }
+  },
+  {
+    "name": "nothing to check before the plan",
+    "command": "check_spec",
+    "output": "projects/unplanned",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "there is no design/spec.json; plan_layout has not run"
+    }
+  },
+  {
+    "name": "a spec for another page type is found",
+    "command": "check_spec",
+    "output": "projects/other-type",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the spec is for a magazine page, but the profile is for admin"
+    }
+  },
+  {
+    "name": "a component the profile does not allow is found",
+    "command": "check_spec",
+    "output": "projects/not-allowed",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "uses faq, which the admin profile does not allow"
+    }
+  },
+  {
+    "name": "a region the layout lacks is found",
+    "command": "check_spec",
+    "output": "projects/no-such-region",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "in the region sidebar, which the stacked layout does not have"
+    }
+  },
+  {
+    "name": "a component given the wrong kind of block is found",
+    "command": "check_spec",
+    "output": "projects/wrong-block-kind",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "data-table cannot show a section block"
+    }
+  },
+  {
+    "name": "a content block left out is found",
+    "command": "check_spec",
+    "output": "projects/block-left-out",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "is placed 0 times"
+    }
+  },
+  {
+    "name": "a content block placed twice is found",
+    "command": "check_spec",
+    "output": "projects/block-twice",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "is placed 2 times"
+    }
+  },
+  {
+    "name": "a second title is found",
+    "command": "check_spec",
+    "output": "projects/two-titles",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the spec places 2 titles; it needs exactly one"
+    }
+  },
+  {
+    "name": "faint text is found",
+    "command": "check_spec",
+    "output": "projects/faint-text",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "in the light theme, muted (#aaaaaa) on bg"
+    }
+  },
+  {
+    "name": "a missing token is found",
+    "command": "check_spec",
+    "output": "projects/token-missing",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the dark theme has no danger token"
+    }
+  },
+  {
+    "name": "breakpoints out of order are found",
+    "command": "check_spec",
+    "output": "projects/breakpoints-reversed",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the breakpoints md 1200px and lg 800px are not in order"
+    }
+  },
+  {
+    "name": "a behaviour a component needs is found missing",
+    "command": "check_spec",
+    "output": "projects/behaviour-missing",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "needs the behaviour table-sort, which the spec lacks"
+    }
+  },
+  {
+    "name": "a nav link to no block is found",
+    "command": "check_spec",
+    "output": "projects/nav-to-nowhere",
+    "expect": {
+      "status": "BLOCKED",
+      "output_contains": "the nav link \"Blog\" points to #blog, which no placed block has"
+    }
+  }
+]

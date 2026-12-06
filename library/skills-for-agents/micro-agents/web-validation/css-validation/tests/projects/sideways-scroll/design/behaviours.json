@@ -1,0 +1,55 @@
+{
+  "page_type": "admin",
+  "file": "site/js/behaviours.js",
+  "behaviours": [
+    {
+      "name": "theme-toggle",
+      "purpose": "switches between the light and dark themes and remembers the choice",
+      "hooks": [
+        "[data-np-theme-toggle]"
+      ]
+    },
+    {
+      "name": "nav-toggle",
+      "purpose": "opens and closes the links on small screens with the menu button",
+      "hooks": [
+        "[data-np-nav-toggle][aria-controls]"
+      ]
+    },
+    {
+      "name": "tabs",
+      "purpose": "shows one panel of a section at a time, chosen by its tab or the arrow keys",
+      "hooks": [
+        "[data-np-tabs]",
+        "[role=tablist]",
+        "[role=tab][aria-controls]"
+      ]
+    },
+    {
+      "name": "table-sort",
+      "purpose": "sorts a table's rows by the column whose header is clicked",
+      "hooks": [
+        "table[data-np-sort]",
+        "[data-np-sort-col]"
+      ]
+    },
+    {
+      "name": "table-filter",
+      "purpose": "shows only the table rows that contain the typed words",
+      "hooks": [
+        "input[data-np-filter]",
+        "[data-np-filter-tools]",
+        "[data-np-filter-count]"
+      ]
+    },
+    {
+      "name": "form-validate",
+      "purpose": "checks each field and shows its problem; says that nothing was sent",
+      "hooks": [
+        "form[data-np-validate]",
+        "[data-np-error-for]",
+        "[data-np-form-status]"
+      ]
+    }
+  ]
+}

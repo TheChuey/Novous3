@@ -1,0 +1,4 @@
+.np-gallery-grid { display: grid; gap: var(--np-space-4); grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); }
+.np-gallery-grid .np-figure { margin: 0; }
+.np-gallery-grid img { aspect-ratio: 1; object-fit: cover; }
+.np-gallery figcaption { text-align: center; }
